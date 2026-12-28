@@ -1,9 +1,9 @@
 //! Shortcut actions: dispatch table, media routing, maximize and focus cycling.
 
+use super::hit_cache::invalidate_managed_hit;
 use super::*;
 use flamewm_api::output_brightness::is_panel_connector;
 use flamewm_control_dbus::ControlSignal;
-use super::hit_cache::invalidate_managed_hit;
 use flamewm_platform::shortcuts::{
     ACTION_FOCUS_NEXT_MONITOR, ACTION_FOCUS_PREV_MONITOR, ACTION_MOVE_WINDOW_NEXT_MONITOR,
     ACTION_MOVE_WINDOW_PREV_MONITOR, ACTION_WINDOW_TRUE_FULLSCREEN,
@@ -336,7 +336,11 @@ impl State {
         let Some(id) = self.focused else {
             return;
         };
-        if self.model.get(id).is_none_or(|window| window.mode == Mode::Fullscreen) {
+        if self
+            .model
+            .get(id)
+            .is_none_or(|window| window.mode == Mode::Fullscreen)
+        {
             return;
         }
         let from_name = self.window_output_name(id).to_owned();
@@ -375,11 +379,7 @@ impl State {
                 None => self.primary_name.clone(),
             },
         };
-        let Some(from) = self
-            .layout_outputs
-            .iter()
-            .position(|name| *name == origin)
-        else {
+        let Some(from) = self.layout_outputs.iter().position(|name| *name == origin) else {
             return;
         };
         let Some(to) = adjacent_output(self.layout_outputs.len(), from, forward) else {

@@ -179,7 +179,11 @@ impl App {
         let expression = self.pad.expression();
         doc.text_ref(
             "expression",
-            if expression.is_empty() { "0" } else { expression },
+            if expression.is_empty() {
+                "0"
+            } else {
+                expression
+            },
         )?;
         // A value that is already the whole expression line, such as the result after `=`, is not
         // repeated as its own preview.
@@ -300,7 +304,10 @@ mod tests {
     fn the_document_declares_every_node_the_window_writes() {
         for id in ["calculator", "expression", "preview", "error"] {
             let attribute = format!("id=\"{id}\"");
-            assert!(HTML.contains(&attribute), "calculator.html has no {attribute}");
+            assert!(
+                HTML.contains(&attribute),
+                "calculator.html has no {attribute}"
+            );
         }
     }
 

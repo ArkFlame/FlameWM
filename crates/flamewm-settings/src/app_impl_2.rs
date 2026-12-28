@@ -136,7 +136,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let icons_dir = theme_picker::user_icons_dir_from_env()
             .ok_or_else(|| "no user data home: set XDG_DATA_HOME or HOME".to_owned())?;
         let parent_window = file_chooser::portal_parent_window();
-        self.theme_install = Some(theme_picker::start_install(icons_dir, folder, parent_window)?);
+        self.theme_install = Some(theme_picker::start_install(
+            icons_dir,
+            folder,
+            parent_window,
+        )?);
         self.theme_status = Some("Choose a theme archive or folder".to_owned());
         Ok(())
     }

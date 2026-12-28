@@ -127,8 +127,7 @@ impl<C: Connection> Wm<'_, C> {
     /// windows that cannot be asked, which the session stops without a save prompt.
     fn announce_exit(&self, action: ExitAction, asked: &[Window], unclosable: &[Window]) {
         if !asked.is_empty() {
-            let (summary, body) =
-                session_exit::pending_notice(action, &self.window_titles(asked));
+            let (summary, body) = session_exit::pending_notice(action, &self.window_titles(asked));
             session_exit::notify(&summary, &body);
         }
         if !unclosable.is_empty() {
@@ -253,11 +252,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// The `_NET_WM_PID` of `window`, when the client sets it.
     fn client_pid(&self, window: Window) -> Result<Option<u32>, ReplyError> {
-        let atom = self
-            .conn
-            .intern_atom(false, b"_NET_WM_PID")?
-            .reply()?
-            .atom;
+        let atom = self.conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
         let reply = self
             .conn
             .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?

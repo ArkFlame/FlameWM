@@ -93,7 +93,11 @@ pub(crate) fn settings_from_snapshot(snapshot: &SettingsSnapshot) -> Settings {
             snapshot,
             "windowOpenAnimationEnabled",
             "windowOpenAnimation",
-            &[("none", Style::None), ("scale", Style::Scale), ("fade", Style::Fade)],
+            &[
+                ("none", Style::None),
+                ("scale", Style::Scale),
+                ("fade", Style::Fade),
+            ],
         ),
         // Wayland has no magic-lamp warp: a persisted magic-lamp minimize falls back to fade.
         minimize: style_from(
@@ -294,9 +298,7 @@ pub(crate) fn endpoints(
         (Effect::Maximize | Effect::Unmaximize, Style::Scale) => {
             (Pose::full(previous), Pose::full(shown))
         }
-        (Effect::Maximize | Effect::Unmaximize, _) => {
-            (Pose::hidden(shown), Pose::full(shown))
-        }
+        (Effect::Maximize | Effect::Unmaximize, _) => (Pose::hidden(shown), Pose::full(shown)),
     }
 }
 
@@ -646,7 +648,12 @@ mod tests {
 
     #[test]
     fn open_scale_starts_at_sixty_percent_about_the_centre() {
-        let shown = Quad { x: 100.0, y: 50.0, w: 500.0, h: 400.0 };
+        let shown = Quad {
+            x: 100.0,
+            y: 50.0,
+            w: 500.0,
+            h: 400.0,
+        };
         let (from, to) = endpoints(Effect::Open, Style::Scale, shown, shown, shown);
         assert!((from.rect.w - 300.0).abs() < 1e-9);
         assert!((from.rect.h - 240.0).abs() < 1e-9);
@@ -658,10 +665,20 @@ mod tests {
 
     #[test]
     fn minimize_aims_at_the_output_bottom_centre_and_fades() {
-        let output = Quad { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let output = Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
         let icon = minimize_target(output);
         assert_eq!((icon.x, icon.y, icon.w, icon.h), (960.0, 1079.0, 1.0, 1.0));
-        let shown = Quad { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        let shown = Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
         let (from, to) = endpoints(Effect::Minimize, Style::Fade, shown, shown, icon);
         assert!((from.alpha - 1.0).abs() < 1e-9);
         assert!(to.alpha.abs() < 1e-9);
@@ -682,7 +699,12 @@ mod tests {
             running: Vec::new(),
             pending_open: Vec::new(),
         };
-        let output = Quad { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let output = Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
         let now = Instant::now();
         let window = test_window(7, Mode::Normal, false);
         assert!(!registry.advance(std::slice::from_ref(&window), now, output));
@@ -708,7 +730,12 @@ mod tests {
             running: Vec::new(),
             pending_open: Vec::new(),
         };
-        let output = Quad { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let output = Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
         let t0 = Instant::now();
         registry.advance(&[test_window(3, Mode::Normal, false)], t0, output);
         let minimized = registry.advance(&[test_window(3, Mode::Normal, true)], t0, output);
@@ -731,7 +758,12 @@ mod tests {
             running: Vec::new(),
             pending_open: Vec::new(),
         };
-        let output = Quad { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let output = Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
         let t0 = Instant::now();
         registry.advance(&[test_window(5, Mode::Normal, false)], t0, output);
         assert!(!registry.advance(&[test_window(5, Mode::Maximized, false)], t0, output));

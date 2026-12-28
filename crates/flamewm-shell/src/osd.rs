@@ -1304,13 +1304,19 @@ mod tests {
         state.observe_input_source(Some("alsa_input.mic"));
         assert!(!state.observe(Level::microphone(false), t0), "baseline");
         assert!(state.observe(Level::microphone(true), t0), "mute shows");
-        assert!(!state.observe(Level::microphone(true), t0), "repeat is quiet");
+        assert!(
+            !state.observe(Level::microphone(true), t0),
+            "repeat is quiet"
+        );
         // A different default source starts a fresh baseline: its first reading never shows.
         state.observe_input_source(Some("alsa_input.usb"));
         assert!(!state.observe(Level::microphone(false), t0));
         state.observe_input_source(None);
         state.observe_input_source(Some("alsa_input.usb"));
-        assert!(!state.observe(Level::microphone(true), t0), "return is not a change");
+        assert!(
+            !state.observe(Level::microphone(true), t0),
+            "return is not a change"
+        );
     }
 
     #[test]
@@ -1318,12 +1324,19 @@ mod tests {
         use crate::test_recorder::{NullDocument, Recording};
         let mut inner = NullDocument;
         let mut rec = Recording::new(&mut inner);
-        paint(&mut rec, Level::microphone(true), Some(Level::new(40, false, 100)))
-            .expect("microphone paint");
+        paint(
+            &mut rec,
+            Level::microphone(true),
+            Some(Level::new(40, false, 100)),
+        )
+        .expect("microphone paint");
         assert_eq!(rec.recorded.visible.get("osd-icon-mic-muted"), Some(&true));
         assert_eq!(rec.recorded.visible.get("osd-icon-mic"), Some(&false));
         assert_eq!(rec.recorded.visible.get("osd-icon-high"), Some(&false));
-        assert_eq!(rec.recorded.texts.get("osd-text").map(String::as_str), Some("Muted"));
+        assert_eq!(
+            rec.recorded.texts.get("osd-text").map(String::as_str),
+            Some("Muted")
+        );
     }
 
     #[test]

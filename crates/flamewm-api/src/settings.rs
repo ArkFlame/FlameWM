@@ -265,8 +265,12 @@ pub const IDLE_DIM_MINUTES_DEFAULT: u16 = 5;
 /// level. Input restores them. Zero is off. A missing or ill-typed value reads as the default.
 #[must_use]
 pub fn idle_dim_minutes(snapshot: &SettingsSnapshot) -> u16 {
-    let minutes = setting_integer(snapshot, "idleDimMinutes", i64::from(IDLE_DIM_MINUTES_DEFAULT))
-        .clamp(0, i64::from(IDLE_DIM_MINUTES_MAX));
+    let minutes = setting_integer(
+        snapshot,
+        "idleDimMinutes",
+        i64::from(IDLE_DIM_MINUTES_DEFAULT),
+    )
+    .clamp(0, i64::from(IDLE_DIM_MINUTES_MAX));
     u16::try_from(minutes).unwrap_or(0)
 }
 
@@ -435,10 +439,9 @@ mod typed_reader_tests {
             .values
             .insert("idleDimMinutes".into(), SettingValue::Integer(-5));
         assert_eq!(idle_dim_minutes(&snapshot), 0, "negative is off");
-        snapshot.values.insert(
-            "idleDimMinutes".into(),
-            SettingValue::Text("10".into()),
-        );
+        snapshot
+            .values
+            .insert("idleDimMinutes".into(), SettingValue::Text("10".into()));
         assert_eq!(idle_dim_minutes(&snapshot), 5, "ill-typed is the default");
     }
 

@@ -62,12 +62,8 @@ fn rasterise(radius: u32) -> Vec<ShadowPiece> {
             let mut bytes = Vec::with_capacity(sw as usize * sh as usize * 4);
             for y in sy..sy + sh {
                 for x in sx..sx + sw {
-                    let distance = rounded_distance(
-                        x as f32 + 0.5,
-                        y as f32 + 0.5,
-                        frame,
-                        radius as f32,
-                    );
+                    let distance =
+                        rounded_distance(x as f32 + 0.5, y as f32 + 0.5, frame, radius as f32);
                     // Premultiplied black: colour bytes are zero, so only alpha carries the cast.
                     let alpha = (outside_alpha(distance, spread) * 255.0).round() as u8;
                     bytes.extend_from_slice(&[0, 0, 0, alpha]);
@@ -128,7 +124,11 @@ impl ShadowCache {
         let size = (frame.w as u32, frame.h as u32);
         // The radius clamps to half the smaller side, as `nine_slice` and every backend clamp it.
         let radius = u32::from(radius).min(size.0 / 2).min(size.1 / 2);
-        if self.sets.get(&window).is_none_or(|set| set.radius != radius) {
+        if self
+            .sets
+            .get(&window)
+            .is_none_or(|set| set.radius != radius)
+        {
             let pieces = rasterise(radius);
             self.sets.insert(window, ShadowSet { radius, pieces });
         }

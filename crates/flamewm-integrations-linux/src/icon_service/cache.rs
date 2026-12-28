@@ -216,7 +216,11 @@ mod tests {
         };
         assert_eq!(queue.submit(high), Ok(IconSubmit::Enqueued));
         assert_eq!(
-            queue.displaced.iter().map(|key| (**key).clone()).collect::<Vec<_>>(),
+            queue
+                .displaced
+                .iter()
+                .map(|key| (**key).clone())
+                .collect::<Vec<_>>(),
             vec![key("first")],
             "the displaced Low job is owed a result"
         );

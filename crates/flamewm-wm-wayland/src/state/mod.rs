@@ -6,8 +6,8 @@ mod focus;
 mod frame_pacing;
 mod layout;
 mod spring;
-mod windows;
 pub(crate) mod transition;
+mod windows;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::scene_owed_to_output;
 #[cfg(feature = "drm")]
@@ -877,7 +877,12 @@ pub struct State {
     output_grids: RefCell<resize_pacing::OutputGrids<Output>>,
     /// The armed trailing-edge timer of `resize_pacing` and the deadline it was armed for. `None` when
     /// no timer is armed.
-    resize_paint_timer: Cell<Option<(smithay::reexports::calloop::RegistrationToken, std::time::Instant)>>,
+    resize_paint_timer: Cell<
+        Option<(
+            smithay::reexports::calloop::RegistrationToken,
+            std::time::Instant,
+        )>,
+    >,
     /// Why a running session has to end as a startup failure, set by the tty backend's first-frame
     /// deadline (`startup::FirstFrameGate`) and read by `main` after the loop, so the process exits
     /// non-zero.

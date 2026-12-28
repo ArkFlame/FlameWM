@@ -54,7 +54,9 @@ impl SwitcherThumb {
 /// size from the wire is untrusted: `2^31 x 2^31 x 4` wraps to `0` and would match an empty buffer.
 #[must_use]
 pub fn rgba_byte_len(width: u32, height: u32) -> Option<u64> {
-    u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)
 }
 
 #[cfg(test)]

@@ -328,7 +328,11 @@ mod tests {
             .or_default()
             .extend([(1_u32, 10_u64), (2, 10), (1, 10)]);
         forget_icon_requester(&mut requests, &key("a"), 1, 10);
-        assert_eq!(requests[&key("a")].len(), 2, "one duplicate ticket released");
+        assert_eq!(
+            requests[&key("a")].len(),
+            2,
+            "one duplicate ticket released"
+        );
         forget_icon_requester(&mut requests, &key("a"), 2, 10);
         forget_icon_requester(&mut requests, &key("a"), 1, 10);
         assert!(requests.is_empty(), "key dropped once no requester remains");

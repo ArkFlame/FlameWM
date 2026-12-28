@@ -53,8 +53,7 @@ impl ShellLoop {
                 // A full helper pipe refused the CLOSE2 and the lease is still held. Nothing else
                 // sends that close, so the retry timer resends it until it lands.
                 SupervisorError::WouldBlock => {
-                    self.quick_close_retry_at =
-                        Some(std::time::Instant::now() + QUICK_CLOSE_RETRY);
+                    self.quick_close_retry_at = Some(std::time::Instant::now() + QUICK_CLOSE_RETRY);
                 }
                 other => {
                     flamewm_api::diag_eprintln!(

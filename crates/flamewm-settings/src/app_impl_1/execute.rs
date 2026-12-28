@@ -1,5 +1,5 @@
-use super::*;
 use super::defaults_text::{application_settings, primary_handler_id};
+use super::*;
 use crate::settings_jobs::JobFollow;
 use flamewm_api::settings::SettingsChange;
 use flamewm_settings_core::SettingsJob;

@@ -92,7 +92,10 @@ pub(crate) fn set_live(enabled: bool) {
 /// Reads the `FLAMEWM_LOCK_ON_SLEEP` override. Same accepted values as the Wayland session.
 pub(crate) fn env_enabled() -> bool {
     matches!(
-        std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok().as_deref().map(str::trim),
+        std::env::var("FLAMEWM_LOCK_ON_SLEEP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
         Some("1" | "true" | "yes" | "on")
     )
 }
@@ -180,7 +183,12 @@ impl SleepLock {
 /// The `Inhibit` call for a `sleep` delay inhibitor. Its reply carries the descriptor.
 fn inhibit_call() -> Result<Message, String> {
     let mut call = Message::new_method_call(LOGIN, MANAGER_PATH, MANAGER_IF, "Inhibit")?;
-    call.append_all(("sleep", "FlameWM", "Lock the screen before suspend", "delay"));
+    call.append_all((
+        "sleep",
+        "FlameWM",
+        "Lock the screen before suspend",
+        "delay",
+    ));
     Ok(call)
 }
 
@@ -298,9 +306,8 @@ impl Inner {
         if self.inhibitor.borrow().is_some() || self.pending_inhibit.borrow().is_some() {
             return;
         }
-        let sent = inhibit_call().and_then(|call| {
-            self.bus.send(call).map_err(|error| error.to_string())
-        });
+        let sent =
+            inhibit_call().and_then(|call| self.bus.send(call).map_err(|error| error.to_string()));
         let serial = match sent {
             Ok(serial) => serial,
             Err(error) => {
@@ -312,9 +319,14 @@ impl Inner {
         let expire = Rc::clone(self);
         let timeout = match self.reactor.register_timer(BUS_TIMEOUT, move || {
             let mut pending = expire.pending_inhibit.borrow_mut();
-            if pending.as_ref().is_some_and(|pending| pending.serial == serial) {
+            if pending
+                .as_ref()
+                .is_some_and(|pending| pending.serial == serial)
+            {
                 pending.take();
-                eprintln!("flamewm: lock-on-sleep could not re-inhibit: logind did not reply in time");
+                eprintln!(
+                    "flamewm: lock-on-sleep could not re-inhibit: logind did not reply in time"
+                );
             }
         }) {
             Ok(token) => Some(token),

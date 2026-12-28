@@ -473,8 +473,7 @@ impl NotificationProvider {
     /// Recomputes the history's automatic Do Not Disturb from the setting, the fullscreen input and
     /// the held inhibitions. Called after every turn that may change an input.
     fn sync_auto_dnd(&mut self) {
-        let active =
-            self.auto_dnd_enabled && (self.fullscreen_dnd || !self.inhibitions.is_empty());
+        let active = self.auto_dnd_enabled && (self.fullscreen_dnd || !self.inhibitions.is_empty());
         self.history.set_auto_dnd(active);
     }
 

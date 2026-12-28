@@ -408,8 +408,14 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
 
 pub(crate) fn switcher_entry_wire_value(entry: &SwitcherEntry) -> WireValue {
     let mut dict = dict_of([
-        ("title", WireValue::String(super::encode::wire_text(&entry.title))),
-        ("appId", WireValue::String(super::encode::wire_text(&entry.app_id))),
+        (
+            "title",
+            WireValue::String(super::encode::wire_text(&entry.title)),
+        ),
+        (
+            "appId",
+            WireValue::String(super::encode::wire_text(&entry.app_id)),
+        ),
     ]);
     // Flags are written only when set; an older shell ignores them and a legacy payload decodes to false.
     if entry.minimised {

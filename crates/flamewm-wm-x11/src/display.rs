@@ -372,7 +372,10 @@ mod tests {
 
     #[test]
     fn a_good_output_reply_passes_through_unchanged() {
-        assert_eq!(output_reply_or_skip(7, "GetOutputInfo", Ok::<u8, &str>(3)), Some(3));
+        assert_eq!(
+            output_reply_or_skip(7, "GetOutputInfo", Ok::<u8, &str>(3)),
+            Some(3)
+        );
     }
 
     #[test]

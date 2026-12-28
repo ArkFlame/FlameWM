@@ -636,12 +636,7 @@ impl<C: Connection> Wm<'_, C> {
                     let sibling = bottom.unwrap_or(want.frame);
                     let started = std::time::Instant::now();
                     self.refresh_frame_shadow(
-                        want.frame,
-                        want.outer,
-                        win,
-                        generation,
-                        sibling,
-                        shape,
+                        want.frame, want.outer, win, generation, sibling, shape,
                     )?;
                     self.shadow_scene.stats.reshades += 1;
                     self.shadow_scene.stats.reshade_nanos +=
@@ -861,9 +856,10 @@ impl<C: Connection> Wm<'_, C> {
                 .frame_shadows
                 .get(&frame)
                 .is_some_and(|held| held.shape != shape);
-        let held = self.frame_shadows.get(&frame).filter(|held| {
-            held.win == win && !update_shape && held.state.shaded == outer
-        });
+        let held = self
+            .frame_shadows
+            .get(&frame)
+            .filter(|held| held.win == win && !update_shape && held.state.shaded == outer);
         let shown = self.refresh_shadow(outer, win, sibling, update_shape, shape, held)?;
         match shown {
             ShadowUpdate::Painted { raw, pixmap } => {

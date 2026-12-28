@@ -151,11 +151,7 @@ fn corner_inset(row: u32, radius: u32) -> u32 {
 /// exposes at its corners lie inside the silhouette, at every corner.
 #[must_use]
 pub fn silhouette_radius(radius: u32, spread: u32) -> u32 {
-    if radius == 0 {
-        0
-    } else {
-        radius + spread
-    }
+    if radius == 0 { 0 } else { radius + spread }
 }
 
 /// Visible row spans `(row, x_start, x_end_exclusive)` of the shadow window.
@@ -445,7 +441,10 @@ mod tests {
         // 125% scale: the reach is 18 px, so the window grows by 18 on every side.
         let area = shadow_rect(FRAME, 18);
         assert_eq!((area.x, area.y), (FRAME.x - 18, FRAME.y - 18));
-        assert_eq!((area.width, area.height), (FRAME.width + 36, FRAME.height + 36));
+        assert_eq!(
+            (area.width, area.height),
+            (FRAME.width + 36, FRAME.height + 36)
+        );
     }
 
     #[test]
@@ -790,7 +789,12 @@ mod tests {
             ShadowAction::Noop
         );
         assert_eq!(
-            plan_shadow(Some(shaded(FRAME, generation)), FRAME, false, generation + 1),
+            plan_shadow(
+                Some(shaded(FRAME, generation)),
+                FRAME,
+                false,
+                generation + 1
+            ),
             ShadowAction::Reshade,
             "a root change still reshades"
         );

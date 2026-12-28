@@ -393,7 +393,9 @@ mod tests {
         assert!(out_of_descriptors(&os(Errno::NOBUFS)));
         assert!(out_of_descriptors(&os(Errno::NOMEM)));
         assert!(!out_of_descriptors(&os(Errno::INTR)));
-        assert!(!out_of_descriptors(&io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(!out_of_descriptors(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
     }
 
     #[test]

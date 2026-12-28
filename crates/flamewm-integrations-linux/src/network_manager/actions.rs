@@ -663,7 +663,11 @@ impl NetworkManagerProvider {
             wifi_can_join(wifi) && !scan_interface.is_empty() && wifi.interface == scan_interface
         });
         preferred
-            .or_else(|| self.wifi_devices.iter().find(|(_, wifi)| wifi_can_join(wifi)))
+            .or_else(|| {
+                self.wifi_devices
+                    .iter()
+                    .find(|(_, wifi)| wifi_can_join(wifi))
+            })
             .map(|(path, _)| path.clone())
             .ok_or_else(|| FlameError::unavailable("no Wi-Fi device can join a network"))
     }
@@ -1239,7 +1243,10 @@ fn wifi_can_join(wifi: &WifiDevice) -> bool {
 
 /// Settings for a network that does not broadcast its SSID. `hidden = true` tells NetworkManager to
 /// probe for it. A secret adds the WPA-PSK security section, as the secured join does.
-pub(super) fn hidden_wifi_settings(ssid: &[u8], secret: Option<String>) -> FlameResult<MessageItem> {
+pub(super) fn hidden_wifi_settings(
+    ssid: &[u8],
+    secret: Option<String>,
+) -> FlameResult<MessageItem> {
     let wireless = string_dict(
         "hidden wireless",
         vec![

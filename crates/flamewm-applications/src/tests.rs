@@ -296,7 +296,10 @@ fn spawned_application_is_reaped_after_exit() {
 fn spawn_of_a_missing_program_is_an_error() {
     let mut missing = Command::new("/nonexistent/flamewm-no-such-app");
     let result = spawn_reaped_with_id(&mut missing, None, None);
-    assert!(result.is_err(), "a program that cannot start must report an error");
+    assert!(
+        result.is_err(),
+        "a program that cannot start must report an error"
+    );
 }
 
 #[test]
@@ -859,8 +862,14 @@ fn identity_matches_dolphin_by_startup_wm_class() {
 fn window_app_id_canonicalises_a_bare_class_to_the_desktop_entry() {
     let catalog = identity_catalog();
     // A Wayland app_id is one class token: it resolves to the entry the launcher pins, as X11 does.
-    assert_eq!(catalog.window_app_id("", "dolphin"), "org.kde.dolphin.desktop");
-    assert_eq!(catalog.window_app_id("", "Dolphin"), "org.kde.dolphin.desktop");
+    assert_eq!(
+        catalog.window_app_id("", "dolphin"),
+        "org.kde.dolphin.desktop"
+    );
+    assert_eq!(
+        catalog.window_app_id("", "Dolphin"),
+        "org.kde.dolphin.desktop"
+    );
     // Without a match the id is the lowercased class; a blank class is `unknown`.
     assert_eq!(catalog.window_app_id("", "Unlisted.App"), "unlisted.app");
     assert_eq!(catalog.window_app_id("", "  "), "unknown");

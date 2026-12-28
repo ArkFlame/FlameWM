@@ -35,8 +35,8 @@ use x11rb::{CURRENT_TIME, NONE};
 
 use crate::history::{ClipHistory, Item, wipe};
 use crate::{
-    Clipboard, HistoryRequest, LOCK_COUNT, MAX_ITEM_BYTES, MAX_READ_BYTES, WAKE_PROPERTY, codec, err,
-    intern, owner, take_requests,
+    Clipboard, HistoryRequest, LOCK_COUNT, MAX_ITEM_BYTES, MAX_READ_BYTES, WAKE_PROPERTY, codec,
+    err, intern, owner, take_requests,
 };
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
@@ -359,7 +359,12 @@ fn fetch(clipboard: &Clipboard, selection: Atom, offered: &[Atom], offer: Offer)
         .or_else(|| {
             offered
                 .contains(&offer.png)
-                .then(|| clipboard.get_png_within(selection, MAX_ITEM_BYTES).ok().flatten())
+                .then(|| {
+                    clipboard
+                        .get_png_within(selection, MAX_ITEM_BYTES)
+                        .ok()
+                        .flatten()
+                })
                 .flatten()
                 .filter(|bytes| codec::is_png(bytes))
                 .map(|bytes| Item::Png(codec::shared(bytes)))
@@ -528,7 +533,9 @@ fn follow_primary(
         }
         Action::Fetch => {
             let (item, begun) = acquire(clipboard, conn, selection, offer, gate, note.owner);
-            let kept = item.as_ref().map(|_| (note.owner, note.selection_timestamp));
+            let kept = item
+                .as_ref()
+                .map(|_| (note.owner, note.selection_timestamp));
             pinned.replace(item, kept);
             gate.kept_primary(begun);
         }
@@ -640,7 +647,10 @@ fn spawn_lock_watcher(display: Option<String>, atoms: (Atom, Atom, Atom)) -> Res
 /// Waits for the lock property on the root window and, on each write, advances `LOCK_COUNT` and evicts
 /// `selection` and `primary`. The count advances before the eviction, so a reader that sees the
 /// eviction also sees the new count.
-fn watch_lock(display: Option<&str>, (selection, primary, clear): (Atom, Atom, Atom)) -> Result<(), String> {
+fn watch_lock(
+    display: Option<&str>,
+    (selection, primary, clear): (Atom, Atom, Atom),
+) -> Result<(), String> {
     let (conn, screen) = crate::connect::connect(display)?;
     let root = conn.setup().roots[screen].root;
     conn.change_window_attributes(
@@ -718,8 +728,7 @@ fn run(display: Option<&str>) -> Result<(), String> {
     let epoch: &AtomicU64 = &LOCK_COUNT;
     let mut applied = epoch.load(Ordering::Acquire);
     let mut gate = LockGate::default();
-    if let Err(error) =
-        spawn_lock_watcher(display.map(str::to_owned), (selection, primary, clear))
+    if let Err(error) = spawn_lock_watcher(display.map(str::to_owned), (selection, primary, clear))
     {
         eprintln!("flamewm: clipboard lock watcher not started: {error}");
     }

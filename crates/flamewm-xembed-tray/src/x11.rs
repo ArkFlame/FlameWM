@@ -20,7 +20,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 use flamewm_api::{FlameError, FlameResult};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{self, ConnectionExt as _, ReportLevel};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
@@ -315,11 +315,7 @@ impl XEmbedTray {
             return Ok(None);
         }
         let conn = &self.conn;
-        let Ok(geometry) = conn
-            .get_geometry(window)
-            .map_err(x11_error)?
-            .reply()
-        else {
+        let Ok(geometry) = conn.get_geometry(window).map_err(x11_error)?.reply() else {
             return Ok(None);
         };
         let (width, height) = (u32::from(geometry.width), u32::from(geometry.height));
@@ -588,12 +584,7 @@ impl XEmbedTray {
         if self.docked.contains_key(&window) {
             return Ok(None);
         }
-        let Ok(geometry) = self
-            .conn
-            .get_geometry(window)
-            .map_err(x11_error)?
-            .reply()
-        else {
+        let Ok(geometry) = self.conn.get_geometry(window).map_err(x11_error)?.reply() else {
             return Ok(None);
         };
         let width = geometry.width.clamp(1, MAX_ICON_EDGE as u16);
@@ -773,7 +764,12 @@ fn pick_visual(screen: &Screen) -> VisualPick {
         .allowed_depths
         .iter()
         .filter(|depth| depth.depth == 32)
-        .flat_map(|depth| depth.visuals.iter().map(move |visual| (depth.depth, visual)))
+        .flat_map(|depth| {
+            depth
+                .visuals
+                .iter()
+                .map(move |visual| (depth.depth, visual))
+        })
         .find(|(_, visual)| visual.class == VisualClass::TRUE_COLOR)
         .map_or(
             VisualPick {

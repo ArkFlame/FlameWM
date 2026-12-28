@@ -314,7 +314,10 @@ mod tests {
         assert_eq!(exit_step(0, Duration::ZERO), ExitStep::Proceed);
         assert_eq!(exit_step(0, grace * 2), ExitStep::Proceed);
         assert_eq!(exit_step(1, Duration::ZERO), ExitStep::Wait);
-        assert_eq!(exit_step(3, grace - Duration::from_millis(1)), ExitStep::Wait);
+        assert_eq!(
+            exit_step(3, grace - Duration::from_millis(1)),
+            ExitStep::Wait
+        );
         assert_eq!(exit_step(1, grace), ExitStep::Cancel);
         assert_eq!(exit_step(2, grace * 3), ExitStep::Cancel);
     }
@@ -327,7 +330,10 @@ mod tests {
         assert_eq!(wait.action, ExitAction::Power(PowerVerb::Poweroff));
         // The request did not end the wait: the windows still decide.
         assert_eq!(exit_step(2, Duration::ZERO), ExitStep::Wait);
-        assert_eq!(exit_step(2, CLOSE_GRACE - Duration::from_millis(1)), ExitStep::Wait);
+        assert_eq!(
+            exit_step(2, CLOSE_GRACE - Duration::from_millis(1)),
+            ExitStep::Wait
+        );
         assert_eq!(exit_step(2, CLOSE_GRACE), ExitStep::Cancel);
     }
 
@@ -359,10 +365,22 @@ mod tests {
     #[test]
     fn every_action_has_its_own_forced_label() {
         assert_eq!(ExitAction::Logout.force_label(), "Log out anyway");
-        assert_eq!(ExitAction::Power(PowerVerb::Reboot).force_label(), "Restart anyway");
-        assert_eq!(ExitAction::Power(PowerVerb::Poweroff).force_label(), "Shut down anyway");
-        assert_eq!(ExitAction::Power(PowerVerb::Suspend).force_label(), "Suspend anyway");
-        assert_eq!(ExitAction::Power(PowerVerb::Hibernate).force_label(), "Hibernate anyway");
+        assert_eq!(
+            ExitAction::Power(PowerVerb::Reboot).force_label(),
+            "Restart anyway"
+        );
+        assert_eq!(
+            ExitAction::Power(PowerVerb::Poweroff).force_label(),
+            "Shut down anyway"
+        );
+        assert_eq!(
+            ExitAction::Power(PowerVerb::Suspend).force_label(),
+            "Suspend anyway"
+        );
+        assert_eq!(
+            ExitAction::Power(PowerVerb::Hibernate).force_label(),
+            "Hibernate anyway"
+        );
     }
 
     #[test]
@@ -391,7 +409,10 @@ mod tests {
         let (summary, body) = unclosable_notice(ExitAction::Logout, &titles);
         assert_eq!(summary, "Logout: some windows cannot be asked to close");
         assert!(body.contains("Old tool"), "{body}");
-        assert!(body.ends_with("Save their work, then close them."), "{body}");
+        assert!(
+            body.ends_with("Save their work, then close them."),
+            "{body}"
+        );
     }
 
     #[test]
@@ -428,7 +449,10 @@ mod tests {
         );
         let titles = ["Notes".to_owned(), "Draft".to_owned()];
         let (_, plural) = pending_notice(ExitAction::Logout, &titles);
-        assert!(plural.starts_with("Asking Notes, Draft to close."), "{plural}");
+        assert!(
+            plural.starts_with("Asking Notes, Draft to close."),
+            "{plural}"
+        );
         assert!(!plural.contains("again"), "{plural}");
     }
 
@@ -462,7 +486,10 @@ mod tests {
 
     #[test]
     fn a_successful_power_command_is_not_reported() {
-        assert_eq!(refusal_notice(ExitAction::Logout, ExitStatus::from_raw(0)), None);
+        assert_eq!(
+            refusal_notice(ExitAction::Logout, ExitStatus::from_raw(0)),
+            None
+        );
     }
 
     #[test]
@@ -479,7 +506,10 @@ mod tests {
 
     #[test]
     fn a_power_command_killed_by_a_signal_is_reported_too() {
-        let killed = refusal_notice(ExitAction::Power(PowerVerb::Reboot), ExitStatus::from_raw(9));
+        let killed = refusal_notice(
+            ExitAction::Power(PowerVerb::Reboot),
+            ExitStatus::from_raw(9),
+        );
         let (summary, body) = killed.expect("a signal exit is reported");
         assert_eq!(summary, "Restart refused");
         assert!(body.contains("a signal"), "{body}");

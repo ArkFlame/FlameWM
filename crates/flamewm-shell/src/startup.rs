@@ -507,6 +507,10 @@ pub(super) fn execute() -> Result<(), String> {
     // is shown (app/timers.rs `minute_chain_arm`); the flag it sets is `clock_due`.
     let clock_due = Arc::new(AtomicBool::new(false));
     let minute_handle = reactor.handle();
+    // Taken here: the run call below borrows the reactor mutably, and `loader_root` moves into
+    // the shell loop.
+    let shell_tick_handle = reactor.handle();
+    let shell_tick_icon_root = loader_root.clone();
     // One-shot (`repeat=false` drops after firing): frees the post-startup heap once,
     // 10s in. Not re-armed per tick — the recurring trim is the gated clock path.
     reactor
@@ -552,9 +556,13 @@ pub(super) fn execute() -> Result<(), String> {
     }
     {
         let tray_state = Rc::clone(&state);
-        if let Err(error) = start_bus_dial(&reactor.handle(), BusKind::Session, move |handle, opened| {
-            attach_tray_host(&tray_state, handle, opened);
-        }) {
+        if let Err(error) = start_bus_dial(
+            &reactor.handle(),
+            BusKind::Session,
+            move |handle, opened| {
+                attach_tray_host(&tray_state, handle, opened);
+            },
+        ) {
             flamewm_api::diag_eprintln!(
                 "flamewm-shell: StatusNotifier tray disabled (no tray items): {error}"
             );
@@ -845,8 +853,8 @@ pub(super) fn execute() -> Result<(), String> {
             let mut readiness_reported = false;
             let tick_notifications = Rc::clone(&notifications);
             let tick_dial = Rc::clone(&notification_dial);
-            let tick_handle = reactor.handle();
-            let tick_icon_root = loader_root.clone();
+            let tick_handle = shell_tick_handle;
+            let tick_icon_root = shell_tick_icon_root;
             move |runtime| {
                 // The notification bus dial has landed: build the host now, with the runtime its
                 // surfaces need, and attach it. A failure degrades to no notifications, as a failed
@@ -1402,23 +1410,38 @@ const CONTROL_SIGNAL_RULES: &[(&str, &str)] = &[
         flamewm_control_core::IFACE_SETTINGS,
         "SettingsSnapshotChanged",
     ),
-    (flamewm_control_core::IFACE_WINDOWS, "WindowsSnapshotChanged"),
+    (
+        flamewm_control_core::IFACE_WINDOWS,
+        "WindowsSnapshotChanged",
+    ),
     (
         flamewm_control_core::IFACE_WORKSPACES,
         "WorkspacesSnapshotChanged",
     ),
     (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
-    (flamewm_control_core::IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
+    (
+        flamewm_control_core::IFACE_DISPLAYS,
+        "DisplaysSnapshotChanged",
+    ),
     (flamewm_control_core::IFACE_SYSTEM, "SystemSnapshotChanged"),
     (flamewm_control_core::IFACE_SYSTEM, "SystemChanged"),
-    (flamewm_control_core::IFACE_RESOURCE_SCHEDULER, "StatusChanged"),
+    (
+        flamewm_control_core::IFACE_RESOURCE_SCHEDULER,
+        "StatusChanged",
+    ),
     (flamewm_control_core::IFACE_ROOT, "SessionLocked"),
     (flamewm_control_core::IFACE_ROOT, "SessionUnlocked"),
     (flamewm_control_core::IFACE_ROOT, "SessionResumed"),
     (flamewm_control_core::IFACE_ROOT, "StartMenuToggleRequested"),
     (flamewm_control_core::IFACE_ROOT, "LauncherToggleRequested"),
-    (flamewm_control_core::IFACE_ROOT, "TransientDismissRequested"),
-    (flamewm_control_core::IFACE_ROOT, "ClipboardHistoryRequested"),
+    (
+        flamewm_control_core::IFACE_ROOT,
+        "TransientDismissRequested",
+    ),
+    (
+        flamewm_control_core::IFACE_ROOT,
+        "ClipboardHistoryRequested",
+    ),
     (flamewm_control_core::IFACE_ROOT, "WindowSwitcherChanged"),
 ];
 
@@ -1450,16 +1473,14 @@ fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), Boots
             let scope = flamewm_profiler::ProfilePoint::new("shell.startup.control_subscribe");
             let _s = scope.start();
             match signal_dial.wait_for(budget_until(deadline)) {
-                Some(Ok(pump)) => {
-                    ControlSignalClient::attach_scoped_signals(
-                        pump,
-                        CONTROL_SIGNAL_RULES,
-                        budget_until(deadline),
-                    )
-                    .map_err(|error| {
-                        BootstrapFailure::new(format!("subscribe control signals: {error}"))
-                    })
-                }
+                Some(Ok(pump)) => ControlSignalClient::attach_scoped_signals(
+                    pump,
+                    CONTROL_SIGNAL_RULES,
+                    budget_until(deadline),
+                )
+                .map_err(|error| {
+                    BootstrapFailure::new(format!("subscribe control signals: {error}"))
+                }),
                 Some(Err(error)) => Err(BootstrapFailure::new(format!(
                     "subscribe control signals: {error}"
                 ))),

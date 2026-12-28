@@ -220,9 +220,9 @@ impl LanguageTag {
     /// `None` for an empty tag, one longer than [`LANGUAGE_TAG_CAP`], or one whose `-` separated
     /// parts are not all ASCII alphanumeric.
     fn new(tag: &str) -> Option<Self> {
-        let parts_valid = tag.split('-').all(|part| {
-            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
+        let parts_valid = tag
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()));
         if tag.len() > LANGUAGE_TAG_CAP || !parts_valid {
             return None;
         }
@@ -654,7 +654,9 @@ enum FontSlot {
     Unsearched,
     /// Searched with no usable font. Searched again once `retry_at` has passed, so a font installed
     /// later is picked up without an `unload`.
-    NoFont { retry_at: std::time::Instant },
+    NoFont {
+        retry_at: std::time::Instant,
+    },
     Loaded(Box<FontCache>),
 }
 
@@ -1997,10 +1999,8 @@ mod tests {
         std::fs::write(root.join("DejaVuSans.ttf"), b"").expect("candidate file");
         std::fs::write(nested.join("IBMPlexSans-Regular.ttf"), b"").expect("candidate file");
         let mut seen = Vec::new();
-        let completed = visit_candidates(
-            &root,
-            4,
-            &mut |priority: usize, path: &std::path::Path| {
+        let completed =
+            visit_candidates(&root, 4, &mut |priority: usize, path: &std::path::Path| {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -2008,17 +2008,13 @@ mod tests {
                     .to_owned();
                 seen.push((priority, name));
                 true
-            },
-        );
+            });
         let mut stopped = Vec::new();
-        let stopped_completed = visit_candidates(
-            &root,
-            4,
-            &mut |priority: usize, _path: &std::path::Path| {
+        let stopped_completed =
+            visit_candidates(&root, 4, &mut |priority: usize, _path: &std::path::Path| {
                 stopped.push(priority);
                 false
-            },
-        );
+            });
         std::fs::remove_dir_all(&root).expect("remove scratch font tree");
         assert!(completed);
         assert_eq!(

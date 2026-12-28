@@ -1522,7 +1522,11 @@ fn auto_dnd_silences_normal_popups_like_the_user_switch() {
     inbox.notify("chat", "quiet", 1);
     assert_eq!(inbox.notifications.len(), 0);
     assert_eq!(inbox.updates.len(), 0);
-    assert_eq!(inbox.history.len(), 1, "the suppressed popup is still recorded");
+    assert_eq!(
+        inbox.history.len(),
+        1,
+        "the suppressed popup is still recorded"
+    );
 
     inbox.notify("chat", "alarm", 2);
     assert_eq!(inbox.notifications.len(), 1, "critical still shows");
@@ -1614,7 +1618,9 @@ fn inhibit_is_released_by_its_owner_only() {
     );
     assert!(!inbox.inhibitions.is_empty());
 
-    assert!(is_method_return(&inbox.call(&uninhibit_call(":1.40", cookie))));
+    assert!(is_method_return(
+        &inbox.call(&uninhibit_call(":1.40", cookie))
+    ));
     assert!(inbox.inhibitions.is_empty(), "the owner's release drops it");
 }
 

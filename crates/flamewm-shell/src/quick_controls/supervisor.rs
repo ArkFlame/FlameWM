@@ -758,7 +758,10 @@ mod tests {
         sup.restarts = 1;
         sup.last_exit_at = Some(Instant::now());
         sup.stable_run = Duration::from_secs(3600);
-        assert!(!sup.restart_allowed(), "a recent exit keeps the spent budget");
+        assert!(
+            !sup.restart_allowed(),
+            "a recent exit keeps the spent budget"
+        );
         assert_eq!(sup.restart_count(), 1, "a refused check spends nothing");
         sup.stable_run = Duration::ZERO;
         assert!(sup.restart_allowed(), "quiet time refills the budget");

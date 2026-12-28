@@ -1,5 +1,5 @@
 use super::*;
-use crate::TransferIntent;
+use super::super::super::TransferIntent;
 use flamewm_explorer::ops::Verdict;
 use std::path::PathBuf;
 use std::sync::mpsc;

@@ -42,7 +42,7 @@ pub const fn step_percent(current: u8, up: bool) -> u8 {
 /// The level an output is dimmed to: `IDLE_DIM_PERCENT` of `percent`, within the adjustable range.
 #[must_use]
 pub const fn dimmed_percent(percent: u8) -> u8 {
-    let scaled = u32::from(clamp_percent(percent)) * IDLE_DIM_PERCENT as u32 / 100;
+    let scaled = clamp_percent(percent) as u32 * IDLE_DIM_PERCENT as u32 / 100;
     clamp_percent(scaled as u8)
 }
 
@@ -155,10 +155,7 @@ mod tests {
     #[test]
     fn idle_dim_is_off_for_zero_minutes() {
         assert_eq!(idle_dim_after(0), None);
-        assert_eq!(
-            idle_dim_after(5),
-            Some(std::time::Duration::from_secs(300))
-        );
+        assert_eq!(idle_dim_after(5), Some(std::time::Duration::from_secs(300)));
     }
 
     #[test]

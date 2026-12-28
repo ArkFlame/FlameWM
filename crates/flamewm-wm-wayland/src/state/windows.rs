@@ -62,11 +62,15 @@ impl State {
         // Repeat comes from the saved `keyboardRepeatDelayMs` / `keyboardRepeatRate`; with no settings
         // file it is `DEFAULT_KEYBOARD_REPEAT`, KDE Plasma's 600 ms and 25/s. `add_keyboard` takes the
         // delay first, unlike `change_repeat_info`.
-        let keyboard_repeat = crate::control::startup_settings().map_or(
-            DEFAULT_KEYBOARD_REPEAT,
-            |settings| (settings.keyboard_repeat_delay_ms, settings.keyboard_repeat_rate),
-        );
-        let (repeat_delay, repeat_rate) = (i32::from(keyboard_repeat.0), i32::from(keyboard_repeat.1));
+        let keyboard_repeat =
+            crate::control::startup_settings().map_or(DEFAULT_KEYBOARD_REPEAT, |settings| {
+                (
+                    settings.keyboard_repeat_delay_ms,
+                    settings.keyboard_repeat_rate,
+                )
+            });
+        let (repeat_delay, repeat_rate) =
+            (i32::from(keyboard_repeat.0), i32::from(keyboard_repeat.1));
         // The keymap is the startup layout: the login screen's in greeter mode, the saved one otherwise.
         // A refused keymap falls back to the default inside `install_seat_keyboard`, which returns the
         // layout that is live; only a failure of the default itself is fatal.
@@ -445,7 +449,11 @@ impl State {
             }
             return;
         }
-        if self.titles.get(&id).is_some_and(|current| *current == title) {
+        if self
+            .titles
+            .get(&id)
+            .is_some_and(|current| *current == title)
+        {
             return;
         }
         self.titles.insert(id, title);

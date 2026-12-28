@@ -631,7 +631,12 @@ impl<C: Connection> Wm<'_, C> {
     /// Connector name of the output under the pointer, which takes the brightness keys. `None` when
     /// the pointer is on another screen or outside every output.
     pub(crate) fn pointer_output_connector(&self) -> Option<String> {
-        let reply = self.conn.query_pointer(self.screen().root).ok()?.reply().ok()?;
+        let reply = self
+            .conn
+            .query_pointer(self.screen().root)
+            .ok()?
+            .reply()
+            .ok()?;
         if !reply.same_screen {
             return None;
         }

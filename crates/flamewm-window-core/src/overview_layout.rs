@@ -75,12 +75,7 @@ pub fn grid_layout(sizes: &[Size], screen: Rect) -> Vec<Rect> {
             let cell_x = left + col as i32 * (cell_w + CELL_GAP);
             let cell_y = top + row as i32 * (cell_h + CELL_GAP);
             let (w, h) = thumb_size(*size, cell_w, cell_h);
-            Rect::new(
-                cell_x + (cell_w - w) / 2,
-                cell_y + (cell_h - h) / 2,
-                w,
-                h,
-            )
+            Rect::new(cell_x + (cell_w - w) / 2, cell_y + (cell_h - h) / 2, w, h)
         })
         .collect()
 }
@@ -195,10 +190,19 @@ mod tests {
             let thumbs = grid_layout(&sizes, SCREEN);
             assert_eq!(thumbs.len(), count, "count {count}");
             for (index, thumb) in thumbs.iter().enumerate() {
-                assert!(thumb.width > 0 && thumb.height > 0, "count {count} index {index}");
-                assert!(inside(*thumb, SCREEN), "count {count} index {index}: {thumb:?}");
+                assert!(
+                    thumb.width > 0 && thumb.height > 0,
+                    "count {count} index {index}"
+                );
+                assert!(
+                    inside(*thumb, SCREEN),
+                    "count {count} index {index}: {thumb:?}"
+                );
                 for other in &thumbs[index + 1..] {
-                    assert!(!overlaps(*thumb, *other), "count {count}: {thumb:?} vs {other:?}");
+                    assert!(
+                        !overlaps(*thumb, *other),
+                        "count {count}: {thumb:?} vs {other:?}"
+                    );
                 }
             }
         }

@@ -105,11 +105,8 @@ pub fn project_calendar(
                 // labels derive from the same grid, so they are written with it and stay cached.
                 for row in 0..6usize {
                     let monday = &grid.cells[row * 7];
-                    let week = flamewm_shell_core::iso_week_number(
-                        monday.year,
-                        monday.month,
-                        monday.day,
-                    );
+                    let week =
+                        flamewm_shell_core::iso_week_number(monday.year, monday.month, monday.day);
                     id.clear();
                     let _ = write!(id, "calendar-wk-{}", row + 1);
                     day_text.clear();
@@ -257,8 +254,14 @@ mod calendar_tests {
         assert_eq!(shown.visible.get("calendar-wk-6"), Some(&true));
         assert!(shown.backgrounds.get("calendar-weeks").is_some());
         // September 2026 grid: row 1 opens Mon Aug 31 (ISO week 36), row 2 opens Mon Sep 7 (37).
-        assert_eq!(shown.texts.get("calendar-wk-1").map(String::as_str), Some("36"));
-        assert_eq!(shown.texts.get("calendar-wk-2").map(String::as_str), Some("37"));
+        assert_eq!(
+            shown.texts.get("calendar-wk-1").map(String::as_str),
+            Some("36")
+        );
+        assert_eq!(
+            shown.texts.get("calendar-wk-2").map(String::as_str),
+            Some("37")
+        );
         assert!(shown.texts.contains_key("calendar-wk-6"));
     }
 

@@ -1216,7 +1216,8 @@ impl BluetoothDeviceControl {
     /// Time until the next reconnect attempt; `None` while the bus is connected.
     #[must_use]
     pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
-        self.next_reconnect_at().map(|at| at.saturating_duration_since(now))
+        self.next_reconnect_at()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     /// The instant the in-flight `GetManagedObjects` expires, or `None` when none is in flight. A lost

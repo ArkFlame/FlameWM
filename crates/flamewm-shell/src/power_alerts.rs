@@ -74,7 +74,10 @@ impl PowerAlertTracker {
             PowerState::Unknown => return alerts,
         };
         let percent = power.percent;
-        if self.on_battery.is_some_and(|previous| previous != on_battery) {
+        if self
+            .on_battery
+            .is_some_and(|previous| previous != on_battery)
+        {
             alerts.push(if on_battery {
                 PowerAlert::OnBattery { percent }
             } else {
@@ -127,9 +130,7 @@ pub fn notice(alert: PowerAlert) -> Notice {
         },
         PowerAlert::Critical { percent } => Notice {
             summary: "Battery critically low",
-            body: format!(
-                "{percent}% remaining. Connect the power adapter now or save your work."
-            ),
+            body: format!("{percent}% remaining. Connect the power adapter now or save your work."),
             critical: true,
         },
     }
@@ -177,19 +178,27 @@ mod tests {
     #[test]
     fn first_reading_on_battery_sets_baseline_without_alert() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Discharging, 60)).is_empty());
-        assert!(tracker.observe(&reading(PowerState::Discharging, 59)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 60))
+            .is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 59))
+            .is_empty());
     }
 
     #[test]
     fn unplug_and_replug_raise_transition_alerts_once() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 80)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 80))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Discharging, 79)),
             vec![PowerAlert::OnBattery { percent: 79 }]
         );
-        assert!(tracker.observe(&reading(PowerState::Discharging, 79)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 79))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Charging, 79)),
             vec![PowerAlert::PluggedIn { percent: 79 }]
@@ -199,14 +208,18 @@ mod tests {
     #[test]
     fn full_counts_as_mains_power() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 99)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 99))
+            .is_empty());
         assert!(tracker.observe(&reading(PowerState::Full, 100)).is_empty());
     }
 
     #[test]
     fn empty_counts_as_battery_and_raises_critical_too() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 10)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 10))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Empty, 0)),
             vec![
@@ -219,7 +232,9 @@ mod tests {
     #[test]
     fn low_then_critical_alert_once_each_per_discharge() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 50)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 50))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Discharging, 15)),
             vec![
@@ -227,13 +242,19 @@ mod tests {
                 PowerAlert::Low { percent: 15 },
             ]
         );
-        assert!(tracker.observe(&reading(PowerState::Discharging, 14)).is_empty());
-        assert!(tracker.observe(&reading(PowerState::Discharging, 12)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 14))
+            .is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 12))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Discharging, 5)),
             vec![PowerAlert::Critical { percent: 5 }]
         );
-        assert!(tracker.observe(&reading(PowerState::Discharging, 4)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Discharging, 4))
+            .is_empty());
     }
 
     #[test]
@@ -248,7 +269,9 @@ mod tests {
     #[test]
     fn mains_return_rearms_the_low_alert() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 50)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 50))
+            .is_empty());
         assert_eq!(
             tracker.observe(&reading(PowerState::Discharging, 14)),
             vec![
@@ -272,8 +295,12 @@ mod tests {
     #[test]
     fn unknown_unavailable_and_absent_readings_leave_state_unchanged() {
         let mut tracker = PowerAlertTracker::default();
-        assert!(tracker.observe(&reading(PowerState::Charging, 50)).is_empty());
-        assert!(tracker.observe(&reading(PowerState::Unknown, 10)).is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Charging, 50))
+            .is_empty());
+        assert!(tracker
+            .observe(&reading(PowerState::Unknown, 10))
+            .is_empty());
         let unavailable = PowerSnapshot {
             available: ServiceAvailability::Unavailable,
             ..reading(PowerState::Discharging, 3)

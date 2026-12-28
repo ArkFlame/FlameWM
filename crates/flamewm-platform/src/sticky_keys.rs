@@ -169,7 +169,11 @@ mod tests {
         assert_eq!(sticky.on_key(other()).mods, 0, "the next key is plain");
 
         sticky.on_key(ctrl());
-        assert_eq!(sticky.latched(), CTRL, "the feature still latches after clear");
+        assert_eq!(
+            sticky.latched(),
+            CTRL,
+            "the feature still latches after clear"
+        );
     }
 
     #[test]

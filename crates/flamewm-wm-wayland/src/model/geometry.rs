@@ -129,7 +129,8 @@ pub(super) fn relayout_snapped(window: &mut Managed, target: SnapTarget, work: R
     let area = api_rect(work);
     if let Some((from, tile)) = window.snap_tile {
         let tile = flamewm_window_core::tiling::rescale_tile(tile, from, area);
-        let client = client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
+        let client =
+            client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
         if client.w >= window.client_min.0 && client.h >= window.client_min.1 {
             window.snap_tile = Some((area, tile));
             window.snap_frame = tile;

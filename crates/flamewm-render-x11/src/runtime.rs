@@ -267,8 +267,8 @@ where
             }
         };
         // A Normal window is the parent for portal dialogs for as long as its loop runs.
-        let portal_parent = (config.role == X11WindowRole::Normal)
-            .then(|| PortalParentScope::enter(app.window));
+        let portal_parent =
+            (config.role == X11WindowRole::Normal).then(|| PortalParentScope::enter(app.window));
         let x_fd = XConnectionNumber(display);
         let token =
             match reactor.register_raw_fd_with_action(x_fd, calloop::Interest::READ, |_, _| {

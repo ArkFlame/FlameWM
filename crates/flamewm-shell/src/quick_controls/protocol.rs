@@ -280,7 +280,10 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
     // The optional scale token is read and removed before the fixed-field arity checks below.
     let is_open = matches!(parts.first().copied(), Some("OPEN" | "OPEN2"));
     let scale_digits = if is_open {
-        parts.last().copied().and_then(|token| token.strip_prefix(SCALE_TOKEN_PREFIX))
+        parts
+            .last()
+            .copied()
+            .and_then(|token| token.strip_prefix(SCALE_TOKEN_PREFIX))
     } else {
         None
     };

@@ -749,11 +749,16 @@ mod tests {
     #[test]
     fn failed_probe_on_rebuild_keeps_the_wake_path() {
         let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
-        reg.request("DP-1", PowerMode::Off, OffReason::Idle).unwrap();
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle)
+            .unwrap();
         reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
         // A property read error on rebuild probes as no mechanism; the known one must survive it.
         reg.register("DP-1", Capability::None);
-        assert_eq!(reg.input_activity().len(), 1, "idle-off output stays wakeable");
+        assert_eq!(
+            reg.input_activity().len(),
+            1,
+            "idle-off output stays wakeable"
+        );
     }
 
     #[test]

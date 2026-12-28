@@ -8,20 +8,21 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::time::Duration;
 
-use dbus::strings::ErrorName;
 use dbus::Message;
+use dbus::strings::ErrorName;
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{
-    from_bus_daemon, BusKind, BusPump, BusWatch, MatchSubscription, MessageDisposition,
-    MessageItem, NameRequest,
+    BusKind, BusPump, BusWatch, MatchSubscription, MessageDisposition, MessageItem, NameRequest,
+    from_bus_daemon,
 };
 
 use crate::export::{
-    introspection_xml, properties, ItemView, PropertyMap, ERROR_INVALID_ARGS, ERROR_PROPERTY_READ_ONLY,
-    ERROR_UNKNOWN_INTERFACE, ERROR_UNKNOWN_OBJECT, ERROR_UNKNOWN_PROPERTY, INTROSPECTABLE_INTERFACE,
-    ITEM_INTERFACE, PROPERTIES_INTERFACE, WATCHER_INTERFACE, WATCHER_NAME, WATCHER_PATH,
+    ERROR_INVALID_ARGS, ERROR_PROPERTY_READ_ONLY, ERROR_UNKNOWN_INTERFACE, ERROR_UNKNOWN_OBJECT,
+    ERROR_UNKNOWN_PROPERTY, INTROSPECTABLE_INTERFACE, ITEM_INTERFACE, ItemView,
+    PROPERTIES_INTERFACE, PropertyMap, WATCHER_INTERFACE, WATCHER_NAME, WATCHER_PATH,
+    introspection_xml, properties,
 };
-use crate::sni::{click_for_method, item_bus_name, ITEM_PATH};
+use crate::sni::{ITEM_PATH, click_for_method, item_bus_name};
 use crate::{CapturedIcon, TrayClick};
 
 /// How long a well-known name request may wait for the bus before it is reported as failed.
@@ -303,7 +304,11 @@ fn get_property(state: &RefCell<State>, message: &Message) -> MessageDisposition
     };
     let window = window_of(state, message);
     let Some(window) = window else {
-        return error_reply(message, ERROR_UNKNOWN_OBJECT, "no item is exported under this name");
+        return error_reply(
+            message,
+            ERROR_UNKNOWN_OBJECT,
+            "no item is exported under this name",
+        );
     };
     if interface != ITEM_INTERFACE {
         return error_reply(
@@ -327,7 +332,11 @@ fn get_all(state: &RefCell<State>, message: &Message) -> MessageDisposition {
         return error_reply(message, ERROR_INVALID_ARGS, "GetAll takes one string");
     };
     let Some(window) = window_of(state, message) else {
-        return error_reply(message, ERROR_UNKNOWN_OBJECT, "no item is exported under this name");
+        return error_reply(
+            message,
+            ERROR_UNKNOWN_OBJECT,
+            "no item is exported under this name",
+        );
     };
     let map = if interface == ITEM_INTERFACE {
         state.borrow().properties_for(window).unwrap_or_default()
@@ -341,11 +350,19 @@ fn get_all(state: &RefCell<State>, message: &Message) -> MessageDisposition {
 /// loop forwards them after this callback returns.
 fn item_method(state: &RefCell<State>, message: &Message, member: &str) -> MessageDisposition {
     let Some(window) = window_of(state, message) else {
-        return error_reply(message, ERROR_UNKNOWN_OBJECT, "no item is exported under this name");
+        return error_reply(
+            message,
+            ERROR_UNKNOWN_OBJECT,
+            "no item is exported under this name",
+        );
     };
     if member == "Scroll" {
         if message.read2::<i32, &str>().is_err() {
-            return error_reply(message, ERROR_INVALID_ARGS, "Scroll takes an int and a string");
+            return error_reply(
+                message,
+                ERROR_INVALID_ARGS,
+                "Scroll takes an int and a string",
+            );
         }
         return MessageDisposition::Reply(message.method_return());
     }
@@ -371,7 +388,8 @@ fn window_of(state: &RefCell<State>, message: &Message) -> Option<u32> {
 
 fn bus_signal(state: &RefCell<State>, message: &Message) -> MessageDisposition {
     let sender = message.sender();
-    if !from_bus_daemon(sender.as_deref()) || message.member().as_deref() != Some("NameOwnerChanged")
+    if !from_bus_daemon(sender.as_deref())
+        || message.member().as_deref() != Some("NameOwnerChanged")
     {
         return MessageDisposition::Unhandled;
     }
@@ -422,7 +440,10 @@ mod tests {
             state.window_for_name("org.kde.StatusNotifierItem-7-66"),
             Some(0x42)
         );
-        assert_eq!(state.window_for_name("org.kde.StatusNotifierItem-7-67"), None);
+        assert_eq!(
+            state.window_for_name("org.kde.StatusNotifierItem-7-67"),
+            None
+        );
     }
 
     #[test]

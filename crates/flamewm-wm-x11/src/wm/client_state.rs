@@ -605,19 +605,22 @@ pub(super) fn read_full_property<C: Connection>(
     property: Atom,
     property_type: Atom,
 ) -> Result<Vec<u8>, ReplyError> {
-    assemble_property_pages(PROPERTY_CAP_BYTES, |offset| -> Result<(Vec<u8>, u32), ReplyError> {
-        let reply = conn
-            .get_property(
-                false,
-                window,
-                property,
-                property_type,
-                offset,
-                PROPERTY_PAGE_UNITS,
-            )?
-            .reply()?;
-        Ok((reply.value, reply.bytes_after))
-    })
+    assemble_property_pages(
+        PROPERTY_CAP_BYTES,
+        |offset| -> Result<(Vec<u8>, u32), ReplyError> {
+            let reply = conn
+                .get_property(
+                    false,
+                    window,
+                    property,
+                    property_type,
+                    offset,
+                    PROPERTY_PAGE_UNITS,
+                )?
+                .reply()?;
+            Ok((reply.value, reply.bytes_after))
+        },
+    )
 }
 
 /// Pure: assembles a property from its pages. `fetch(offset_units)` returns the page that starts at

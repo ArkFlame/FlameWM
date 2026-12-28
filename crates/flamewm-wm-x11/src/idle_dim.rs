@@ -62,7 +62,12 @@ pub(crate) fn turn(conn: &RustConnection) -> Result<(), Box<dyn Error>> {
     let inhibited = crate::inhibit::is_inhibited();
     let (desired, edge, armed, failed) = STATE.with_borrow_mut(|state| {
         let desired = if inhibited { 0 } else { state.configured };
-        (desired, std::mem::take(&mut state.edge), state.armed, state.failed)
+        (
+            desired,
+            std::mem::take(&mut state.edge),
+            state.armed,
+            state.failed,
+        )
     });
     if desired == 0 {
         disarm(conn);

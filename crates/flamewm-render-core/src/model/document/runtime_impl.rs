@@ -9,7 +9,7 @@ impl RuntimeDocument {
     }
 
     /// Last variable with `name` wins, matching the previous map-insert semantics.
-    pub(super) fn variable_by_name(&self, name: &str) -> Option<u16> {
+    pub(in crate::model) fn variable_by_name(&self, name: &str) -> Option<u16> {
         let end = self
             .variable_index
             .partition_point(|&index| (*self.document.variables[index as usize].name) <= *name);

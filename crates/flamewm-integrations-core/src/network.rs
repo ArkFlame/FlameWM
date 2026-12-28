@@ -839,7 +839,10 @@ mod tests {
     fn hidden_ssid_accepts_one_to_thirty_two_bytes_only() {
         assert!(hidden_ssid_bytes("").is_err());
         assert_eq!(hidden_ssid_bytes("a").expect("one byte"), b"a".to_vec());
-        assert_eq!(hidden_ssid_bytes(&"x".repeat(32)).expect("32 bytes").len(), 32);
+        assert_eq!(
+            hidden_ssid_bytes(&"x".repeat(32)).expect("32 bytes").len(),
+            32
+        );
         assert!(hidden_ssid_bytes(&"x".repeat(33)).is_err());
         // Two-byte UTF-8 characters count by bytes: sixteen of them fill 32 bytes exactly.
         assert!(hidden_ssid_bytes(&"é".repeat(16)).is_ok());
@@ -872,7 +875,11 @@ mod tests {
             .request_join_hidden("Office", Some("correct horse".to_owned()), generation)
             .expect("valid hidden join");
         assert!(!format!("{intent:?}").contains("correct horse"));
-        assert!(controller.request_join_hidden("", None, generation).is_err());
+        assert!(
+            controller
+                .request_join_hidden("", None, generation)
+                .is_err()
+        );
         assert!(
             controller
                 .request_join_hidden("Office", Some("short".to_owned()), generation)

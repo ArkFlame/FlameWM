@@ -129,7 +129,10 @@ mod tests {
         static RUNNING: AtomicBool = AtomicBool::new(true);
         let waiter = spawn_preview(Command::new("true"), &RUNNING).expect("spawn true");
         waiter.join().expect("waiter");
-        assert!(!RUNNING.load(Ordering::Acquire), "an exited preview frees its kind");
+        assert!(
+            !RUNNING.load(Ordering::Acquire),
+            "an exited preview frees its kind"
+        );
     }
 
     #[test]

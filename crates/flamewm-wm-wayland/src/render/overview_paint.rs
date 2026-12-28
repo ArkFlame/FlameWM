@@ -79,12 +79,7 @@ fn append_thumb(
             };
             // Thumbnails keep no corner radius: they are scaled previews, not clipped windows.
             Some(Elem::Animated(transition_overlay::animated(
-                program,
-                inner,
-                shown,
-                pose,
-                scale,
-                [0; 4],
+                program, inner, shown, pose, scale, [0; 4],
             )))
         }
         _ => None,

@@ -310,8 +310,14 @@ pub(crate) fn is_reachable(outputs: &[Rect], rect: Rect) -> bool {
     let (Some(left), Some(top), Some(right), Some(bottom)) = (
         outputs.iter().map(|o| i64::from(o.x)).min(),
         outputs.iter().map(|o| i64::from(o.y)).min(),
-        outputs.iter().map(|o| i64::from(o.x) + i64::from(o.w)).max(),
-        outputs.iter().map(|o| i64::from(o.y) + i64::from(o.h)).max(),
+        outputs
+            .iter()
+            .map(|o| i64::from(o.x) + i64::from(o.w))
+            .max(),
+        outputs
+            .iter()
+            .map(|o| i64::from(o.y) + i64::from(o.h))
+            .max(),
     ) else {
         return false;
     };

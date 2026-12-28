@@ -99,7 +99,12 @@ mod tests {
     #[test]
     fn pinned_launcher_without_window_is_a_member_but_not_running() {
         let entries = [
-            entry("p1", "editor", TaskEntryKind::PinnedSlot { window: None }, 0),
+            entry(
+                "p1",
+                "editor",
+                TaskEntryKind::PinnedSlot { window: None },
+                0,
+            ),
             entry("a1", "editor", window(1), 1),
         ];
         let groups = group_by_app(&entries);

@@ -128,21 +128,19 @@ impl GlobalDispatch<ZwlrGammaControlManagerV1, GammaGlobalData> for State {
         global_data: &GammaGlobalData,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        <GammaControlDispatch as GlobalDispatch<ZwlrGammaControlManagerV1, GammaGlobalData, State>>::bind(
-            state,
-            handle,
-            client,
-            resource,
-            global_data,
-            data_init,
-        );
+        <GammaControlDispatch as GlobalDispatch<
+            ZwlrGammaControlManagerV1,
+            GammaGlobalData,
+            State,
+        >>::bind(state, handle, client, resource, global_data, data_init);
     }
 
     fn can_view(client: Client, global_data: &GammaGlobalData) -> bool {
-        <GammaControlDispatch as GlobalDispatch<ZwlrGammaControlManagerV1, GammaGlobalData, State>>::can_view(
-            client,
-            global_data,
-        )
+        <GammaControlDispatch as GlobalDispatch<
+            ZwlrGammaControlManagerV1,
+            GammaGlobalData,
+            State,
+        >>::can_view(client, global_data)
     }
 }
 

@@ -535,7 +535,10 @@ fn greeter_start_ignores_the_user_settings_file() {
     let _ = std::fs::remove_file(&path);
     started.expect("greeter host starts");
     assert_eq!(cached_scale(&host), Some(100));
-    assert_eq!(persisted.expect("fixture left in place"), "scale.default=125\n");
+    assert_eq!(
+        persisted.expect("fixture left in place"),
+        "scale.default=125\n"
+    );
 }
 
 #[test]
@@ -960,17 +963,35 @@ fn clipboard_remove_drops_the_listed_entry_and_refuses_unknown_or_repeated_ids()
     };
     host.set_clipboard_history(vec![entry(3), entry(5)]);
 
-    host.request_clipboard_remove(5).expect("listed id is removed");
-    let listed: Vec<u64> = host.clipboard_history_snapshot().iter().map(|e| e.id).collect();
+    host.request_clipboard_remove(5)
+        .expect("listed id is removed");
+    let listed: Vec<u64> = host
+        .clipboard_history_snapshot()
+        .iter()
+        .map(|e| e.id)
+        .collect();
     assert_eq!(listed, vec![3], "the listing drops the entry at once");
-    assert_eq!(host.take_clipboard_request(), Some(ClipboardRequest::Remove(5)));
+    assert_eq!(
+        host.take_clipboard_request(),
+        Some(ClipboardRequest::Remove(5))
+    );
     assert_eq!(host.take_clipboard_request(), None);
 
-    let repeat = host.request_clipboard_remove(5).expect_err("a removed id is unknown");
+    let repeat = host
+        .request_clipboard_remove(5)
+        .expect_err("a removed id is unknown");
     assert_eq!(repeat.code, ErrorCode::NotFound);
-    let unknown = host.request_clipboard_remove(9).expect_err("an unlisted id is refused");
+    let unknown = host
+        .request_clipboard_remove(9)
+        .expect_err("an unlisted id is refused");
     assert_eq!(unknown.code, ErrorCode::NotFound);
-    let select = host.request_clipboard_select(5).expect_err("a removed id cannot be selected");
+    let select = host
+        .request_clipboard_select(5)
+        .expect_err("a removed id cannot be selected");
     assert_eq!(select.code, ErrorCode::NotFound);
-    assert_eq!(host.take_clipboard_request(), None, "refused calls queue nothing");
+    assert_eq!(
+        host.take_clipboard_request(),
+        None,
+        "refused calls queue nothing"
+    );
 }

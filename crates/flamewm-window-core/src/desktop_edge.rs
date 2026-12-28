@@ -494,7 +494,13 @@ mod tests {
         let t0 = Instant::now();
         // The pointer stays still, so only the side and the timing decide the dwell.
         let step = |prev, side, ms| {
-            drag_edge_ready_at(prev, 7u32, side, (1919, 500), t0 + Duration::from_millis(ms))
+            drag_edge_ready_at(
+                prev,
+                7u32,
+                side,
+                (1919, 500),
+                t0 + Duration::from_millis(ms),
+            )
         };
         let (pending, ready) = step(None, DragEdge::Right, 0);
         assert!(!ready);

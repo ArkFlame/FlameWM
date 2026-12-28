@@ -179,7 +179,9 @@ pub fn run_sweep(
         let journal = guard.read()?;
         report.skipped_records = journal.skipped_record_lines.len();
         for line_index in &journal.skipped_record_lines {
-            flamewm_api::diag_eprintln!("flamewm: skipped invalid resource journal record at line {line_index}");
+            flamewm_api::diag_eprintln!(
+                "flamewm: skipped invalid resource journal record at line {line_index}"
+            );
         }
         report.remaining = journal.records.len();
         let journal_boot = journal.boot_id;

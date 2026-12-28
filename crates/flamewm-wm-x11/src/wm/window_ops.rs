@@ -1,5 +1,5 @@
-use super::*;
 use super::close_policy::{CloseDecision, decide_close};
+use super::*;
 use crate::client::FrameMap;
 
 /// Why the frame's server-side mapped state changes. Every write to

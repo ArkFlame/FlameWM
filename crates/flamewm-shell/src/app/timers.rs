@@ -1017,8 +1017,7 @@ impl ShellLoop {
         // The default input's mute flag, from the same live-server gate as the sink. A different
         // default source is named first, so it re-baselines and its first reading never shows.
         let input = flamewm_shell::taskbar::status::audio::default_source_mute(&system.audio);
-        self.osd
-            .observe_input_source(input.map(|(name, _)| name));
+        self.osd.observe_input_source(input.map(|(name, _)| name));
         let microphone = input.map(|(_, muted)| flamewm_shell::osd::Level::microphone(muted));
         let feed = flamewm_shell::osd::Feed {
             volume,

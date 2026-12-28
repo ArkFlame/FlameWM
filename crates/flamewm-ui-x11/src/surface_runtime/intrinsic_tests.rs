@@ -28,8 +28,7 @@ fn output_scale_validation_falls_back_to_one() {
 fn device_constraint_scales_exact() {
     let (lw, lh) = device_constraint_to_logical(400.0, 300.0, 2.0).expect("scales");
     assert_eq!((lw, lh), (200.0, 150.0));
-    let (dw, dh) =
-        logical_intrinsic_to_device(200.0, 100.0, 2.0, 400.0, 300.0).expect("rescales");
+    let (dw, dh) = logical_intrinsic_to_device(200.0, 100.0, 2.0, 400.0, 300.0).expect("rescales");
     assert_eq!((dw, dh), (400.0, 200.0));
     // Exact scale-1.5 roundtrip.
     let (lw, lh) = device_constraint_to_logical(300.0, 150.0, 1.5).expect("scales");

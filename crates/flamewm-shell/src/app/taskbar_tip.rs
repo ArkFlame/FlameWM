@@ -173,9 +173,8 @@ impl ShellLoop {
         }
         if text != shown.text {
             let card = card_text(&text);
-            let _ = runtime.with_document(surface, |document| {
-                document.text("taskbar-tip-text", card)
-            });
+            let _ =
+                runtime.with_document(surface, |document| document.text("taskbar-tip-text", card));
             shown.text = text;
         }
     }

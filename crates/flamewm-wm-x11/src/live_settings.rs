@@ -327,10 +327,9 @@ mod switcher_all_workspaces_tests {
             SettingValue::Text("true".into()),
         );
         assert!(!switcher_all_workspaces_from_snapshot(&snapshot));
-        snapshot.values.insert(
-            "switcherAllWorkspaces".into(),
-            SettingValue::Boolean(false),
-        );
+        snapshot
+            .values
+            .insert("switcherAllWorkspaces".into(), SettingValue::Boolean(false));
         assert!(!switcher_all_workspaces_from_snapshot(&snapshot));
         snapshot
             .values

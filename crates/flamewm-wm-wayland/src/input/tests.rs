@@ -361,7 +361,10 @@ fn greeter_layout_is_read_from_the_export_text() {
 #[test]
 fn greeter_layout_falls_back_when_the_export_is_absent() {
     let missing = std::env::temp_dir()
-        .join(format!("flamewm-wayland-absent-export-{}", std::process::id()))
+        .join(format!(
+            "flamewm-wayland-absent-export-{}",
+            std::process::id()
+        ))
         .join("lock.toml");
     assert_eq!(
         greeter_keyboard_layout_at(&missing),

@@ -259,7 +259,9 @@ fn pattern_select_touches_only_the_rows_the_search_shows() {
     assert_eq!(tab.select_matching_filtered("*.png"), 1);
     assert_eq!(
         tab.selected_paths,
-        [hit_path_named("x.png")].into_iter().collect::<HashSet<_>>()
+        [hit_path_named("x.png")]
+            .into_iter()
+            .collect::<HashSet<_>>()
     );
 }
 

@@ -189,7 +189,10 @@ mod tests {
     fn window_id_is_the_stable_identity_string() {
         let map = properties(&view("", None));
         let id = map.get("Id").expect("Id is served");
-        let text = id.0.as_any().downcast_ref::<String>().expect("Id is a string");
+        let text =
+            id.0.as_any()
+                .downcast_ref::<String>()
+                .expect("Id is a string");
         assert_eq!(text, "4194311");
     }
 }

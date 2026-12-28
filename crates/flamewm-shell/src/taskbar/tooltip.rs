@@ -149,9 +149,7 @@ fn scaled(px: i32, scale: f32) -> i32 {
 
 /// Origin that centres a `size` span on the middle of `origin..origin + span`.
 fn centred(origin: i32, span: i32, size: i32) -> i32 {
-    origin
-        .saturating_add(span / 2)
-        .saturating_sub(size / 2)
+    origin.saturating_add(span / 2).saturating_sub(size / 2)
 }
 
 #[cfg(test)]
@@ -171,7 +169,10 @@ mod tests {
         let now = t0();
         let mut hover = TipHover::default();
         hover.enter(2, now);
-        assert_eq!(hover.poll(now + SHOW_DELAY - Duration::from_millis(1)), TipStep::Idle);
+        assert_eq!(
+            hover.poll(now + SHOW_DELAY - Duration::from_millis(1)),
+            TipStep::Idle
+        );
         assert_eq!(hover.poll(now + SHOW_DELAY), TipStep::Show(2));
         assert_eq!(hover.shown(), Some(2));
         assert_eq!(hover.poll(now + SHOW_DELAY * 2), TipStep::Idle);
@@ -222,7 +223,10 @@ mod tests {
         let moved = now + SHOW_DELAY + Duration::from_millis(5);
         hover.leave(3, moved);
         hover.enter(3, moved + Duration::from_millis(20));
-        assert_eq!(hover.poll(moved + Duration::from_millis(20)), TipStep::Show(3));
+        assert_eq!(
+            hover.poll(moved + Duration::from_millis(20)),
+            TipStep::Show(3)
+        );
         assert_eq!(hover.poll(moved + HIDE_LINGER * 2), TipStep::Idle);
         assert_eq!(hover.shown(), Some(3));
     }

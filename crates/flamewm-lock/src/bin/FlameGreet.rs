@@ -450,7 +450,11 @@ fn refusal_outcome(error: &ipc::LoginError, abandoned: bool) -> (Status, Option<
 fn advance_login(state: &mut Greeter, now: Instant) -> (Option<Instant>, bool) {
     // Copy the fields out first, so no borrow of `state.login` is alive while the arms below mutate it.
     let (started, abandoned, verdict) = match state.login.as_ref() {
-        Some(pending) => (pending.started, pending.abandoned, pending.result.try_recv()),
+        Some(pending) => (
+            pending.started,
+            pending.abandoned,
+            pending.result.try_recv(),
+        ),
         None => return (None, false),
     };
     let changed = match verdict {
@@ -556,11 +560,15 @@ fn handle_window_key(shared: &RefCell<Greeter>, key: Key) -> KeyFlow {
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).is_some() {
-        flamewm_api::diag_eprintln!("FlameGreet: takes no arguments; greetd starts it with GREETD_SOCK set");
+        flamewm_api::diag_eprintln!(
+            "FlameGreet: takes no arguments; greetd starts it with GREETD_SOCK set"
+        );
         return ExitCode::from(2);
     }
     let Some(socket) = ipc::socket_path_from_env() else {
-        flamewm_api::diag_eprintln!("FlameGreet: GREETD_SOCK is not set; FlameGreet must be started by greetd");
+        flamewm_api::diag_eprintln!(
+            "FlameGreet: GREETD_SOCK is not set; FlameGreet must be started by greetd"
+        );
         return ExitCode::FAILURE;
     };
     // Probe the socket so an unreachable greetd is reported here, not as a login error later.

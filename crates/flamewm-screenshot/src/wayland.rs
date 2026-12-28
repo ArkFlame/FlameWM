@@ -1498,6 +1498,7 @@ impl Dispatch<WlRegistry, ()> for Client {
             wl_registry::Event::GlobalRemove { name } => {
                 state.globals.retain(|(known, _, _)| *known != name);
             }
+            _ => {}
         }
     }
 }
@@ -1513,6 +1514,7 @@ impl Dispatch<WlCallback, Arc<AtomicBool>> for Client {
     ) {
         match event {
             wl_callback::Event::Done { .. } => done.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
 }

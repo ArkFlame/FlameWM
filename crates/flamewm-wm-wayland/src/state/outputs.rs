@@ -544,11 +544,8 @@ impl State {
             let work = self.work_area_on(&displaced.output);
             match mode {
                 Mode::Normal => {
-                    let home = crate::output_layout::migrate_rect(
-                        displaced.home,
-                        displaced.removed,
-                        work,
-                    );
+                    let home =
+                        crate::output_layout::migrate_rect(displaced.home, displaced.removed, work);
                     self.model.set_rect(id, home);
                 }
                 Mode::Maximized | Mode::Snapped(_) => self.model.refit_output(id, work),

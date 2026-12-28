@@ -1521,11 +1521,11 @@ mod tests {
         );
         assert_eq!(
             encoder_outcome(writer_error(), Ok(killed), false, None),
-            writer_error()
+            writer_error().map(Some)
         );
         assert_eq!(
             encoder_outcome(writer_error(), Err("wait failed".to_owned()), false, None),
-            writer_error()
+            writer_error().map(Some)
         );
         assert_eq!(
             encoder_outcome(Ok(record::Stats::default()), Ok(exited_one), false, None),
@@ -1571,14 +1571,17 @@ mod tests {
         let exited_one = std::process::ExitStatus::from_raw(1 << 8);
         let clean = std::process::ExitStatus::from_raw(0);
         // A stop keeps the file, and its counts are unknown: `None`, never a zero count.
-        assert_eq!(encoder_outcome(writer_error(), Ok(clean), true, None), Ok(None));
+        assert_eq!(
+            encoder_outcome(writer_error(), Ok(clean), true, None),
+            Ok(None)
+        );
         assert_eq!(
             encoder_outcome(writer_error(), Ok(exited_one), true, None),
             Ok(None)
         );
         assert_eq!(
             encoder_outcome(writer_error(), Err("wait failed".to_owned()), true, None),
-            writer_error()
+            writer_error().map(Some)
         );
     }
 

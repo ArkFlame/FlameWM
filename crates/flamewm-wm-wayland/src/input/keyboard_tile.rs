@@ -156,7 +156,8 @@ impl State {
         let tiles = flamewm_window_core::tiling::workspace_tiles(work_api, members.len());
         for (id, tile) in members.into_iter().zip(tiles) {
             let target = flamewm_window_core::tiling::nearest_snap_target(tile, work_api);
-            let Some((mode, rect, restore)) = self.model.get(id).map(|w| (w.mode, w.rect, w.restore))
+            let Some((mode, rect, restore)) =
+                self.model.get(id).map(|w| (w.mode, w.rect, w.restore))
             else {
                 continue;
             };

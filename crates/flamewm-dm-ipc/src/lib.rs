@@ -713,7 +713,10 @@ mod tests {
         });
         let mut stream = connect(&socket.0).expect("connect");
         write_request(&mut stream, &Request::CancelSession).expect("request");
-        assert_eq!(read_response(&mut stream).expect("reply"), Response::Success);
+        assert_eq!(
+            read_response(&mut stream).expect("reply"),
+            Response::Success
+        );
         assert_eq!(
             stream.read_timeout().expect("read timeout"),
             Some(AUTH_ROUND_TIMEOUT)

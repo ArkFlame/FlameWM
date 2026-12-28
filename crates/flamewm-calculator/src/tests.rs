@@ -197,9 +197,18 @@ fn incomplete_input_reports_the_end() {
 
 #[test]
 fn operator_without_left_operand_is_unexpected() {
-    assert_eq!(evaluate("*2"), Err(CalcError::UnexpectedToken { position: 0 }));
-    assert_eq!(evaluate("^"), Err(CalcError::UnexpectedToken { position: 0 }));
-    assert_eq!(evaluate(")"), Err(CalcError::UnexpectedToken { position: 0 }));
+    assert_eq!(
+        evaluate("*2"),
+        Err(CalcError::UnexpectedToken { position: 0 })
+    );
+    assert_eq!(
+        evaluate("^"),
+        Err(CalcError::UnexpectedToken { position: 0 })
+    );
+    assert_eq!(
+        evaluate(")"),
+        Err(CalcError::UnexpectedToken { position: 0 })
+    );
 }
 
 #[test]
@@ -220,11 +229,26 @@ fn unclosed_parenthesis_points_at_the_open_paren() {
 
 #[test]
 fn stray_or_adjacent_tokens_are_unexpected() {
-    assert_eq!(evaluate("2+3)"), Err(CalcError::UnexpectedToken { position: 3 }));
-    assert_eq!(evaluate("()"), Err(CalcError::UnexpectedToken { position: 1 }));
-    assert_eq!(evaluate("2 3"), Err(CalcError::UnexpectedToken { position: 2 }));
-    assert_eq!(evaluate("1.2.3"), Err(CalcError::UnexpectedToken { position: 3 }));
-    assert_eq!(evaluate("(2+3 4)"), Err(CalcError::UnexpectedToken { position: 5 }));
+    assert_eq!(
+        evaluate("2+3)"),
+        Err(CalcError::UnexpectedToken { position: 3 })
+    );
+    assert_eq!(
+        evaluate("()"),
+        Err(CalcError::UnexpectedToken { position: 1 })
+    );
+    assert_eq!(
+        evaluate("2 3"),
+        Err(CalcError::UnexpectedToken { position: 2 })
+    );
+    assert_eq!(
+        evaluate("1.2.3"),
+        Err(CalcError::UnexpectedToken { position: 3 })
+    );
+    assert_eq!(
+        evaluate("(2+3 4)"),
+        Err(CalcError::UnexpectedToken { position: 5 })
+    );
 }
 
 #[test]
@@ -326,9 +350,15 @@ fn division_by_zero() {
 
 #[test]
 fn functions_outside_their_domain() {
-    assert_eq!(evaluate("sqrt(-1)"), Err(CalcError::Domain { function: "sqrt" }));
+    assert_eq!(
+        evaluate("sqrt(-1)"),
+        Err(CalcError::Domain { function: "sqrt" })
+    );
     assert_eq!(evaluate("ln(0)"), Err(CalcError::Domain { function: "ln" }));
-    assert_eq!(evaluate("log(-5)"), Err(CalcError::Domain { function: "log" }));
+    assert_eq!(
+        evaluate("log(-5)"),
+        Err(CalcError::Domain { function: "log" })
+    );
 }
 
 #[test]
@@ -378,18 +408,24 @@ fn nesting_within_the_limit_is_accepted() {
 #[test]
 fn nesting_past_the_limit_is_rejected_without_recursing_further() {
     let parens = format!("{}1{}", "(".repeat(70), ")".repeat(70));
-    assert_eq!(evaluate(&parens), Err(CalcError::TooDeep { max: MAX_DEPTH }));
+    assert_eq!(
+        evaluate(&parens),
+        Err(CalcError::TooDeep { max: MAX_DEPTH })
+    );
     let signs = format!("{}1", "-".repeat(70));
     assert_eq!(evaluate(&signs), Err(CalcError::TooDeep { max: MAX_DEPTH }));
     let powers = "2^".repeat(70) + "1";
-    assert_eq!(evaluate(&powers), Err(CalcError::TooDeep { max: MAX_DEPTH }));
+    assert_eq!(
+        evaluate(&powers),
+        Err(CalcError::TooDeep { max: MAX_DEPTH })
+    );
 }
 
 #[test]
 fn hostile_inputs_return_errors_and_never_panic() {
     for input in [
-        "(", ")", "^", "--", "1..2", "sqrt((", "@", "pi(", "0x10", "2e-", "((((", "2^^2",
-        "%%", "1 2 3", "\u{0}", "é", "🙂", "(()", "1)(2",
+        "(", ")", "^", "--", "1..2", "sqrt((", "@", "pi(", "0x10", "2e-", "((((", "2^^2", "%%",
+        "1 2 3", "\u{0}", "é", "🙂", "(()", "1)(2",
     ] {
         assert!(evaluate(input).is_err(), "{input:?} should be an error");
     }

@@ -170,7 +170,11 @@ mod tests {
     fn bounded_probe_gives_up_on_a_hung_command_at_its_deadline() {
         let started = std::time::Instant::now();
         assert!(!run_bounded_probe(
-            Command::new("sleep").arg("30"),
+            {
+                let mut sleeper = Command::new("sleep");
+                sleeper.arg("30");
+                sleeper
+            },
             Duration::from_millis(200)
         ));
         assert!(started.elapsed() < Duration::from_secs(3));

@@ -50,7 +50,10 @@ mod tests {
             click_for_method("SecondaryActivate"),
             Some(TrayClick::SecondaryActivate)
         );
-        assert_eq!(click_for_method("ContextMenu"), Some(TrayClick::ContextMenu));
+        assert_eq!(
+            click_for_method("ContextMenu"),
+            Some(TrayClick::ContextMenu)
+        );
     }
 
     #[test]

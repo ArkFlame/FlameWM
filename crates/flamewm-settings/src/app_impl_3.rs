@@ -1238,8 +1238,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                 }
                 for row in DECIMAL_STEPPERS {
-                    if let Some(value) =
-                        text(row.key).and_then(|stored| stored.parse::<f64>().ok())
+                    if let Some(value) = text(row.key).and_then(|stored| stored.parse::<f64>().ok())
                     {
                         let hundredths = (value * 100.0).round() as i64;
                         let pill = format!("{}-value", row.slug);

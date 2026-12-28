@@ -170,14 +170,9 @@ pub(super) fn animated(
     radii: [u8; 4],
 ) -> AnimatedSurface {
     let physical = |value: f64| (value * scale).round() as i32;
-    let origin = Point::<i32, Physical>::from((
-        physical(f64::from(shown.x)),
-        physical(f64::from(shown.y)),
-    ));
-    let target = Point::<i32, Physical>::from((
-        physical(pose.rect.x),
-        physical(pose.rect.y),
-    ));
+    let origin =
+        Point::<i32, Physical>::from((physical(f64::from(shown.x)), physical(f64::from(shown.y))));
+    let target = Point::<i32, Physical>::from((physical(pose.rect.x), physical(pose.rect.y)));
     let sx = if shown.w > 0 {
         pose.rect.w / f64::from(shown.w)
     } else {

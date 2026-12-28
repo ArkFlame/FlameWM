@@ -2073,8 +2073,7 @@ pub(super) fn desktop_blur_margin_px(scale: f64) -> i32 {
 /// the shell's `backdrop_trace` reads). A skipped tile is the visible symptom of an untiled menu.
 pub(super) fn popup_tile_miss(name: &str, reason: &str) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ENABLED
-        .get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"))
+    if *ENABLED.get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"))
     {
         flamewm_api::diag_eprintln!("flamewm-wayland: popup backdrop skipped on {name}: {reason}");
     }

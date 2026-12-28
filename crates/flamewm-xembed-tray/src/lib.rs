@@ -181,7 +181,10 @@ mod tests {
         // SYSTEM_TRAY_BEGIN_MESSAGE (1) and CANCEL_MESSAGE (2) carry no window to dock.
         assert_eq!(dock_request_window([0, 1, 0x40_0007, 0, 0]), None);
         assert_eq!(dock_request_window([0, 2, 0x40_0007, 0, 0]), None);
-        assert_eq!(dock_request_window([0, SYSTEM_TRAY_REQUEST_DOCK, 0, 0, 0]), None);
+        assert_eq!(
+            dock_request_window([0, SYSTEM_TRAY_REQUEST_DOCK, 0, 0, 0]),
+            None
+        );
     }
 
     #[test]

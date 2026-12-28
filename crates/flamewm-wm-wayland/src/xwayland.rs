@@ -13,8 +13,9 @@ pub mod fullscreen;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::{Shutdown, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -277,7 +278,9 @@ impl Props {
     /// A duplicate of this connection's socket. Shutting it down ends the connection for every fd that
     /// shares it, which releases the claims this connection holds.
     pub fn socket(&self) -> std::io::Result<UnixStream> {
-        Ok(UnixStream::from(self.conn.stream().as_fd().try_clone_to_owned()?))
+        Ok(UnixStream::from(
+            self.conn.stream().as_fd().try_clone_to_owned()?,
+        ))
     }
 
     pub fn connect(display: u32) -> Result<Self, Box<dyn Error>> {
@@ -1174,10 +1177,8 @@ fn managed_x11_target(
     asked: (Option<u32>, Option<u32>),
     current: (i32, i32),
 ) -> Rectangle<i32, Logical> {
-    let target = Rectangle::<i32, Logical>::new(
-        Point::from((rect.x, rect.y)),
-        Size::from((rect.w, rect.h)),
-    );
+    let target =
+        Rectangle::<i32, Logical>::new(Point::from((rect.x, rect.y)), Size::from((rect.w, rect.h)));
     if fullscreen {
         let size = (
             request_extent(asked.0, current.0),
@@ -1590,14 +1591,19 @@ fn run_x11_setup(
             hold_socket(sockets, property_socket)?;
             match props.claim_compositor() {
                 Ok(claim) => {
-                    diagnostics.push(format!("flamewm-wayland: {}", compositor_claim_message(claim)));
+                    diagnostics.push(format!(
+                        "flamewm-wayland: {}",
+                        compositor_claim_message(claim)
+                    ));
                 }
                 Err(error) => diagnostics.push(format!(
                     "flamewm-wayland: XWayland compositor selection unavailable: {error}"
                 )),
             }
             if let Err(error) = props.publish_backdrop() {
-                diagnostics.push(format!("flamewm-wayland: cannot publish compositor backdrop: {error}"));
+                diagnostics.push(format!(
+                    "flamewm-wayland: cannot publish compositor backdrop: {error}"
+                ));
             }
             Some(props)
         }
@@ -1698,7 +1704,9 @@ impl State {
         let wm_cut = match x11_socket.try_clone() {
             Ok(cut) => cut,
             Err(error) => {
-                self.xwayland_unavailable(format!("X11 setup socket could not be duplicated: {error}"));
+                self.xwayland_unavailable(format!(
+                    "X11 setup socket could not be duplicated: {error}"
+                ));
                 return;
             }
         };
@@ -1722,21 +1730,23 @@ impl State {
 
         let result_settled = std::rc::Rc::clone(&settled);
         let result_sockets = Arc::clone(&sockets);
-        let registered = self.loop_handle.insert_source(receiver, move |event, (), state| match event {
-            channel::Event::Msg(result) => {
-                // A settled setup has nothing left to cut, so the duplicates go whether or not the result is used.
-                release_sockets(&result_sockets);
-                if !result_settled.replace(true) {
-                    state.finish_x11_setup(result, display, client.clone(), started);
+        let registered = self
+            .loop_handle
+            .insert_source(receiver, move |event, (), state| match event {
+                channel::Event::Msg(result) => {
+                    // A settled setup has nothing left to cut, so the duplicates go whether or not the result is used.
+                    release_sockets(&result_sockets);
+                    if !result_settled.replace(true) {
+                        state.finish_x11_setup(result, display, client.clone(), started);
+                    }
                 }
-            }
-            channel::Event::Closed => {
-                release_sockets(&result_sockets);
-                if !result_settled.replace(true) {
-                    state.xwayland_unavailable("X11 setup thread exited without a result");
+                channel::Event::Closed => {
+                    release_sockets(&result_sockets);
+                    if !result_settled.replace(true) {
+                        state.xwayland_unavailable("X11 setup thread exited without a result");
+                    }
                 }
-            }
-        });
+            });
         if registered.is_err() {
             settled.set(true);
             give_up_sockets(&sockets);
@@ -1746,9 +1756,9 @@ impl State {
 
         let deadline_settled = std::rc::Rc::clone(&settled);
         let deadline_sockets = Arc::clone(&sockets);
-        let deadline = self
-            .loop_handle
-            .insert_source(Timer::from_duration(X11_SETUP_DEADLINE), move |_, (), state| {
+        let deadline = self.loop_handle.insert_source(
+            Timer::from_duration(X11_SETUP_DEADLINE),
+            move |_, (), state| {
                 if !deadline_settled.replace(true) {
                     give_up_sockets(&deadline_sockets);
                     state.xwayland_unavailable(format!(
@@ -1757,7 +1767,8 @@ impl State {
                     ));
                 }
                 TimeoutAction::Drop
-            });
+            },
+        );
         if deadline.is_err() {
             settled.set(true);
             give_up_sockets(&sockets);
@@ -3244,7 +3255,10 @@ mod resource_manager_tests {
         let wanted = [("Xft.antialias", "1".to_owned())];
         assert_eq!(
             merge_xft_lines(b"Xft.antialias: 0\nXterm*faceSize: 12", &wanted, &[]),
-            (b"Xft.antialias: 0\nXterm*faceSize: 12\n".to_vec(), Vec::new())
+            (
+                b"Xft.antialias: 0\nXterm*faceSize: 12\n".to_vec(),
+                Vec::new()
+            )
         );
     }
 
@@ -3452,8 +3466,8 @@ impl XwmHandler for State {
             // read only at manage time before, so a `cd` or a tab switch never reached the titlebar or taskbar.
             WmWindowProperty::Title => {
                 if let Some(id) = self.x11_id(&window) {
-                    let title = title_from_values(&[window.title().into_bytes()])
-                        .unwrap_or_default();
+                    let title =
+                        title_from_values(&[window.title().into_bytes()]).unwrap_or_default();
                     self.store_window_title(id, title);
                 }
             }

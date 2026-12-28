@@ -234,7 +234,10 @@ impl fmt::Display for IconError {
                 "icon size must have non-zero physical dimensions (logical={logical}, physical={physical})"
             ),
             Self::QueueDisplaced => {
-                write!(formatter, "icon job displaced by a higher-priority request before it ran")
+                write!(
+                    formatter,
+                    "icon job displaced by a higher-priority request before it ran"
+                )
             }
             Self::FallbackUnavailable {
                 fallback,

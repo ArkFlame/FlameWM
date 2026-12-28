@@ -211,7 +211,11 @@ fn uninhibit_call(message: &Message) -> MessageDisposition {
     if remove(&owner, cookie) {
         MessageDisposition::Reply(message.method_return())
     } else {
-        error_reply(message, INVALID_ARGS, "no inhibition with that cookie for this caller")
+        error_reply(
+            message,
+            INVALID_ARGS,
+            "no inhibition with that cookie for this caller",
+        )
     }
 }
 

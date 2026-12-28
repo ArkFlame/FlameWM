@@ -1364,7 +1364,8 @@ impl WindowModel {
         let Some(window) = self.get_mut(id) else {
             return;
         };
-        let client = client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
+        let client =
+            client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
         if client.w < client_min.0 || client.h < client_min.1 {
             return;
         }
@@ -2039,7 +2040,11 @@ mod revision_tests {
         let cleared = model.revision();
         assert_ne!(cleared, raised, "clearing a request bumps");
         model.set_urgent(99, true);
-        assert_eq!(model.revision(), cleared, "an unknown window changes nothing");
+        assert_eq!(
+            model.revision(),
+            cleared,
+            "an unknown window changes nothing"
+        );
     }
 
     #[test]

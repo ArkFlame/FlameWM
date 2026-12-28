@@ -733,7 +733,9 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     // hotplug has no teardown funnel to clear a flag spent on pre-existing debt;
                     // clearing it here bounds the cost to one extra idle paint for that debt.
                     reset_retry_idle_fallback();
-                    state.gamma.set_table(&out.output.name(), out.gamma.table_len());
+                    state
+                        .gamma
+                        .set_table(&out.output.name(), out.gamma.table_len());
                     d.surfaces.push(out);
                     sync_pointer_layout(d, state);
                     break;

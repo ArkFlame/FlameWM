@@ -192,7 +192,9 @@ pub(crate) fn plan_save(
                 // drops is not brought back by the merge.
                 text: base.map_or_else(
                     || ours.to_owned(),
-                    |base| merge_settings_text(base, ours, &ConfigStore::serialize(&on_disk), dirty),
+                    |base| {
+                        merge_settings_text(base, ours, &ConfigStore::serialize(&on_disk), dirty)
+                    },
                 ),
                 move_aside: false,
             },
@@ -428,7 +430,12 @@ mod tests {
     #[test]
     fn merge_never_moves_the_revision_backwards() {
         assert_eq!(
-            merge_settings_text("revision=3\n", "revision=4\n", "revision=7\n", &BTreeSet::new()),
+            merge_settings_text(
+                "revision=3\n",
+                "revision=4\n",
+                "revision=7\n",
+                &BTreeSet::new()
+            ),
             "revision=7\n"
         );
         assert_eq!(
@@ -517,7 +524,12 @@ mod tests {
         let ours = ConfigStore::serialize(&defaults);
         let disk = ConfigStore::serialize(&defaults);
         assert_eq!(
-            plan_save(Ok(disk.clone()), Some(ours.as_str()), &ours, &BTreeSet::new()),
+            plan_save(
+                Ok(disk.clone()),
+                Some(ours.as_str()),
+                &ours,
+                &BTreeSet::new()
+            ),
             SavePlan::Write {
                 text: merge_settings_text(&ours, &ours, &disk, &BTreeSet::new()),
                 move_aside: false,
@@ -555,7 +567,10 @@ mod tests {
         let ours = "revision=2\n";
         let disk = "revision=1\nk=5\n";
         let dirty = BTreeSet::from(["k".to_owned()]);
-        assert_eq!(merge_settings_text(base, ours, disk, &dirty), "revision=2\n");
+        assert_eq!(
+            merge_settings_text(base, ours, disk, &dirty),
+            "revision=2\n"
+        );
         assert_eq!(
             merge_settings_text(base, ours, disk, &BTreeSet::new()),
             "revision=2\nk=5\n",
@@ -574,7 +589,8 @@ mod tests {
 
     #[test]
     fn save_applies_an_explicit_reset_when_another_process_wrote_the_key() {
-        let dir = std::env::temp_dir().join(format!("flamewm-persist-reset-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-persist-reset-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create fixture dir");
         let path = dir.join("settings");

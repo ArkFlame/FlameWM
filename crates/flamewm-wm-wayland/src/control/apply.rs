@@ -98,7 +98,10 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         // Logout asks every application window to close first; the exit commits (marker, app stop,
         // loop end) only once they are gone, or the user cancels it. See `exit`.
         Command::Logout => {
-            super::exit::begin(state, flamewm_applications::session_exit::ExitAction::Logout);
+            super::exit::begin(
+                state,
+                flamewm_applications::session_exit::ExitAction::Logout,
+            );
         }
         Command::PowerAction(verb) => super::exit::begin(
             state,

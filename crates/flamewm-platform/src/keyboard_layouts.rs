@@ -124,7 +124,13 @@ impl KeyboardLayouts {
         self.entries
             .iter()
             .any(|entry| entry.variant.is_some())
-            .then(|| comma_join(self.entries.iter().map(|entry| entry.variant().unwrap_or(""))))
+            .then(|| {
+                comma_join(
+                    self.entries
+                        .iter()
+                        .map(|entry| entry.variant().unwrap_or("")),
+                )
+            })
     }
 
     /// The setting text that [`KeyboardLayouts::parse`] reads back as this same list.
@@ -195,7 +201,10 @@ mod tests {
 
     #[test]
     fn repeated_entries_are_kept_once_and_a_bare_colon_is_the_plain_layout() {
-        assert_eq!(KeyboardLayouts::parse("us,us:,de,us").to_setting_text(), "us,de");
+        assert_eq!(
+            KeyboardLayouts::parse("us,us:,de,us").to_setting_text(),
+            "us,de"
+        );
     }
 
     #[test]
@@ -208,7 +217,10 @@ mod tests {
     #[test]
     fn a_value_with_no_usable_entry_gives_the_default_layout_alone() {
         for text in ["", "bogus", " , ", ":dvorak"] {
-            assert_eq!(KeyboardLayouts::parse(text).to_setting_text(), DEFAULT_KEYBOARD_LAYOUT);
+            assert_eq!(
+                KeyboardLayouts::parse(text).to_setting_text(),
+                DEFAULT_KEYBOARD_LAYOUT
+            );
         }
     }
 
@@ -216,7 +228,10 @@ mod tests {
     fn variant_names_are_restricted_to_safe_characters() {
         let kept = KeyboardLayouts::parse("us:dvorak_1-x");
         assert_eq!(kept.entries()[0].variant(), Some("dvorak_1-x"));
-        assert_eq!(KeyboardLayouts::parse("de:Nodeadkeys,fr").to_setting_text(), "fr");
+        assert_eq!(
+            KeyboardLayouts::parse("de:Nodeadkeys,fr").to_setting_text(),
+            "fr"
+        );
         assert_eq!(KeyboardLayouts::parse("us:a:b,fr").to_setting_text(), "fr");
         let longest = "a".repeat(MAX_VARIANT_LEN);
         assert_eq!(

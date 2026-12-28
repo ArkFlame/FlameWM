@@ -88,7 +88,11 @@ pub fn plan(
     let mut seen = HashSet::with_capacity(sources.len());
     for (offset, &source) in sources.iter().enumerate() {
         let number = start + offset as u64;
-        let candidate = format!("{}{}", expand(pattern, number, digits), extension_of(source));
+        let candidate = format!(
+            "{}{}",
+            expand(pattern, number, digits),
+            extension_of(source)
+        );
         let name = flamewm_desktop_core::file_actions::validate_rename_name(&candidate)
             .map_err(|_| format!("\"{candidate}\" is not a valid file name"))?;
         if name != source && existing.contains(name.as_str()) {
@@ -197,10 +201,8 @@ mod tests {
 
     /// A fresh folder under the system temp directory, named per test and process.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "flamewm-bulk-rename-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-bulk-rename-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -211,7 +213,10 @@ mod tests {
         let dir = scratch("all");
         std::fs::write(dir.join("a"), b"a").unwrap();
         std::fs::write(dir.join("b"), b"b").unwrap();
-        let renames = [(dir.join("a"), dir.join("1")), (dir.join("b"), dir.join("2"))];
+        let renames = [
+            (dir.join("a"), dir.join("1")),
+            (dir.join("b"), dir.join("2")),
+        ];
         rename_all_or_none(&renames).unwrap();
         assert_eq!(std::fs::read(dir.join("1")).unwrap(), b"a");
         assert_eq!(std::fs::read(dir.join("2")).unwrap(), b"b");

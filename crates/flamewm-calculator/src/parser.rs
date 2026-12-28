@@ -197,8 +197,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                 position: open,
             }),
             Some(function),
-        ) = (self.tokens.get(self.next).copied(), Function::from_name(&lower))
-        {
+        ) = (
+            self.tokens.get(self.next).copied(),
+            Function::from_name(&lower),
+        ) {
             self.next += 1;
             let argument = self.expression()?;
             self.expect_close(open)?;

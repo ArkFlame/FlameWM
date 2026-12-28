@@ -89,8 +89,8 @@ mod tests {
 
     #[test]
     fn notify_call_carries_freedesktop_arguments_in_order() {
-        let call = notify_call("Could not mount /dev/sdb1", "udisks said no")
-            .expect("valid Notify call");
+        let call =
+            notify_call("Could not mount /dev/sdb1", "udisks said no").expect("valid Notify call");
         let mut args = call.iter_init();
         assert_eq!(args.get::<&str>(), Some(APP_NAME));
         assert!(args.next());

@@ -79,7 +79,11 @@ fn check_display() -> FlameResult<()> {
     Ok(())
 }
 
-fn register_x(handle: &ReactorHandle, session: &Rc<RefCell<Session>>, fd: RawFd) -> FlameResult<()> {
+fn register_x(
+    handle: &ReactorHandle,
+    session: &Rc<RefCell<Session>>,
+    fd: RawFd,
+) -> FlameResult<()> {
     let session = Rc::clone(session);
     handle
         .register_raw_fd_with_action(fd, Interest::READ, move |_, readiness| {
@@ -216,10 +220,9 @@ fn forward_clicks(session: &Rc<RefCell<Session>>, s: &mut Session) {
 fn schedule_release(session: &Rc<RefCell<Session>>, s: &mut Session, click: Click) {
     let timer_session = Rc::clone(session);
     let window = click.window;
-    if let Err(error) = s
-        .handle
-        .register_timer(WAYLAND_RELEASE_DELAY, move || release(&timer_session, window))
-    {
+    if let Err(error) = s.handle.register_timer(WAYLAND_RELEASE_DELAY, move || {
+        release(&timer_session, window)
+    }) {
         eprintln!("flamewm-xembed-tray: release of icon {window:#x} scheduled late: {error}");
         if let Err(error) = s.tray.release_click(window) {
             eprintln!("flamewm-xembed-tray: icon {window:#x} not hidden: {error}");

@@ -394,9 +394,9 @@ impl NotificationHost {
         opened: flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>,
     ) -> Result<Option<Self>, String> {
         let mut provider = match opened {
-            Ok(pump) => flamewm_integrations_linux::notifications::NotificationProvider::from_pump(
-                pump,
-            ),
+            Ok(pump) => {
+                flamewm_integrations_linux::notifications::NotificationProvider::from_pump(pump)
+            }
             Err(error) => {
                 let startup = NotificationStartup::SessionBusUnavailable(error.message);
                 if let Some(cause) = notification_degrade_cause(&startup) {
@@ -642,7 +642,8 @@ impl NotificationHost {
             return;
         }
         self.toast_hover = hover;
-        self.provider.set_expiry_paused(hover.is_some(), Instant::now());
+        self.provider
+            .set_expiry_paused(hover.is_some(), Instant::now());
     }
 
     /// Stack slot that owns `surface`, when it is one of the toast surfaces.
@@ -1658,7 +1659,11 @@ impl NotificationHost {
             };
             if let Some(wake) = wake {
                 // A failed pass retries on its own clock; a clean one leaves no wake armed.
-                wake.set(result.is_err().then(|| Instant::now() + SURFACE_RETRY_INTERVAL));
+                wake.set(
+                    result
+                        .is_err()
+                        .then(|| Instant::now() + SURFACE_RETRY_INTERVAL),
+                );
             }
             return result;
         }
@@ -1809,7 +1814,10 @@ impl NotificationHost {
         }
         // Project what changed in each shown slot. The views are cloned out of `visible` so that
         // the icon path can borrow the host mutably.
-        let clock = self.provider.newest_active_received_ms().and_then(clock_text);
+        let clock = self
+            .provider
+            .newest_active_received_ms()
+            .and_then(clock_text);
         let shown = self.visible.len();
         let overflow = total.saturating_sub(shown);
         for slot in 0..shown {
@@ -1845,13 +1853,7 @@ impl NotificationHost {
         for (slot, rect) in rects.iter().enumerate() {
             let toast = self.toasts[slot];
             runtime
-                .move_resize(
-                    toast,
-                    rect.x,
-                    rect.y,
-                    rect.width as u32,
-                    rect.height as u32,
-                )
+                .move_resize(toast, rect.x, rect.y, rect.width as u32, rect.height as u32)
                 .map_err(|error| format!("resize notification: {error:?}"))?;
             runtime
                 .show(toast)

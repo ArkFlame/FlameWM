@@ -330,10 +330,8 @@ fn mute_key_toggles_the_current_default_sink_state() {
 
 #[test]
 fn mic_mute_key_toggles_the_default_source_and_leaves_the_sink_alone() {
-    let (mut service, seen) = service_with(vec![
-        sink(2, true, 40, false),
-        source(5, true, 70, false),
-    ]);
+    let (mut service, seen) =
+        service_with(vec![sink(2, true, 40, false), source(5, true, 70, false)]);
     service
         .media_audio_key(MediaAudioKey::MicMute, MAX_VOLUME_PERCENT)
         .expect("dispatch");
@@ -353,29 +351,22 @@ fn mic_mute_key_toggles_the_default_source_and_leaves_the_sink_alone() {
 
 #[test]
 fn mic_mute_key_unmutes_a_muted_default_source() {
-    let (mut service, seen) = service_with(vec![
-        sink(2, true, 40, false),
-        source(5, true, 70, true),
-    ]);
+    let (mut service, seen) =
+        service_with(vec![sink(2, true, 40, false), source(5, true, 70, true)]);
     service
         .media_audio_key(MediaAudioKey::MicMute, MAX_VOLUME_PERCENT)
         .expect("dispatch");
     assert!(matches!(
         seen.borrow().as_slice(),
-        [SystemAction::SetMute(AudioMuteAction {
-            muted: false,
-            ..
-        })]
+        [SystemAction::SetMute(AudioMuteAction { muted: false, .. })]
     ));
 }
 
 #[test]
 fn mic_mute_key_without_a_default_source_is_an_error_without_handler_call() {
     // The default sink is present, but no input source is default: the key must not fall back to it.
-    let (mut service, seen) = service_with(vec![
-        sink(2, true, 40, false),
-        source(5, false, 70, false),
-    ]);
+    let (mut service, seen) =
+        service_with(vec![sink(2, true, 40, false), source(5, false, 70, false)]);
     let mic = service.media_audio_key(MediaAudioKey::MicMute, MAX_VOLUME_PERCENT);
     assert_eq!(
         mic.expect_err("no default source").code,

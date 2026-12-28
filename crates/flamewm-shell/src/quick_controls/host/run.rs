@@ -223,9 +223,7 @@ struct SnapshotReload {
     wake: crate::weather_host::ResultWake,
     /// The reload in flight, if any. A request made while one runs is dropped, because that reload
     /// reads the same bus state.
-    pending: std::cell::RefCell<
-        Option<std::sync::mpsc::Receiver<Result<SnapshotFetch, String>>>,
-    >,
+    pending: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<SnapshotFetch, String>>>>,
 }
 
 /// Starts a snapshot reload on a worker after the signal bus was re-dialled. The result reaches the
@@ -418,7 +416,9 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 apply_snapshot_reload(&reload_state, outcome);
                 flamewm_reactor::FdAction::Continue
             })
-            .map_err(|error| HostError::Control(format!("register snapshot reload wake: {error}")))?;
+            .map_err(|error| {
+                HostError::Control(format!("register snapshot reload wake: {error}"))
+            })?;
     }
     {
         let signal_state = std::rc::Rc::clone(&state);

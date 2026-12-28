@@ -1,4 +1,3 @@
-
 use super::*;
 
 const SESSION: &str = "/org/freedesktop/login1/session/_32";

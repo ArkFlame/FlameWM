@@ -870,9 +870,9 @@ fn report_activation_publish(result: std::io::Result<Output>) {
                 "{SESSION_LOG_PREFIX}: dbus-update-activation-environment unavailable; portal session integration degraded"
             );
         }
-        Err(error) => flamewm_api::diag_eprintln!(
-            "{SESSION_LOG_PREFIX}: activation environment: {error}"
-        ),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}")
+        }
     }
 }
 
@@ -934,9 +934,9 @@ pub(super) fn withdraw_unit_identity() {
     match flamewm_session_core::unit_identity::remove(&runtime) {
         Ok(true) => reload_user_manager(),
         Ok(false) => (),
-        Err(error) => flamewm_api::diag_eprintln!(
-            "{SESSION_LOG_PREFIX}: unit identity not removed: {error}"
-        ),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: unit identity not removed: {error}")
+        }
     }
 }
 
@@ -1021,9 +1021,9 @@ pub(super) fn run_pre_wm_commands(
             ),
         ] {
             match done.get(&step) {
-                Some(Err(error)) => flamewm_api::diag_eprintln!(
-                    "{SESSION_LOG_PREFIX}: {name} failed: {error}"
-                ),
+                Some(Err(error)) => {
+                    flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}")
+                }
                 Some(Ok(output)) if !output.status.success() => {
                     flamewm_api::diag_eprintln!(
                         "{SESSION_LOG_PREFIX}: {name} failed: {}",
@@ -1233,9 +1233,9 @@ pub(super) fn write_ready_marker() {
     };
     match std::fs::write(&path, format!("pid={}\n", std::process::id())) {
         Ok(()) => flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
-        Err(error) => flamewm_api::diag_eprintln!(
-            "{SESSION_LOG_PREFIX}: ready marker not written: {error}"
-        ),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}")
+        }
     }
 }
 

@@ -131,7 +131,8 @@ impl TaskStrip {
             if debug {
                 flamewm_api::diag_eprintln!(
                     "flamewm-task: remove window={} gen={} (absent from live list)",
-                    window.id, window.generation
+                    window.id,
+                    window.generation
                 );
             }
             changed |= self.remove_window(window);

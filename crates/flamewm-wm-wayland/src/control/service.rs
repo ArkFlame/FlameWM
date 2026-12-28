@@ -27,7 +27,9 @@ const BUS_RETRY_MAX_MS: u64 = 5_000;
 /// The delay after a failed reconnect attempt, given the delay that just failed.
 #[must_use]
 fn next_bus_backoff_ms(current_ms: u64) -> u64 {
-    current_ms.saturating_mul(2).clamp(BUS_RETRY_MIN_MS, BUS_RETRY_MAX_MS)
+    current_ms
+        .saturating_mul(2)
+        .clamp(BUS_RETRY_MIN_MS, BUS_RETRY_MAX_MS)
 }
 
 /// Output-scale parse shared with its worker. `done` keeps the newest finished parse with the
@@ -133,7 +135,7 @@ impl Service {
         };
         let commands = Rc::new(RefCell::new(Vec::new()));
         let discovered = match flamewm_applications::ApplicationCatalog::discover() {
-            Ok(catalog) => Some(Arc::new(catalog)),
+            Ok(catalog) => Some(catalog),
             Err(error) => {
                 flamewm_api::diag_eprintln!(
                     "flamewm-wayland: application catalog unavailable: {error}"
@@ -350,7 +352,7 @@ impl Service {
             server,
             host: RefCell::new(host),
             mirror,
-            catalog,
+            catalog: catalog.into(),
             commands,
             published: RefCell::new(Vec::new()),
             published_workspaces: RefCell::new(None),
@@ -900,15 +902,17 @@ impl Service {
             Interest::READ,
             Mode::Level,
         );
-        let token = state.loop_handle.insert_source(source, move |_, _, state| {
-            if let Some(service) = state.control.clone() {
-                if !service.bus_source_is(generation) {
-                    return Ok(PostAction::Remove);
+        let token = state
+            .loop_handle
+            .insert_source(source, move |_, _, state| {
+                if let Some(service) = state.control.clone() {
+                    if !service.bus_source_is(generation) {
+                        return Ok(PostAction::Remove);
+                    }
+                    service.turn(state);
                 }
-                service.turn(state);
-            }
-            Ok(PostAction::Continue)
-        })?;
+                Ok(PostAction::Continue)
+            })?;
         self.bus_source.set(Some((token, generation)));
         Ok(())
     }
@@ -985,12 +989,16 @@ impl Service {
                 self.bus_backoff_ms.set(BUS_RETRY_MIN_MS);
                 self.reset_bus_publications();
                 if let Err(error) = self.arm_bus_source(state) {
-                    flamewm_api::diag_eprintln!("flamewm-wayland: bus source re-arm failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: bus source re-arm failed: {error}"
+                    );
                     self.schedule_bus_retry(state);
                 }
             }
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: control bus reconnect failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: control bus reconnect failed: {error}"
+                );
                 self.schedule_bus_retry(state);
             }
         }

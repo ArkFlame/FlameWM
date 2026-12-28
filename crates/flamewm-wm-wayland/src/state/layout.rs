@@ -366,7 +366,12 @@ impl State {
     }
 
     /// Records the one configure that is now outstanding and arms its bounded recovery timer.
-    pub(super) fn note_geometry_configure(&mut self, id: WindowId, key: GeometryKey, serial: Serial) {
+    pub(super) fn note_geometry_configure(
+        &mut self,
+        id: WindowId,
+        key: GeometryKey,
+        serial: Serial,
+    ) {
         self.geometry_txn
             .begin(id, key, u32::from(serial), Instant::now());
         self.arm_geometry_timeout(GEOMETRY_ACK_TIMEOUT);
@@ -553,10 +558,8 @@ impl State {
             // stretch fills the output. Every other X11 window takes the managed rect.
             // The model and `geometry()` are both logical; `configure` sends the rect to XWayland at
             // the client scale, so the model rect goes in unchanged.
-            let model = Rectangle::<i32, Logical>::new(
-                (rect.x, rect.y).into(),
-                (rect.w, rect.h).into(),
-            );
+            let model =
+                Rectangle::<i32, Logical>::new((rect.x, rect.y).into(), (rect.w, rect.h).into());
             let size = x11_target_size(
                 fullscreen,
                 fullscreen_pending,

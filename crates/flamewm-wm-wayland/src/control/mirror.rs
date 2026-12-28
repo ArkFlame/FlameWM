@@ -248,14 +248,7 @@ fn window_names(
 ) -> (String, DesktopAppId) {
     if let Some(previous) = previous.filter(|old| {
         old.reference.id == id
-            && toplevel_metadata_matches(
-                state,
-                x11,
-                catalog,
-                id,
-                &old.title,
-                old.app_id.as_str(),
-            )
+            && toplevel_metadata_matches(state, x11, catalog, id, &old.title, old.app_id.as_str())
     }) {
         return (
             std::mem::take(&mut previous.title),
@@ -376,7 +369,13 @@ impl Service {
             let presenting = !full && fullscreen_presenting(state);
             let structural = revision_current
                 && presenting
-                && mirror_matches(&previous, state, &x11, &self.catalog, MirrorScope::Structural);
+                && mirror_matches(
+                    &previous,
+                    state,
+                    &x11,
+                    &self.catalog,
+                    MirrorScope::Structural,
+                );
             mirror_plan(full, presenting, structural)
         };
         if plan != MirrorPlan::Rebuild {
@@ -760,11 +759,7 @@ impl Service {
         // `windowShadows` is off by default. A change alters the cast of every floating window, so it
         // repaints the whole scene rather than a scoped region.
         let shadows = flamewm_api::settings::setting_bool(&snapshot, "windowShadows", false);
-        if state
-            .decorations
-            .borrow_mut()
-            .set_window_shadows(shadows)
-        {
+        if state.decorations.borrow_mut().set_window_shadows(shadows) {
             state.request_full_redraw();
         }
     }
@@ -786,13 +781,19 @@ pub(crate) fn keyboard_repeat_from_snapshot(
         "keyboardRepeatDelayMs",
         i64::from(default_delay),
     )
-    .clamp(i64::from(KEYBOARD_REPEAT_DELAY_MS_MIN), i64::from(KEYBOARD_REPEAT_DELAY_MS_MAX));
+    .clamp(
+        i64::from(KEYBOARD_REPEAT_DELAY_MS_MIN),
+        i64::from(KEYBOARD_REPEAT_DELAY_MS_MAX),
+    );
     let rate = flamewm_api::settings::setting_integer(
         snapshot,
         "keyboardRepeatRate",
         i64::from(default_rate),
     )
-    .clamp(i64::from(KEYBOARD_REPEAT_RATE_MIN), i64::from(KEYBOARD_REPEAT_RATE_MAX));
+    .clamp(
+        i64::from(KEYBOARD_REPEAT_RATE_MIN),
+        i64::from(KEYBOARD_REPEAT_RATE_MAX),
+    );
     (
         u16::try_from(delay).unwrap_or(default_delay),
         u16::try_from(rate).unwrap_or(default_rate),

@@ -472,7 +472,14 @@ fn snap_to_tile_keeps_the_exact_tile_and_its_work_area() {
     let mut model = WindowModel::new(1);
     model.configure(true, 0);
     model.add(1, floating, 0);
-    model.snap_to_tile(1, SnapTarget::BottomRightQuarter, tile, WORK, floating, (0, 0));
+    model.snap_to_tile(
+        1,
+        SnapTarget::BottomRightQuarter,
+        tile,
+        WORK,
+        floating,
+        (0, 0),
+    );
     let window = model.get(1).unwrap();
     assert_eq!(window.mode, Mode::Snapped(SnapTarget::BottomRightQuarter));
     assert_eq!(window.snap_frame, tile);

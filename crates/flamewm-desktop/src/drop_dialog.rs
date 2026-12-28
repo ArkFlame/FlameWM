@@ -1096,7 +1096,11 @@ mod tests {
         assert_eq!(m.view().page, Page::Confirm, "the open question stays");
         assert_eq!(m.handle_action("drop.cancel", None), None);
         let view = m.view();
-        assert_eq!(view.page, Page::Acknowledge, "the report follows the answer");
+        assert_eq!(
+            view.page,
+            Page::Acknowledge,
+            "the report follows the answer"
+        );
         assert_eq!(view.errors[0], "locked.txt: Permission denied");
     }
 

@@ -5,11 +5,11 @@ use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
 use smithay::input::Seat;
 use smithay::input::keyboard::ModifiersState;
-use std::path::Path;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
 };
+use std::path::Path;
 
 /// Keymap for the seat's one keyboard, from the saved `keyboardLayout`.
 ///

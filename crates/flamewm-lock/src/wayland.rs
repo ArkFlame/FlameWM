@@ -401,10 +401,7 @@ impl LockClient {
         }
         // Acquire first: a frame with no free buffer to go into is never painted and thrown away.
         // A miss marks the arena deferred, so the caller keeps the dirty flag and retries.
-        let Some(slot) = self
-            .buffers
-            .acquire(shm, qh, device_width, device_height)?
-        else {
+        let Some(slot) = self.buffers.acquire(shm, qh, device_width, device_height)? else {
             return Ok(false);
         };
         // Each source is only read below. A screensaver frame stays in the pool and is handed out
@@ -486,16 +483,14 @@ impl LockClient {
     /// The scale objects for a new lock surface. A viewport and a fractional scale come as a pair:
     /// without both, the surface keeps the logical buffer it always had.
     fn scale_objects(&self, surface: &WlSurface, qh: &QueueHandle<Self>) -> SurfaceScale {
-        let (fractional, viewport) = match (
-            self.fractional_manager.as_ref(),
-            self.viewporter.as_ref(),
-        ) {
-            (Some(manager), Some(viewporter)) => (
-                Some(manager.get_fractional_scale(surface, qh, surface.id())),
-                Some(viewporter.get_viewport(surface, qh, ())),
-            ),
-            _ => (None, None),
-        };
+        let (fractional, viewport) =
+            match (self.fractional_manager.as_ref(), self.viewporter.as_ref()) {
+                (Some(manager), Some(viewporter)) => (
+                    Some(manager.get_fractional_scale(surface, qh, surface.id())),
+                    Some(viewporter.get_viewport(surface, qh, ())),
+                ),
+                _ => (None, None),
+            };
         SurfaceScale {
             surface: surface.id(),
             fractional,
@@ -773,7 +768,10 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockClient {
         let (device_width, device_height) = state.device_size(&configured);
         flamewm_api::diag_eprintln!(
             "flamewm-lock: presented lock surface {}x{} ({}x{} device pixels)",
-            configured.width, configured.height, device_width, device_height
+            configured.width,
+            configured.height,
+            device_width,
+            device_height
         );
         state.configured.push(configured);
     }
@@ -1499,9 +1497,9 @@ impl LockClient {
         }
         match outcome {
             crate::pam::Outcome::Unlocked => flamewm_api::diag_eprintln!("flamewm-lock: unlocked"),
-            crate::pam::Outcome::Denied => flamewm_api::diag_eprintln!(
-                "flamewm-lock: authentication denied"
-            ),
+            crate::pam::Outcome::Denied => {
+                flamewm_api::diag_eprintln!("flamewm-lock: authentication denied")
+            }
             crate::pam::Outcome::PasswordExpired => {
                 flamewm_api::diag_eprintln!(
                     "flamewm-lock: password expired; change it at a console"
@@ -1787,12 +1785,28 @@ mod tests {
     #[test]
     fn a_fractional_scale_paints_the_device_grid_and_keeps_the_logical_size() {
         use super::{SCALE_ONE, device_length, device_point};
-        assert_eq!(device_length(1536, 150), 1920, "1.25x maps 1536 logical to 1920 device");
+        assert_eq!(
+            device_length(1536, 150),
+            1920,
+            "1.25x maps 1536 logical to 1920 device"
+        );
         assert_eq!(device_length(864, 150), 1080);
         assert_eq!(device_length(1536, 180), 2304, "1.5x");
-        assert_eq!(device_length(1536, SCALE_ONE), 1536, "1x is the logical size");
-        assert_eq!(device_length(3, 150), 4, "rounds to the nearest device pixel");
-        assert_eq!(device_length(1, 150), 1, "a visible surface keeps one device pixel");
+        assert_eq!(
+            device_length(1536, SCALE_ONE),
+            1536,
+            "1x is the logical size"
+        );
+        assert_eq!(
+            device_length(3, 150),
+            4,
+            "rounds to the nearest device pixel"
+        );
+        assert_eq!(
+            device_length(1, 150),
+            1,
+            "a visible surface keeps one device pixel"
+        );
         assert_eq!(device_length(0, 150), 0, "an empty surface has no pixels");
         assert_eq!(
             device_point(100.0, 1920, 1536),

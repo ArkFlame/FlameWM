@@ -102,8 +102,13 @@ fn moved_item(root: &Path) -> (OwnedFd, PathBuf, Vec<sevenz::MovedNode>) {
     let target = dest.join("item");
     let mut nodes = Vec::new();
     let mut summary = Summary::default();
-    sevenz::record_tree(&stage.join("item"), Path::new("item"), &mut nodes, &mut summary)
-        .expect("record");
+    sevenz::record_tree(
+        &stage.join("item"),
+        Path::new("item"),
+        &mut nodes,
+        &mut summary,
+    )
+    .expect("record");
     assert_eq!((summary.files, summary.dirs), (2, 2));
     assert_eq!(summary.bytes, 4 + 8);
     fs::rename(stage.join("item"), &target).expect("move");

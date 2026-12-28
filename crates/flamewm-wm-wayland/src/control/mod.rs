@@ -63,8 +63,8 @@ use crate::state::State;
 
 mod apply;
 mod arrangement;
-pub(crate) mod exit;
 mod displays;
+pub(crate) mod exit;
 mod media;
 mod mirror;
 mod ports;

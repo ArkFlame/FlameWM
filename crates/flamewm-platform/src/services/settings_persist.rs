@@ -245,7 +245,8 @@ impl SettingsWriter {
                             // Text that does not parse is refused, never replaced by defaults: a default
                             // snapshot would merge over the settings on disk and drop the keys it holds.
                             Err(error) => {
-                                let notice = crate::settings::degraded_notice(&path, &error.message);
+                                let notice =
+                                    crate::settings::degraded_notice(&path, &error.message);
                                 if reported.as_deref() != Some(notice.as_str()) {
                                     report_line(&notice);
                                     reported = Some(notice.clone());
@@ -263,9 +264,8 @@ impl SettingsWriter {
                 // Held across the write: `adopt_base` is the only other user and runs at load time.
                 let mut base = sink_base.lock().unwrap_or_else(PoisonError::into_inner);
                 // Taken, not copied: a key marked while this write runs stays for the next write.
-                let dirty_now = std::mem::take(
-                    &mut *sink_dirty.lock().unwrap_or_else(PoisonError::into_inner),
-                );
+                let dirty_now =
+                    std::mem::take(&mut *sink_dirty.lock().unwrap_or_else(PoisonError::into_inner));
                 let outcome = crate::settings::persist_settings(
                     &path,
                     &snapshot,

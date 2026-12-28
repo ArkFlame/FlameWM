@@ -1218,7 +1218,11 @@ mod tests {
         assert_eq!(model.session_confirm(), None);
         let idle = model.generation();
         model.set_session_confirm(None);
-        assert_eq!(model.generation(), idle, "clearing an empty slot is no change");
+        assert_eq!(
+            model.generation(),
+            idle,
+            "clearing an empty slot is no change"
+        );
 
         model.set_session_confirm(Some(SessionAction::Reboot));
         assert_eq!(model.session_confirm(), Some(SessionAction::Reboot));

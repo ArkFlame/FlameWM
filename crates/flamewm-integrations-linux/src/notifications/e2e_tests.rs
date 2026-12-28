@@ -421,7 +421,8 @@ fn duplicate_notify_coalesces_on_the_live_dbus_path() {
 /// leaves the bus, and a foreign client cannot release it.
 #[test]
 fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
-    let dir = std::env::temp_dir().join(format!("flamewm-notify-e2e-inhibit-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("flamewm-notify-e2e-inhibit-{}", std::process::id()));
     let Some(daemon) = start_daemon(&dir) else {
         eprintln!("skipped: dbus-daemon unavailable");
         return;
@@ -440,7 +441,10 @@ fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
 
     // The user's setting gates everything: off means no automatic Do Not Disturb, even fullscreen.
     provider.set_auto_dnd(false, true);
-    assert!(!provider.auto_dnd_active(), "the setting off silences nothing");
+    assert!(
+        !provider.auto_dnd_active(),
+        "the setting off silences nothing"
+    );
     provider.set_auto_dnd(true, false);
     assert!(!provider.auto_dnd_active(), "nothing holds it yet");
     provider.set_auto_dnd(true, true);
@@ -465,19 +469,32 @@ fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
     let reply = client
         .call(&mut provider, inhibit("game"))
         .expect("inhibit reply");
-    assert_eq!(reply.kind, MessageType::MethodReturn, "Inhibit must succeed");
+    assert_eq!(
+        reply.kind,
+        MessageType::MethodReturn,
+        "Inhibit must succeed"
+    );
     let [MessageItem::UInt32(cookie)] = reply.items.as_slice() else {
         panic!("Inhibit must return one uint32 cookie");
     };
     let cookie = *cookie;
     assert_ne!(cookie, 0, "the cookie is never zero");
-    assert!(provider.auto_dnd_active(), "an inhibition holds Do Not Disturb");
+    assert!(
+        provider.auto_dnd_active(),
+        "an inhibition holds Do Not Disturb"
+    );
 
     let quiet = notify(&mut client, &mut provider, 0, 0, urgency(1), &[], "quiet");
     let loud = notify(&mut client, &mut provider, 0, 0, urgency(2), &[], "loud");
     let active: Vec<u32> = provider.active().iter().map(|view| view.id).collect();
-    assert!(!active.contains(&quiet), "inhibited normal popups stay quiet");
-    assert!(active.contains(&loud), "critical still shows while inhibited");
+    assert!(
+        !active.contains(&quiet),
+        "inhibited normal popups stay quiet"
+    );
+    assert!(
+        active.contains(&loud),
+        "critical still shows while inhibited"
+    );
 
     // A second client's inhibition keeps Do Not Disturb after the first one releases.
     let other_reply = other
@@ -485,9 +502,7 @@ fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
         .expect("second inhibit");
     assert_eq!(other_reply.kind, MessageType::MethodReturn);
 
-    let release = |cookie: u32| {
-        notification_method("UnInhibit", &[MessageItem::UInt32(cookie)])
-    };
+    let release = |cookie: u32| notification_method("UnInhibit", &[MessageItem::UInt32(cookie)]);
     let foreign = other
         .call(&mut provider, release(cookie))
         .expect("foreign release reply");
@@ -499,7 +514,11 @@ fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
     let owned = client
         .call(&mut provider, release(cookie))
         .expect("owner release reply");
-    assert_eq!(owned.kind, MessageType::MethodReturn, "the owner may release");
+    assert_eq!(
+        owned.kind,
+        MessageType::MethodReturn,
+        "the owner may release"
+    );
     assert!(
         provider.auto_dnd_active(),
         "the other client's inhibition still holds Do Not Disturb"

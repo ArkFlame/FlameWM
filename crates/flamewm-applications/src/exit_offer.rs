@@ -170,9 +170,7 @@ impl Reader {
                 break;
             }
         }
-        if !server_closed
-            && let Ok(close) = close_call(id)
-        {
+        if !server_closed && let Ok(close) = close_call(id) {
             let _ = bus.call(close, REPLY_TIMEOUT);
         }
     }
@@ -303,8 +301,12 @@ mod tests {
 
     #[test]
     fn the_notice_carries_the_forced_action_and_its_expiry() {
-        let message = notify_message("Logout cancelled", "Notes did not close.", ExitAction::Logout)
-            .expect("valid call");
+        let message = notify_message(
+            "Logout cancelled",
+            "Notes did not close.",
+            ExitAction::Logout,
+        )
+        .expect("valid call");
         let mut args = message.iter_init();
         assert_eq!(args.get::<&str>(), Some(APP_NAME));
         assert!(args.next());

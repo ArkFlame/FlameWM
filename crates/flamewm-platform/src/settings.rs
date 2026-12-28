@@ -285,9 +285,9 @@ mod accent_custom_tests;
 #[cfg(test)]
 mod accessibility_night_tests;
 #[cfg(test)]
-mod dock_settings_tests;
-#[cfg(test)]
 mod backend_matrix_tests;
+#[cfg(test)]
+mod dock_settings_tests;
 #[cfg(test)]
 mod edge_hot_corner_tests;
 #[cfg(test)]

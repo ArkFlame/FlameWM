@@ -1178,49 +1178,37 @@ fn managed_client_run_into(
     let unclipped = program.is_none();
     let mut seen_other = false;
     let elements = managed_client_elements(state, id, renderer, surface, managed.rect, scale);
-    let elements = transition_overlay::animate_run(
-        renderer,
-        id,
-        managed.rect,
-        scale,
-        &root,
-        radii,
-        elements,
-    );
-    out.extend(
-        elements
-            .into_iter()
-            .map(|element| {
-                let is_root = matches!(&element, Elem::Surface(inner) if inner.id() == &root);
-                let root_free = nothing_above && !seen_other;
-                if !is_root {
-                    seen_other = true;
-                }
-                match (element, &program) {
-                    (Elem::Surface(inner), Some(program))
-                        if inner.id() == &root && RoundedSurfaceElement::clippable(&inner) =>
-                    {
-                        Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
-                    }
-                    // A client drawing its own rounded corners may declare an opaque
-                    // region that includes them; honouring it paints their zero-alpha
-                    // pixels black instead of blending the scene behind. A fullscreen root whose
-                    // buffer has no alpha channel cannot have such pixels, so it keeps its direct
-                    // (scanout-eligible) form.
-                    (Elem::Surface(inner), _)
-                        if managed.client_side
-                            && !(is_root
-                                && root_skips_wrapper(
-                                    &inner, surface, scale, visible, fullscreen, unclipped,
-                                    root_free,
-                                )) =>
-                    {
-                        Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
-                    }
-                    (element, _) => element,
-                }
-            }),
-    );
+    let elements =
+        transition_overlay::animate_run(renderer, id, managed.rect, scale, &root, radii, elements);
+    out.extend(elements.into_iter().map(|element| {
+        let is_root = matches!(&element, Elem::Surface(inner) if inner.id() == &root);
+        let root_free = nothing_above && !seen_other;
+        if !is_root {
+            seen_other = true;
+        }
+        match (element, &program) {
+            (Elem::Surface(inner), Some(program))
+                if inner.id() == &root && RoundedSurfaceElement::clippable(&inner) =>
+            {
+                Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
+            }
+            // A client drawing its own rounded corners may declare an opaque
+            // region that includes them; honouring it paints their zero-alpha
+            // pixels black instead of blending the scene behind. A fullscreen root whose
+            // buffer has no alpha channel cannot have such pixels, so it keeps its direct
+            // (scanout-eligible) form.
+            (Elem::Surface(inner), _)
+                if managed.client_side
+                    && !(is_root
+                        && root_skips_wrapper(
+                            &inner, surface, scale, visible, fullscreen, unclipped, root_free,
+                        )) =>
+            {
+                Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+            }
+            (element, _) => element,
+        }
+    }));
     Some(radii)
 }
 
@@ -1900,8 +1888,8 @@ fn scene_elements_with(
         // does not change when the band moves, so a move never has to recapture backdrops.
         // Every walk records the band's slot, shown or not, so a band that appears later splices
         // into this scene (`ring_plan`) instead of forcing a full build. Only a shown band emits.
-        let marquee_shown = !capture
-            && marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
+        let marquee_shown =
+            !capture && marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
         let place_marquee = |renderer: &mut GlowRenderer, out: &mut Vec<Elem>| {
             let start = out.len();
             if marquee_shown {

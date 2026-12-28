@@ -1448,9 +1448,8 @@ mod keyboard_tests {
     #[test]
     fn muted_list_has_a_row_for_every_history_mute_in_a_scroll_region() {
         let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(template.contains(
-            r#"id="nc-muted-list" class="nc-muted-list" data-scroll="nc-muted-list""#
-        ));
+        assert!(template
+            .contains(r#"id="nc-muted-list" class="nc-muted-list" data-scroll="nc-muted-list""#));
         let ids = center_ids();
         assert_eq!(ids.muted.len(), MAX_MUTED_SLOTS);
         for muted in &ids.muted {

@@ -119,7 +119,7 @@ input { cursor:text; }
 .start-app > div { flex-grow:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .start-confirm-prompt { box-sizing:border-box; width:100%; height:36px; padding:0px 8px; display:flex; align-items:center; color:var(--text); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .start-confirm-actions { width:100%; height:36px; display:flex; flex-direction:row; gap:6px; }
-.start-confirm-actions > .start-app { flex:1 1 0; width:auto; min-width:0; justify-content:center; }
+.start-confirm-actions > .start-app { flex-grow:1; width:0; min-width:0; justify-content:center; }
 .start-status { min-height:18px; padding:var(--sp-2) var(--sp-3); display:flex; align-items:center; color:var(--c-ff9c9f); font-size:var(--fs-xs); }
 .taskbar { border:1px solid var(--rim); box-sizing:border-box; position:absolute; left:0px; top:0px; width:100%; height:44px; display:flex; align-items:center; padding:1px var(--sp-1); background:var(--panel); }
 /* Classic layout draws one 1 px top edge across the whole panel, not a contour around the
@@ -334,8 +334,9 @@ input { cursor:text; }
 .menu-check-box { width:15px; height:15px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; border:1px solid var(--muted); border-radius:3px; font-size:11px; color:var(--text); }
 /* Tray dbusmenu popup: a divider row draws one hairline across the row's height; a submenu parent's
    arrow sits at the row end. The row keeps its full height so the popup size stays row-exact. */
-.tray-menu-rule { flex:1 1 auto; height:1px; background:var(--pressed-fill); }
-.tray-menu-arrow { margin-left:auto; padding-right:4px; color:var(--muted); }
+.tray-menu-rule { flex-grow:1; height:1px; background:var(--pressed-fill); }
+.tray-menu-label { flex-grow:1; }
+.tray-menu-arrow { padding-right:4px; color:var(--muted); }
 
 /* Top-center application launcher: Start's search field, rows and surface tokens only. */
 .launcher-popup { position:absolute; left:0px; top:0px; width:600px; padding:var(--sp-3); box-sizing:border-box; display:flex; flex-direction:column; background:transparent; color:var(--text); border:1px solid var(--rim-glass); border-radius:var(--r-panel); }
@@ -351,7 +352,7 @@ input { cursor:text; }
 /* Clipboard popup header: the search line on the left, the Clear all button on the right. */
 .clipboard-header { display:flex; align-items:center; gap:var(--space-lg); height:32px; }
 .clipboard-header .launcher-query { flex-grow:1; min-width:0; }
-.clipboard-clear { height:28px; padding:0px var(--space-lg); display:flex; align-items:center; flex-shrink:0; background:transparent; color:var(--text); border:1px solid var(--rim-glass); border-radius:var(--r-pill); cursor:default; }
+.clipboard-clear { height:28px; padding:0px var(--space-lg); display:flex; align-items:center; background:transparent; color:var(--text); border:1px solid var(--rim-glass); border-radius:var(--r-pill); cursor:default; }
 .clipboard-clear-label { font-size:var(--fs-md); white-space:nowrap; }
 /* Alt+Tab switcher: the launcher's list rows and surface; only the card width and the accent selection differ. */
 .switcher-popup { width:420px; }

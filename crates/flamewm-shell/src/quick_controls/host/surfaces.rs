@@ -203,6 +203,7 @@ pub fn open_via_supervisor_nonfatal(
         panel_edge,
         dock,
         scope: None,
+        scale_percent: None,
     }) {
         flamewm_api::diag_eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");
     }

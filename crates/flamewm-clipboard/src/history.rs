@@ -423,7 +423,11 @@ mod tests {
         assert!(history.push(text("a")));
         assert!(history.push(text("b")));
         let id_a = history.listing()[1].id;
-        assert!(history.payloads_of(id_a).is_some_and(|payloads| !payloads.is_empty()));
+        assert!(
+            history
+                .payloads_of(id_a)
+                .is_some_and(|payloads| !payloads.is_empty())
+        );
         assert!(history.payloads_of(u64::MAX).is_none());
     }
 }

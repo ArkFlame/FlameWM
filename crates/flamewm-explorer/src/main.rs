@@ -1203,6 +1203,9 @@ pub fn main() {
 }
 fn run() -> Result<(), String> {
     flamewm_profiler::init_process("flamewm-explorer");
+    // Explorer's launches (terminal, Ark, image viewer, xdg-open) get their own app scope. Without it
+    // they stay in this process's unit, so their memory and CPU are charged to Explorer's limits.
+    flamewm_applications::set_app_scopes(true);
     if flamewm_profiler::enabled() {
         // No reactor timer in this process: a plain thread drains the span window every interval.
         let interval = std::time::Duration::from_secs(flamewm_profiler::profile_interval_secs());

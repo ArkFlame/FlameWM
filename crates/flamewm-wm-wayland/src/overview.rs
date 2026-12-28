@@ -235,7 +235,11 @@ mod tests {
     #[test]
     fn other_keysyms_pass_through() {
         assert_eq!(overview_key_for_keysym(u32::from(b'a')), None);
-        assert_eq!(overview_key_for_keysym(0xff09), None, "Tab is not an overview key");
+        assert_eq!(
+            overview_key_for_keysym(0xff09),
+            None,
+            "Tab is not an overview key"
+        );
     }
 
     #[test]

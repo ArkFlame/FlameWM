@@ -428,9 +428,14 @@ impl ShellLoop {
                     let capabilities = self.shell.snapshot().session;
                     let action = runtime.with_document(self.surfaces.start_flyout, |document| {
                         let hit = |node: &str| {
-                            document.layout_box(node, viewport).is_some_and(|(x, y, w, h)| {
-                                point.0 >= x && point.0 < x + w && point.1 >= y && point.1 < y + h
-                            })
+                            document
+                                .layout_box(node, viewport)
+                                .is_some_and(|(x, y, w, h)| {
+                                    point.0 >= x
+                                        && point.0 < x + w
+                                        && point.1 >= y
+                                        && point.1 < y + h
+                                })
                         };
                         if confirming {
                             return Ok([

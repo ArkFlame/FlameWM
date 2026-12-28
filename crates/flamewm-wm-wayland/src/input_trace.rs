@@ -146,7 +146,9 @@ mod tests {
 
     #[test]
     fn greeter_mode_never_reads_the_marker_file() {
-        assert!(!enabled_by(false, true, || panic!("marker read in greeter mode")));
+        assert!(!enabled_by(false, true, || panic!(
+            "marker read in greeter mode"
+        )));
         assert!(enabled_by(true, true, || false));
     }
 

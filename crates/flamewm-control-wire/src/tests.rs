@@ -1196,7 +1196,10 @@ fn switcher_thumb_with_overflowing_size_is_refused() {
     let Ok(ControlSignal::WindowSwitcherChanged { entries, .. }) = decode_signal(&wire) else {
         panic!("the signal decodes; only the overflowing row is dropped");
     };
-    assert!(entries.is_empty(), "2^31 x 2^31 must not wrap to an empty match");
+    assert!(
+        entries.is_empty(),
+        "2^31 x 2^31 must not wrap to an empty match"
+    );
 }
 
 // One malformed row must not drop the good rows. `selected` keeps naming the same window; when the
@@ -1291,8 +1294,14 @@ fn switcher_title_with_nul_keeps_the_rest_of_the_text() {
     let WireValue::Dict(row) = &rows[0] else {
         panic!("entry must be a dict");
     };
-    assert_eq!(row.get("title"), Some(&WireValue::String("Mail?secret".to_owned())));
-    assert_eq!(row.get("appId"), Some(&WireValue::String("org.example?app".to_owned())));
+    assert_eq!(
+        row.get("title"),
+        Some(&WireValue::String("Mail?secret".to_owned()))
+    );
+    assert_eq!(
+        row.get("appId"),
+        Some(&WireValue::String("org.example?app".to_owned()))
+    );
 }
 
 // A Bluetooth record with a NUL in its name must not cut the later records off on the wire.

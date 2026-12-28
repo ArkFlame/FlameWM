@@ -1317,7 +1317,11 @@ impl XdgShellHandler for State {
         });
         // Tracked before the configure, so a popup smithay cannot attach is refused with `popup_done`
         // and never configured: the client has nothing to map and must destroy it.
-        if self.popups.track_popup(PopupKind::Xdg(surface.clone())).is_err() {
+        if self
+            .popups
+            .track_popup(PopupKind::Xdg(surface.clone()))
+            .is_err()
+        {
             surface.send_popup_done();
             self.forget_surface_output(surface.wl_surface());
             return;

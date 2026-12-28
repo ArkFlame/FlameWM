@@ -24,11 +24,10 @@ use flamewm_api::shortcuts::{
     move_direction, workspace_activate_index, workspace_direction, workspace_move_index,
 };
 use flamewm_platform::shortcuts::{
-    ACTION_BRIGHTNESS_DOWN, ACTION_BRIGHTNESS_UP, ACTION_OPEN_ASSISTANT_CTRL_ALT,
+    ACTION_BRIGHTNESS_DOWN, ACTION_BRIGHTNESS_UP, ACTION_MIC_MUTE, ACTION_OPEN_ASSISTANT_CTRL_ALT,
     ACTION_OPEN_ASSISTANT_SUPER, ACTION_OPEN_FILES_CTRL_ALT, ACTION_OPEN_FILES_SUPER,
     ACTION_OPEN_FINDER, ACTION_OPEN_FINDER_CTRL_ALT, ACTION_OPEN_TERMINAL_CTRL_ALT,
-    ACTION_MIC_MUTE, ACTION_OPEN_TERMINAL_SUPER, ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE,
-    ACTION_VOLUME_UP,
+    ACTION_OPEN_TERMINAL_SUPER, ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE, ACTION_VOLUME_UP,
 };
 use flamewm_platform::system::MediaAudioKey;
 
@@ -121,8 +120,8 @@ pub(crate) mod pointer;
 mod settings;
 mod shortcuts;
 mod snap;
-mod swipe_actions;
 pub(crate) mod swipe;
+mod swipe_actions;
 pub(crate) mod tablet;
 #[cfg(test)]
 mod tests;

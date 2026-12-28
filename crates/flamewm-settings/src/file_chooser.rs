@@ -113,7 +113,9 @@ impl WallpaperChooserWorker {
 /// there, which leaves the dialog unattached but still usable.
 #[must_use]
 pub(crate) fn portal_parent_window() -> String {
-    current_normal_window_xid().map(x11_parent_window).unwrap_or_default()
+    current_normal_window_xid()
+        .map(x11_parent_window)
+        .unwrap_or_default()
 }
 
 /// Wakes the Settings runtime after any background operation publishes a result.

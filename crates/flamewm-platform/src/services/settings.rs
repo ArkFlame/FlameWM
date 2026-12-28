@@ -304,7 +304,11 @@ impl SettingsService {
     /// Writes `candidate` before returning. `resets` are the keys the change reset explicitly. Must run
     /// before `candidate` is committed to the store: the keys whose stored value differs from the
     /// current store are read from it.
-    fn persist_now(&self, candidate: &ProductSettings, resets: BTreeSet<String>) -> FlameResult<()> {
+    fn persist_now(
+        &self,
+        candidate: &ProductSettings,
+        resets: BTreeSet<String>,
+    ) -> FlameResult<()> {
         self.check_path()?;
         self.writer
             .mark_dirty(dirty_keys(self.store.current(), candidate, resets));
@@ -326,7 +330,9 @@ impl SettingsService {
 
     fn check_path(&self) -> FlameResult<()> {
         if !self.persistence_enabled {
-            return Err(FlameError::unsupported("settings are not saved on the login screen"));
+            return Err(FlameError::unsupported(
+                "settings are not saved on the login screen",
+            ));
         }
         if self.path.as_os_str().is_empty() {
             return Err(FlameError::new(
@@ -636,7 +642,10 @@ fn reset_section(settings: &mut ProductSettings, section: &str) -> FlameResult<(
 
 /// File keys a transaction resets explicitly: each change with no value, and every key the reset
 /// section covers in `current`.
-fn transaction_resets(transaction: &SettingsTransaction, current: &ProductSettings) -> BTreeSet<String> {
+fn transaction_resets(
+    transaction: &SettingsTransaction,
+    current: &ProductSettings,
+) -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = transaction
         .changes
         .iter()
@@ -683,9 +692,19 @@ fn dirty_keys(
             resets.insert(row.key.to_owned());
         }
     }
-    push_changed_keys(&mut resets, "scale.", &before.per_output_scale, &after.per_output_scale);
+    push_changed_keys(
+        &mut resets,
+        "scale.",
+        &before.per_output_scale,
+        &after.per_output_scale,
+    );
     push_changed_keys(&mut resets, "hotkey.", &before.hotkeys, &after.hotkeys);
-    push_changed_keys(&mut resets, "panel.edge.", &before.panel_edges, &after.panel_edges);
+    push_changed_keys(
+        &mut resets,
+        "panel.edge.",
+        &before.panel_edges,
+        &after.panel_edges,
+    );
     resets
 }
 
@@ -1365,10 +1384,16 @@ mod debounce_and_effect_tests {
             .apply(&mut port, &transaction)
             .expect_err("the change was built from the defaults");
         assert_eq!(error.code, ErrorCode::StaleRevision);
-        assert_eq!(service.current().revision, 7, "the file's revision is adopted");
+        assert_eq!(
+            service.current().revision,
+            7,
+            "the file's revision is adopted"
+        );
 
         let fresh = slider(&service, "glassOpacityPercent", 42);
-        service.apply(&mut port, &fresh).expect("save on top of the file");
+        service
+            .apply(&mut port, &fresh)
+            .expect("save on top of the file");
         service.flush().expect("flush");
         let saved = std::fs::read_to_string(&path).expect("saved file");
         assert!(saved.starts_with("revision=8\n"), "saved: {saved}");

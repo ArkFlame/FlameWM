@@ -1135,8 +1135,9 @@ fn hidden_join_settings_announce_the_ssid_with_the_hidden_flag() {
 
 #[test]
 fn hidden_join_with_passphrase_adds_a_wpa_psk_section() {
-    let settings = super::actions::hidden_wifi_settings(b"Office", Some("correct horse".to_owned()))
-        .expect("secured settings");
+    let settings =
+        super::actions::hidden_wifi_settings(b"Office", Some("correct horse".to_owned()))
+            .expect("secured settings");
     let security = security_entries(&settings);
     assert!(security.contains(&(
         "key-mgmt".to_owned(),

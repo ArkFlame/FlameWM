@@ -584,7 +584,10 @@ mod tests {
         ));
         // That retry failed too, so the wait doubles.
         let second = retry + 2 * AUTO_LOOKUP_RETRY_BASE;
-        assert_eq!(host.next_deadline(), Some(retry + AUTO_LOOKUP_RETRY_BASE * 2));
+        assert_eq!(
+            host.next_deadline(),
+            Some(retry + AUTO_LOOKUP_RETRY_BASE * 2)
+        );
         assert!(host
             .tick(second, true, true, || {
                 starts += 1;

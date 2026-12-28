@@ -30,7 +30,7 @@ pub fn decode_capped(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage, String>
     if let Some((width, height)) = header_size(bytes) {
         check_size_limits_within(width, height, max_pixels)?;
     }
-    let mut decoder = png::Decoder::new(bytes);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(
         png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
     );

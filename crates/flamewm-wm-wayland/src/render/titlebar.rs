@@ -2044,7 +2044,10 @@ mod title_text_tests {
         assert_eq!(title_baseline(40, 12.0), 20 + 4);
         let larger = title_font_px(with_style(2, 125), 1.0);
         let default = title_font_px(TitleStyle::DEFAULT, 1.0);
-        assert_eq!(title_baseline(40, larger), 20 + (larger * 0.36).round() as i32);
+        assert_eq!(
+            title_baseline(40, larger),
+            20 + (larger * 0.36).round() as i32
+        );
         assert!(title_baseline(40, larger) >= title_baseline(40, default));
     }
 

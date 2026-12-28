@@ -215,26 +215,9 @@ pub(super) fn spawn_with_startup_reporting(
     // Only a window manager adopts windows; a launch from the explorer or another client is not
     // judged by a count that never moves in that process.
     let window_watch = (expects_window && launch_watch::observes_windows()).then_some(name);
-    // Fallback only when the systemd-run wrapper itself fails to spawn (binary missing); the
-    // application is then launched unscoped. A systemd-run that starts and exits non-zero (scope
-    // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
-    let spawned = match scoped_command(command) {
-        Some(mut scoped) => {
-            spawn_reaped_reporting(&mut scoped, startup_id.clone(), window_watch, failure_subject)
-                .or_else(|error| {
-                    eprintln!(
-                        "flamewm: systemd-run launch failed, starting {name} unscoped: {error}"
-                    );
-                    spawn_reaped_reporting(
-                        command,
-                        startup_id.clone(),
-                        window_watch,
-                        failure_subject,
-                    )
-                })
-        }
-        None => spawn_reaped_reporting(command, startup_id.clone(), window_watch, failure_subject),
-    };
+    // The scope wrap and its unscoped fallback live in `spawn_reaped_reporting`, the one spawn point.
+    let spawned =
+        spawn_reaped_reporting(command, startup_id.clone(), window_watch, failure_subject);
     match spawned {
         Ok(_) => Ok(()),
         Err(error) => {
@@ -382,9 +365,12 @@ pub(super) fn spawn_reaped_reporting(
             }
         })
         .map_err(|error| {
-            FlameError::new(ErrorCode::IoFailure, format!("start application waiter: {error}"))
+            FlameError::new(
+                ErrorCode::IoFailure,
+                format!("start application waiter: {error}"),
+            )
         })?;
-    let child = session_teardown::spawn_in_own_group(command).map_err(|error| {
+    let child = spawn_in_app_scope(command).map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("launch application: {error}"))
     })?;
     let pid = child.id();
@@ -400,6 +386,23 @@ pub(super) fn spawn_reaped_reporting(
         ));
     }
     Ok(pid)
+}
+
+/// Starts `command` in its own transient app scope when scopes are on, so the application and
+/// everything it spawns leave the launcher's unit (an Explorer launch, a terminal, a build inside it)
+/// and count against `app.slice` instead. Falls back to a plain spawn only when the `systemd-run`
+/// wrapper itself cannot start; a wrapper that starts and exits non-zero is not retried.
+fn spawn_in_app_scope(command: &mut Command) -> std::io::Result<std::process::Child> {
+    if let Some(mut scoped) = scoped_command(command) {
+        match session_teardown::spawn_in_own_group(&mut scoped) {
+            Ok(child) => return Ok(child),
+            Err(error) => eprintln!(
+                "flamewm: systemd-run launch failed, starting {} unscoped: {error}",
+                command.get_program().to_string_lossy()
+            ),
+        }
+    }
+    session_teardown::spawn_in_own_group(command)
 }
 
 /// An application that exits non-zero within this long of its launch is logged as a failed start.

@@ -657,7 +657,8 @@ pub fn main() -> Result<(), String> {
                     let (root_width, root_height) = root_geometry().unwrap_or_else(|error| {
                         flamewm_api::diag_eprintln!(
                             "desktop: root size read failed: {error}; keeping {}x{}",
-                            state.surface.width, state.surface.height
+                            state.surface.width,
+                            state.surface.height
                         );
                         (state.surface.width as u32, state.surface.height as u32)
                     });
@@ -958,30 +959,46 @@ fn register_media_widget(
                 state.widgets.mpris = Some(provider);
                 widgets::refresh_media(&mut state);
             }
-            Err(error) => flamewm_api::diag_eprintln!(
-                "desktop: media widget unavailable: {}",
-                error.message
-            ),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message)
+            }
         },
-        Err(error) => flamewm_api::diag_eprintln!(
-            "desktop: media widget unavailable: {}",
-            error.message
-        ),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message)
+        }
     }
 }
 
 /// Control signals the desktop reads. The bus queues every broadcast for each matching peer, so a
 /// match-all rule charged the desktop for system and topology snapshots its handler never reads.
 const DESKTOP_CONTROL_SIGNAL_RULES: &[(&str, &str)] = &[
-    (flamewm_control_core::IFACE_SETTINGS, "SettingsSnapshotChanged"),
-    (flamewm_control_core::IFACE_WORKSPACES, "WorkspacesSnapshotChanged"),
+    (
+        flamewm_control_core::IFACE_SETTINGS,
+        "SettingsSnapshotChanged",
+    ),
+    (
+        flamewm_control_core::IFACE_WORKSPACES,
+        "WorkspacesSnapshotChanged",
+    ),
     (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
     (flamewm_control_core::IFACE_PANELS, "PanelsChanged"),
-    (flamewm_control_core::IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
-    (flamewm_control_core::IFACE_DISPLAYS, "DisplayTransactionChanged"),
+    (
+        flamewm_control_core::IFACE_DISPLAYS,
+        "DisplaysSnapshotChanged",
+    ),
+    (
+        flamewm_control_core::IFACE_DISPLAYS,
+        "DisplayTransactionChanged",
+    ),
     (flamewm_control_core::IFACE_WEATHER, "FeedChanged"),
-    (flamewm_control_core::IFACE_WINDOWS, "WindowsSnapshotChanged"),
-    (flamewm_control_core::IFACE_RESOURCE_SCHEDULER, "StatusChanged"),
+    (
+        flamewm_control_core::IFACE_WINDOWS,
+        "WindowsSnapshotChanged",
+    ),
+    (
+        flamewm_control_core::IFACE_RESOURCE_SCHEDULER,
+        "StatusChanged",
+    ),
 ];
 
 fn register_workspace_signals(

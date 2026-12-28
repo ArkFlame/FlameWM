@@ -181,12 +181,7 @@ impl ImageLayout {
                     return Err("backdrop capture row overrun".to_string());
                 };
                 let word = self.pixel_word(bytes);
-                out.copy_from_slice(&[
-                    red.scale(word),
-                    green.scale(word),
-                    blue.scale(word),
-                    255,
-                ]);
+                out.copy_from_slice(&[red.scale(word), green.scale(word), blue.scale(word), 255]);
             }
         }
         Ok(())

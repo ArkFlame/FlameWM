@@ -931,7 +931,10 @@ mod tests {
         let pool = WorkerSlots::new(2);
         let first = WorkerSlot::claim(&pool).expect("first slot");
         let second = WorkerSlot::claim(&pool).expect("second slot");
-        assert!(WorkerSlot::claim(&pool).is_none(), "a third worker is refused");
+        assert!(
+            WorkerSlot::claim(&pool).is_none(),
+            "a third worker is refused"
+        );
         drop(first);
         assert!(
             WorkerSlot::claim(&pool).is_some(),

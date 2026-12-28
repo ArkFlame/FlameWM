@@ -71,7 +71,9 @@ impl<E: EnginePorts> PlatformHost<E> {
             return Ok(());
         };
         if let Err(restore_error) = self.shortcuts.restore(&mut self.engine, checkpoint) {
-            flamewm_api::diag_eprintln!("flamewm: hotkey rollback failed after persistence error: {restore_error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm: hotkey rollback failed after persistence error: {restore_error}"
+            );
         }
         Err(error)
     }
@@ -97,7 +99,9 @@ impl<E: EnginePorts> PlatformHost<E> {
         let registry = match effective_registry(&current.hotkeys, current.assistant_enabled) {
             Ok(registry) => registry,
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm: persisted hotkeys rejected, grabbing defaults: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm: persisted hotkeys rejected, grabbing defaults: {error}"
+                );
                 ShortcutRegistry::default()
             }
         };

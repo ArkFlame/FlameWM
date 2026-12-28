@@ -1,7 +1,7 @@
-use super::*;
 use super::defaults_text::{
     application_settings, effective_handler_id, mime_list, mime_value_text, primary_handler_id,
 };
+use super::*;
 
 impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn settle(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {

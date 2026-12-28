@@ -505,8 +505,14 @@ mod tests {
     #[test]
     fn primary_60_and_secondary_144_pace_each_ring_on_its_own_refresh() {
         assert_eq!(paced_period(Some(144_000), false), frame_period(144_000));
-        assert_eq!(paced_period(Some(144_000), false), Duration::from_nanos(6_944_444));
-        assert_eq!(paced_period(Some(60_000), false), Duration::from_nanos(16_666_666));
+        assert_eq!(
+            paced_period(Some(144_000), false),
+            Duration::from_nanos(6_944_444)
+        );
+        assert_eq!(
+            paced_period(Some(60_000), false),
+            Duration::from_nanos(16_666_666)
+        );
         assert_eq!(paced_period(None, false), frame_period(60_000));
     }
 

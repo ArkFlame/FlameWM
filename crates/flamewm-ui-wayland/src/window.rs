@@ -817,11 +817,7 @@ fn record_press(
 
 /// Ends `device`'s open press on its release. The owner is owed this release even when no click
 /// was queued for the press, as before; the other device's press is left open.
-fn end_press(
-    open: &mut [Option<OpenPress>; 2],
-    pending_releases: &mut u32,
-    device: PressDevice,
-) {
+fn end_press(open: &mut [Option<OpenPress>; 2], pending_releases: &mut u32, device: PressDevice) {
     open[device.slot()] = None;
     *pending_releases += 1;
 }
@@ -1452,7 +1448,10 @@ mod tests {
         let mut releases = 0;
         end_output_presses(&mut open, &mut releases, 7);
         assert_eq!(open, [None, None]);
-        assert_eq!(releases, 1, "the queued click is dropped, so its press owes nothing");
+        assert_eq!(
+            releases, 1,
+            "the queued click is dropped, so its press owes nothing"
+        );
     }
 
     #[test]
@@ -1477,6 +1476,9 @@ mod tests {
         drop_held_when_repeat_off(&mut held, 25);
         assert!(held.is_some(), "a positive rate keeps the repeat");
         drop_held_when_repeat_off(&mut held, 0);
-        assert!(held.is_none(), "rate zero turns repeat off, so nothing stays due");
+        assert!(
+            held.is_none(),
+            "rate zero turns repeat off, so nothing stays due"
+        );
     }
 }

@@ -312,19 +312,25 @@ fn window_change_inside_the_interval_is_held_until_a_turn_after_it_ends() {
     let pacing = SnapshotPacing::default();
     let t0 = Instant::now();
     host.engine_mut().windows.push(fake_window(1, 1));
-    let first = collect_wm_signals(&mut host, &pacing, change(true, false, false), t0)
-        .expect("first send");
+    let first =
+        collect_wm_signals(&mut host, &pacing, change(true, false, false), t0).expect("first send");
     assert!(members(&first).contains(&"WindowsSnapshotChanged"));
     host.engine_mut().windows.push(fake_window(2, 2));
     let inside = t0 + std::time::Duration::from_millis(10);
-    let held = collect_wm_signals(&mut host, &pacing, change(true, false, false), inside)
-        .expect("held");
+    let held =
+        collect_wm_signals(&mut host, &pacing, change(true, false, false), inside).expect("held");
     assert!(!members(&held).contains(&"WindowsSnapshotChanged"));
-    assert!(pacing.wake_in(inside).is_some(), "the loop must wake at the interval end");
+    assert!(
+        pacing.wake_in(inside).is_some(),
+        "the loop must wake at the interval end"
+    );
     let quiet_turn = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
     let sent = collect_wm_signals(&mut host, &pacing, change(false, false, false), quiet_turn)
         .expect("flush");
-    assert_eq!(members(&sent), vec!["WindowsSnapshotChanged", "WindowsChanged"]);
+    assert_eq!(
+        members(&sent),
+        vec!["WindowsSnapshotChanged", "WindowsChanged"]
+    );
     assert_eq!(pacing.wake_in(quiet_turn), None);
 }
 

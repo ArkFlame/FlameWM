@@ -2091,7 +2091,10 @@ mod rubber_tests {
         assert_eq!(second[3], settled_writes as u64, "no-op writes nothing");
         flamewm_api::diag_eprintln!(
             "BENCH marquee_counter_probe noop={} scan={} toggle={} write={}",
-            second[1], second[0], second[2], second[3]
+            second[1],
+            second[0],
+            second[2],
+            second[3]
         );
     }
 

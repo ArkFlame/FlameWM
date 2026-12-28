@@ -525,18 +525,13 @@ fn workspace_retry_after_refresh(
 }
 
 /// Enqueues the one retry; its result is not retried again, so a stale answer cannot loop.
-fn submit_workspace_retry(
-    queue: &Arc<ControlMutationQueue>,
-    index: usize,
-    expected_revision: u64,
-) {
+fn submit_workspace_retry(queue: &Arc<ControlMutationQueue>, index: usize, expected_revision: u64) {
     let request = ControlRequest::ActivateWorkspace {
         index,
         expected_revision,
     };
     if let Some(id) = enqueue_on_queue(queue, request) {
-        PENDING_WORKSPACE_ACTIVATIONS
-            .with(|pending| pending.borrow_mut().push((id, index, true)));
+        PENDING_WORKSPACE_ACTIVATIONS.with(|pending| pending.borrow_mut().push((id, index, true)));
     }
 }
 
@@ -841,7 +836,10 @@ mod tests {
             names: Vec::new(),
             occupancy: Vec::new(),
         });
-        assert_eq!(workspace_retry_after_refresh(Some(2), &snapshot), Some((2, 9)));
+        assert_eq!(
+            workspace_retry_after_refresh(Some(2), &snapshot),
+            Some((2, 9))
+        );
         assert_eq!(workspace_retry_after_refresh(Some(4), &snapshot), None);
         assert_eq!(workspace_retry_after_refresh(None, &snapshot), None);
         assert_eq!(

@@ -157,6 +157,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode, Property};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 /// Upper bound for one `get_files` call to reach a target's answer (its
@@ -306,7 +307,8 @@ impl Clipboard {
     ) -> Result<Option<(Vec<PathBuf>, FileOp)>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        if let Some(bytes) = requester.read_selection(selection, requester.gnome, deadline, limit)?
+        if let Some(bytes) =
+            requester.read_selection(selection, requester.gnome, deadline, limit)?
             && let Some((op, paths)) = codec::parse_gnome_files(&bytes)
             && !paths.is_empty()
         {

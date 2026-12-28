@@ -353,6 +353,7 @@ pub fn archive_text(error: &flamewm_archiver::ArchiveError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn extract_here_is_offered_for_zip_7z_and_tar_family_by_extension() {

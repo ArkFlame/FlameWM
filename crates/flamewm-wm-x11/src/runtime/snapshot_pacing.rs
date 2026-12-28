@@ -34,7 +34,8 @@ impl SnapshotPacing {
 
     /// `true` when a pending window list may be sent at `now`; claims the send when so.
     pub(super) fn take_due_windows(&self, now: Instant) -> bool {
-        if !self.windows_pending.get() || !snapshot_gate::is_due(self.windows_emitted_at.get(), now) {
+        if !self.windows_pending.get() || !snapshot_gate::is_due(self.windows_emitted_at.get(), now)
+        {
             return false;
         }
         self.windows_pending.set(false);
@@ -45,9 +46,7 @@ impl SnapshotPacing {
     /// `true` when a dirty system state with `revision` should be sent at `now`. A dirty flag inside
     /// the interval stays set. A revision already sent clears the flag without a send.
     pub(super) fn take_due_system(&self, now: Instant, revision: u64) -> bool {
-        if !self.system_dirty.get()
-            || !snapshot_gate::is_due(self.system_emitted_at.get(), now)
-        {
+        if !self.system_dirty.get() || !snapshot_gate::is_due(self.system_emitted_at.get(), now) {
             return false;
         }
         self.system_dirty.set(false);
@@ -94,7 +93,10 @@ mod tests {
         );
         let due = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
         assert!(pacing.take_due_windows(due));
-        assert!(!pacing.take_due_windows(due), "a sent list is not sent again");
+        assert!(
+            !pacing.take_due_windows(due),
+            "a sent list is not sent again"
+        );
         assert_eq!(pacing.wake_in(due), None);
     }
 
@@ -130,8 +132,14 @@ mod tests {
         assert!(pacing.take_due_system(t0, 7));
         pacing.note_system_changed();
         let later = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
-        assert!(!pacing.take_due_system(later, 7), "same revision is a duplicate");
-        assert!(!pacing.system_dirty.get(), "the duplicate clears the dirty flag");
+        assert!(
+            !pacing.take_due_system(later, 7),
+            "same revision is a duplicate"
+        );
+        assert!(
+            !pacing.system_dirty.get(),
+            "the duplicate clears the dirty flag"
+        );
         assert_eq!(pacing.wake_in(later), None);
     }
 }

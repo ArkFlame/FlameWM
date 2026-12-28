@@ -1,12 +1,7 @@
 use super::SurfaceWindowLookup::{Hit, Miss};
 use super::{CachedSurfaceWindow, SURFACE_WINDOW_CACHE_MAX, SurfaceWindowCache};
 
-fn entry(
-    window: Option<u64>,
-    revision: u64,
-    count: usize,
-    pending: usize,
-) -> CachedSurfaceWindow {
+fn entry(window: Option<u64>, revision: u64, count: usize, pending: usize) -> CachedSurfaceWindow {
     CachedSurfaceWindow {
         window,
         model_revision: revision,

@@ -5,6 +5,7 @@
 //! same pattern as `.vendor/smithay-master/src/desktop/wayland/popup/mod.rs`.
 
 use super::*;
+use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bounded backoff for a transient chat failure. A turn waits at most the sum of these delays,

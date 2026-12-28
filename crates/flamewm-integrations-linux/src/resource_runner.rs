@@ -1570,10 +1570,7 @@ impl Runner {
             .into_iter()
             .chain(self.backend.wait_source())
             .collect();
-        let raw: Vec<BorrowedRawFd> = buses
-            .iter()
-            .map(|watch| BorrowedRawFd(watch.fd))
-            .collect();
+        let raw: Vec<BorrowedRawFd> = buses.iter().map(|watch| BorrowedRawFd(watch.fd)).collect();
         let mut fds = Vec::with_capacity(raw.len() + 2);
         fds.push(PollFd::new(&mailbox, PollFlags::IN));
         fds.push(PollFd::new(stop_wake, PollFlags::IN));

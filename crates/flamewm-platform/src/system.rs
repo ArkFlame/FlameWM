@@ -589,9 +589,9 @@ impl SystemService {
         };
         // Streams keep no pending record, so only an endpoint write can step from a pending target.
         let pending = match target {
-            AudioTarget::Endpoint { id, kind } => {
-                self.pending_audio.filter(|pending| pending.matches(id, kind))
-            }
+            AudioTarget::Endpoint { id, kind } => self
+                .pending_audio
+                .filter(|pending| pending.matches(id, kind)),
             AudioTarget::Stream { .. } => None,
         };
         let (held_volume, held_muted) =
@@ -739,7 +739,13 @@ impl SystemService {
         self.perform_action(action, revision)?;
         // The stepped level is the base of the next key and the level the OSD shows now. The device
         // report replaces it once the write completes.
-        self.apply(|s| &mut s.brightness, BrightnessSnapshot { percent, ..brightness });
+        self.apply(
+            |s| &mut s.brightness,
+            BrightnessSnapshot {
+                percent,
+                ..brightness
+            },
+        );
         Ok(())
     }
 

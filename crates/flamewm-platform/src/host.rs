@@ -783,7 +783,8 @@ impl<E: EnginePorts> PlatformHost<E> {
                 "clipboard history entry is not listed",
             ));
         }
-        self.clipboard_requests.push_back(ClipboardRequest::Select(id));
+        self.clipboard_requests
+            .push_back(ClipboardRequest::Select(id));
         Ok(())
     }
 
@@ -797,7 +798,8 @@ impl<E: EnginePorts> PlatformHost<E> {
             ));
         }
         self.clipboard_entries.retain(|entry| entry.id != id);
-        self.clipboard_requests.push_back(ClipboardRequest::Remove(id));
+        self.clipboard_requests
+            .push_back(ClipboardRequest::Remove(id));
         Ok(())
     }
 

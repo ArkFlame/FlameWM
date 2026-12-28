@@ -490,11 +490,7 @@ fn physical_one_to_one(
 /// crop or a non-`Normal` buffer transform fails (the plane path can neither crop nor rotate here). The
 /// drawn size is the fit rect when the window is fitted, else the surface's own drawn size. `false`
 /// whenever a fact is missing (no surface, no mode, no buffer).
-fn scanout_one_to_one(
-    state: &State,
-    id: Option<crate::model::WindowId>,
-    output: &Output,
-) -> bool {
+fn scanout_one_to_one(state: &State, id: Option<crate::model::WindowId>, output: &Output) -> bool {
     let Some(id) = id else {
         return false;
     };

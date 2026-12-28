@@ -354,7 +354,10 @@ mod tests {
     fn path_key_is_the_start_directory() {
         let entry = parse_entry("[Desktop Entry]\nExec=app\nPath=/srv/files\n").unwrap();
         assert_eq!(entry.path.as_deref(), Some("/srv/files"));
-        assert_eq!(parse_entry("[Desktop Entry]\nExec=app\n").unwrap().path, None);
+        assert_eq!(
+            parse_entry("[Desktop Entry]\nExec=app\n").unwrap().path,
+            None
+        );
     }
 
     #[test]

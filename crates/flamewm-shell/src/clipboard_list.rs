@@ -490,7 +490,10 @@ mod tests {
         assert!(list.remove(1));
         list.replace(entries(2));
         assert!(!list.clear_armed());
-        assert!(!list.press_clear(), "a fresh list needs its own first press");
+        assert!(
+            !list.press_clear(),
+            "a fresh list needs its own first press"
+        );
         assert_eq!(list.count(), 2);
     }
 

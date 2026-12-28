@@ -220,7 +220,7 @@ fn write_restore_batch(
                 .upgrade()
                 .and_then(|slot| {
                     let context = slot.try_borrow().ok()?;
-                    context.as_ref().map(|c| c.errno().to_string())
+                    context.as_ref().and_then(|c| c.errno().to_string())
                 })
                 .unwrap_or_else(|| "unavailable".to_owned());
             let skipped_note = if skipped == 0 {

@@ -346,12 +346,23 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_LAUNCHER => self.changes.launcher_toggle = true,
             ACTION_DOCK_AUTO_HIDE_TOGGLE => self.changes.dock_auto_hide_toggle = true,
             ACTION_VOLUME_UP => self.changes.media_audio_keys.push(MediaAudioKey::VolumeUp),
-            ACTION_VOLUME_DOWN => self.changes.media_audio_keys.push(MediaAudioKey::VolumeDown),
-            ACTION_VOLUME_MUTE => self.changes.media_audio_keys.push(MediaAudioKey::VolumeMute),
+            ACTION_VOLUME_DOWN => self
+                .changes
+                .media_audio_keys
+                .push(MediaAudioKey::VolumeDown),
+            ACTION_VOLUME_MUTE => self
+                .changes
+                .media_audio_keys
+                .push(MediaAudioKey::VolumeMute),
             ACTION_MIC_MUTE => self.changes.media_audio_keys.push(MediaAudioKey::MicMute),
-            ACTION_BRIGHTNESS_UP => self.changes.media_brightness_keys.push(MediaBrightnessKey::Up),
+            ACTION_BRIGHTNESS_UP => self
+                .changes
+                .media_brightness_keys
+                .push(MediaBrightnessKey::Up),
             ACTION_BRIGHTNESS_DOWN => {
-                self.changes.media_brightness_keys.push(MediaBrightnessKey::Down);
+                self.changes
+                    .media_brightness_keys
+                    .push(MediaBrightnessKey::Down);
             }
             ACTION_WINDOW_FULLSCREEN => self.on_active(Self::toggle_fullscreen)?,
             ACTION_WINDOW_FLOAT => self.on_active(Self::toggle_float)?,

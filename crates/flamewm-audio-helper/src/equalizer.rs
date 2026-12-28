@@ -14,6 +14,7 @@
 //! so `setpriv --pdeathsig` fires only when the helper itself goes. Pulse calls are never made while
 //! a lock is held: the pulse callback reads the shared state.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,6 +52,12 @@ const SHUTDOWN_HANDOFF_POLL: Duration = Duration::from_millis(20);
 /// After a retired filter is dropped, a new one waits this long, so the server has removed the old
 /// chain first. The removal is normally a Pulse event that wakes the loop sooner; this is the fallback.
 const RESTART_RECHECK: Duration = Duration::from_millis(250);
+/// First wait before a default write the server has not confirmed is sent again. Each further
+/// unconfirmed write doubles it, up to [`DEFAULT_RETRY_MAX`].
+const DEFAULT_RETRY_FIRST: Duration = Duration::from_millis(50);
+const DEFAULT_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Unconfirmed writes of one name after which the helper says so once in its log.
+const UNCONFIRMED_LOG_AFTER: u32 = 3;
 
 /// State read by the pulse callback and by request handlers.
 struct Shared {
@@ -58,6 +65,62 @@ struct Shared {
     /// The real output (a pulse sink name): the device the user chose, whether or not the filter
     /// is in the path.
     target: Option<String>,
+}
+
+/// Paces the server-default writes of this helper. A write the server does not confirm (the next
+/// pass still reports another default) is sent again only after a wait that doubles each time, up
+/// to [`DEFAULT_RETRY_MAX`]. Without the pacing, a server that never takes the default makes every
+/// pass write again, and each write costs a full enumeration: a loop of dozens of round trips a second.
+#[derive(Default)]
+struct DefaultWrites {
+    /// Per target name: writes sent without the server confirming it, and the earliest next write.
+    pending: HashMap<String, Pacing>,
+}
+
+#[derive(Clone, Copy)]
+struct Pacing {
+    unconfirmed: u32,
+    retry_at: Instant,
+}
+
+impl DefaultWrites {
+    /// Whether a write of `name` is sent now, given the server's current default `current`. A name the
+    /// server reports as default clears its pacing. A held write waits for its deadline. A name that
+    /// stayed quiet for [`DEFAULT_RETRY_MAX`] starts again from the first wait.
+    fn should_write(&mut self, name: &str, current: &str, now: Instant) -> bool {
+        if current == name {
+            self.pending.remove(name);
+            return false;
+        }
+        let unconfirmed = match self.pending.get(name) {
+            Some(pacing) if now < pacing.retry_at => return false,
+            Some(pacing) if now.duration_since(pacing.retry_at) < DEFAULT_RETRY_MAX => {
+                pacing.unconfirmed
+            }
+            _ => 0,
+        };
+        if unconfirmed == UNCONFIRMED_LOG_AFTER {
+            eprintln!(
+                "flamewm-audio-helper: default output {name} is not confirmed by the server; retrying with a growing wait"
+            );
+        }
+        let wait = DEFAULT_RETRY_FIRST
+            .checked_mul(2u32.saturating_pow(unconfirmed))
+            .map_or(DEFAULT_RETRY_MAX, |wait| wait.min(DEFAULT_RETRY_MAX));
+        self.pending.insert(
+            name.to_owned(),
+            Pacing {
+                unconfirmed: unconfirmed.saturating_add(1),
+                retry_at: now + wait,
+            },
+        );
+        true
+    }
+
+    /// The instants at which a held write becomes due, so the serve loop wakes for it.
+    fn deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.pending.values().map(|pacing| pacing.retry_at)
+    }
 }
 
 /// State owned by the serve thread's reconcile passes.
@@ -80,6 +143,8 @@ struct Runner {
     restart_at: Option<Instant>,
     /// Set once the unowned-sink line is logged, so it is not repeated on every pass.
     orphan_reported: bool,
+    /// Pacing of the default-output writes made by reconcile passes.
+    defaults: DefaultWrites,
 }
 
 impl Runner {
@@ -163,6 +228,7 @@ impl Equalizer {
             now,
             own.into_iter()
                 .chain(runner.restart_at)
+                .chain(runner.defaults.deadlines())
                 .chain(runner.retiring.iter().map(|(_, deadline)| *deadline)),
         )
     }
@@ -179,7 +245,7 @@ impl Equalizer {
             // On every pass, so a move the server refused on a stale snapshot is retried.
             let raw = pulse.snapshot();
             if let Some(target) = &target {
-                restore_default(pulse, &raw, target);
+                restore_default(pulse, &raw, target, &mut runner.defaults, Instant::now());
             }
             runner.drop_retired(&raw, Instant::now());
             if runner.retiring.is_empty() || Instant::now() >= deadline {
@@ -283,14 +349,14 @@ impl Equalizer {
         if !runner.retiring.is_empty() {
             let target = self.lock().target.clone();
             if let Some(target) = target {
-                restore_default(pulse, &raw, &target);
+                restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             }
         }
         if runner.owner.as_mut().is_some_and(Owner::has_exited) {
             eprintln!("flamewm-audio-helper: equalizer filter exited; restarting");
             // The dead filter may still be the default: hand the default back before the restart wait.
             if let Some(target) = self.lock().target.clone() {
-                restore_default(pulse, &raw, &target);
+                restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             }
             runner.stop();
             runner.back_off(now);
@@ -307,7 +373,7 @@ impl Equalizer {
             if runner.owner.is_some() || filter_present {
                 let target = self.lock().target.clone();
                 if let Some(target) = target {
-                    restore_default(pulse, &raw, &target);
+                    restore_default(pulse, &raw, &target, &mut runner.defaults, now);
                 }
                 runner.retire(now);
             }
@@ -335,7 +401,7 @@ impl Equalizer {
 
         if runner.owner.is_some() && runner.running_target.as_deref() != Some(target.as_str()) {
             // Route to the real output before the filter goes away, so nothing points at a dead node.
-            restore_default(pulse, &raw, &target);
+            restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             runner.retire(now);
         }
         // Before the sink is announced pw-cli cannot find it; the pass that sees it sends the curve.
@@ -347,7 +413,7 @@ impl Equalizer {
                 Ok(()) => runner.running_params = Some(params.clone()),
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: equalizer could not be updated: {error}");
-                    restore_default(pulse, &raw, &target);
+                    restore_default(pulse, &raw, &target, &mut runner.defaults, now);
                     runner.retire(now);
                 }
             }
@@ -359,7 +425,7 @@ impl Equalizer {
                 .is_some_and(|started| now.duration_since(started) > START_TIMEOUT)
         {
             eprintln!("flamewm-audio-helper: equalizer sink did not appear; giving up for now");
-            restore_default(pulse, &raw, &target);
+            restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             runner.retire(now);
             runner.back_off(now);
         }
@@ -374,7 +440,7 @@ impl Equalizer {
             let Ok(args) = graph::filter_chain_args(&bands, preamp, SAMPLE_RATE, &target) else {
                 return;
             };
-            restore_default(pulse, &raw, &target);
+            restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             let waker = Arc::clone(&self.waker);
             match Owner::start(&args, move || waker()) {
                 Ok(owner) => {
@@ -393,13 +459,15 @@ impl Equalizer {
         if runner.owner.is_some() && filter_present {
             runner.backoff = None;
             if let Some(sink) = raw.endpoints.iter().find(|e| is_filter_sink(e))
-                && raw.sink_name != sink.name
+                && runner
+                    .defaults
+                    .should_write(&sink.name, &raw.sink_name, now)
             {
                 set_default(pulse, &raw, &sink.name);
             }
         } else if runner.owner.is_some() {
             // Loaded but not announced yet: the default stays on the real output.
-            restore_default(pulse, &raw, &target);
+            restore_default(pulse, &raw, &target, &mut runner.defaults, now);
         }
     }
 
@@ -434,9 +502,16 @@ impl Equalizer {
     }
 }
 
-/// Makes `name` the server default if it is not already, and the filter is not in the path.
-fn restore_default(pulse: &PulseAdapter, raw: &AudioSnapshot, name: &str) {
-    if raw.sink_name != name && is_real_sink_named(raw, name) {
+/// Makes `name` the server default if it is not already, and the filter is not in the path. The write
+/// is paced by `writes`, see [`DefaultWrites::should_write`].
+fn restore_default(
+    pulse: &PulseAdapter,
+    raw: &AudioSnapshot,
+    name: &str,
+    writes: &mut DefaultWrites,
+    now: Instant,
+) {
+    if is_real_sink_named(raw, name) && writes.should_write(name, &raw.sink_name, now) {
         set_default(pulse, raw, name);
     }
 }

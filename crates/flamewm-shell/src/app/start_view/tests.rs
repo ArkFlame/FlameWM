@@ -46,8 +46,16 @@ fn confirm_strip_buttons_dispatch_confirm_and_cancel_never_a_launch() {
         "/../../ui/shell/start-flyout.html"
     ));
     for (node, action, control) in [
-        ("start-confirm-ok", "session.confirm", ShellControl::StartSessionConfirm),
-        ("start-confirm-cancel", "session.cancel", ShellControl::StartSessionCancel),
+        (
+            "start-confirm-ok",
+            "session.confirm",
+            ShellControl::StartSessionConfirm,
+        ),
+        (
+            "start-confirm-cancel",
+            "session.cancel",
+            ShellControl::StartSessionCancel,
+        ),
     ] {
         let button = template
             .split_once(&format!("id=\"{node}\""))

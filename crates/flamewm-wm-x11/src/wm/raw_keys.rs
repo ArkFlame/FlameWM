@@ -591,6 +591,10 @@ impl<C: Connection> Wm<'_, C> {
             // Chord released: an open switcher commits its selection.
             return self.switcher_chord_released(state);
         }
+        // `apply_super_tap` needs all of `self`, so the raw feed is borrowed again after it.
+        let Some(raw) = self.raw_keys.as_mut() else {
+            return Ok(());
+        };
         if self.switcher.is_open() {
             if raw.claim.take_if_claimed(key.time, key.keycode) {
                 return Ok(());
@@ -968,7 +972,8 @@ mod sticky_tests {
 
     #[test]
     fn chords_are_refused_only_while_locked() {
-        use flamewm_platform::shortcuts::{ACTION_VOLUME_UP, ACTION_WINDOW_CLOSE};
+        use flamewm_api::shortcuts::ACTION_WINDOW_CLOSE;
+        use flamewm_platform::shortcuts::ACTION_VOLUME_UP;
         assert!(!chords_admitted(ACTION_WINDOW_CLOSE, || true));
         assert!(chords_admitted(ACTION_WINDOW_CLOSE, || false));
     }

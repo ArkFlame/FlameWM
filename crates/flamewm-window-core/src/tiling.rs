@@ -847,10 +847,7 @@ mod tests {
     fn rescale_tile_keeps_shared_edges_shared() {
         let from = Rect::new(0, 0, 1000, 600);
         let to = Rect::new(7, 3, 1333, 777);
-        let (a, b) = (
-            Rect::new(0, 0, 333, 600),
-            Rect::new(333, 0, 667, 600),
-        );
+        let (a, b) = (Rect::new(0, 0, 333, 600), Rect::new(333, 0, 667, 600));
         let (a, b) = (rescale_tile(a, from, to), rescale_tile(b, from, to));
         assert_eq!(a.right(), b.x);
         assert_eq!(a.x, to.x);

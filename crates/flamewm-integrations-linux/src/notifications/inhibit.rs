@@ -173,7 +173,10 @@ mod tests {
     fn only_the_taking_owner_releases_a_cookie() {
         let mut table = Inhibitions::default();
         let cookie = table.add(":1.5").expect("add");
-        assert!(!table.remove(":1.6", cookie), "another caller cannot release it");
+        assert!(
+            !table.remove(":1.6", cookie),
+            "another caller cannot release it"
+        );
         assert!(!table.is_empty());
         assert!(table.remove(":1.5", cookie));
         assert!(table.is_empty());
@@ -199,7 +202,9 @@ mod tests {
         }
         assert!(table.add(":1.5").is_none(), "owner limit reached");
         for _ in super::MAX_PER_OWNER..super::MAX_TOTAL {
-            table.add(&format!(":1.{}", 100 + table.entries.len())).expect("within total");
+            table
+                .add(&format!(":1.{}", 100 + table.entries.len()))
+                .expect("within total");
         }
         assert!(table.add(":1.999").is_none(), "total limit reached");
     }

@@ -40,7 +40,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
     let mut resolver: Option<R> = None;
     // Epoch of the theme index this worker last adopted (0 = construction).
     let mut applied_epoch: u64 = 0;
-    loop {
+    'turn: loop {
         // Peek the next key; serve from the shared result cache when a prior
         // worker already completed it (still forwards so waiter observes it).
         enum Next {
@@ -88,7 +88,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                 .or_else(|| queue.low.front().map(|q| q.key.clone()))
             else {
                 tracing::warn!("icon queue empty; skip tick (blast radius: waiter stays pending)");
-                continue;
+                continue 'turn;
             };
             // Loaded before the lookup so a swap that lands after this load
             // tags the hit as older than the epoch the purge runs under.
@@ -107,7 +107,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                     tracing::warn!(
                         "cached icon job vanished; skip (blast radius: result undelivered)"
                     );
-                    continue;
+                    continue 'turn;
                 };
                 // Queue wait: envelope submitted_at -> dequeue, not Condvar idle.
                 flamewm_profiler::record_elapsed("icon.queue.wait", queued.submitted_at.elapsed());
@@ -120,7 +120,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
             } else {
                 let Some(queued) = queue.high.pop_front().or_else(|| queue.low.pop_front()) else {
                     tracing::warn!("resolve job vanished; skip (blast radius: icon unresolved)");
-                    continue;
+                    continue 'turn;
                 };
                 flamewm_profiler::record_elapsed("icon.queue.wait", queued.submitted_at.elapsed());
                 Some(Next::Resolve(queued.key))

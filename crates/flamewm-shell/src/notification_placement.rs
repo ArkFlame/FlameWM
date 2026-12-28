@@ -64,9 +64,7 @@ impl NotificationPlacement {
                 break;
             }
             rects.push(Rect::new(x, y, width, height));
-            offset = offset
-                .saturating_add(height)
-                .saturating_add(spacing);
+            offset = offset.saturating_add(height).saturating_add(spacing);
         }
         rects
     }

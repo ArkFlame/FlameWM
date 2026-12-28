@@ -197,10 +197,14 @@ mod tests {
         let cmd = commit_no_replace("/srv/a.part", "/srv/a");
         let link = cmd.find("if ln -- '/srv/a.part' '/srv/a'").expect("link");
         let claim = cmd.find("(set -C; : > '/srv/a')").expect("claim");
-        let mv = cmd.find("LC_ALL=C mv -f -- '/srv/a.part' '/srv/a'").expect("move");
+        let mv = cmd
+            .find("LC_ALL=C mv -f -- '/srv/a.part' '/srv/a'")
+            .expect("move");
         assert!(link < claim && claim < mv, "{cmd}");
         assert!(
-            cmd.starts_with("if [ -d '/srv/a' ]; then exit 17; fi; chmod +rw -- '/srv/a.part' 2>/dev/null; "),
+            cmd.starts_with(
+                "if [ -d '/srv/a' ]; then exit 17; fi; chmod +rw -- '/srv/a.part' 2>/dev/null; "
+            ),
             "{cmd}"
         );
         assert!(cmd.ends_with("; fi"), "{cmd}");

@@ -758,7 +758,13 @@ mod write_file_tests {
     fn entry_longer_than_declared_is_refused_and_keeps_the_target() {
         let dir = Scratch::new("write-file-long");
         fs::write(dir.path().join("f.txt"), b"old").expect("existing target");
-        let result = write_entry(dir.path(), "f.txt", b"abcdef", 3, SpaceBudget::new(u64::MAX));
+        let result = write_entry(
+            dir.path(),
+            "f.txt",
+            b"abcdef",
+            3,
+            SpaceBudget::new(u64::MAX),
+        );
         assert!(result.is_err());
         assert_eq!(fs::read(dir.path().join("f.txt")).expect("target"), b"old");
         assert_eq!(names_in(dir.path()), ["f.txt"]);

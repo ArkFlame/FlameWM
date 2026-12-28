@@ -516,10 +516,9 @@ fn run_session(
             // the gamma upload below, so the new level lands this turn. The panel keeps the backlight
             // path in `flush_wm_changes`.
             if !changes.media_brightness_keys.is_empty() {
-                if let Some(connector) = wm
-                    .pointer_output_connector()
-                    .filter(|connector| !flamewm_api::output_brightness::is_panel_connector(connector))
-                {
+                if let Some(connector) = wm.pointer_output_connector().filter(|connector| {
+                    !flamewm_api::output_brightness::is_panel_connector(connector)
+                }) {
                     for key in changes.media_brightness_keys.iter() {
                         let up = key == flamewm_platform::system::MediaBrightnessKey::Up;
                         crate::output_brightness::step(&connector, up);
@@ -1104,7 +1103,9 @@ where
     let media_audio_keys = std::mem::take(&mut changes.media_audio_keys);
     let media_brightness_keys = std::mem::take(&mut changes.media_brightness_keys);
     let session_lock_edge = changes.session_lock_edge.take();
-    for signal in collect_wm_signals(host, pacing, changes, Instant::now()).map_err(any_from_flame)? {
+    for signal in
+        collect_wm_signals(host, pacing, changes, Instant::now()).map_err(any_from_flame)?
+    {
         emit_control(control, &signal);
     }
     if let Some(locked) = session_lock_edge {
@@ -1276,10 +1277,10 @@ mod topology_resync;
 
 use control::*;
 use providers::*;
-use snapshot_pacing::SnapshotPacing;
 pub(crate) use settings::settings_path;
 use settings::*;
 pub use settings::{persisted_appearance, persisted_cursor_theme};
+use snapshot_pacing::SnapshotPacing;
 
 #[cfg(test)]
 mod bus_retry_tests;

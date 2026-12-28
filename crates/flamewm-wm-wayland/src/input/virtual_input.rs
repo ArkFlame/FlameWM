@@ -361,8 +361,14 @@ mod tests {
         // Two outputs side by side: a motion past the primary's right edge lands on the second one,
         // as a physical motion does, instead of being pinned to the primary.
         let row = [Rect::new(0, 0, 100, 50), Rect::new(100, 0, 100, 50)];
-        assert_eq!(relative_target((95.0, 10.0), 60.0, 0.0, &row), (155.0, 10.0));
-        assert_eq!(relative_target((95.0, 10.0), 900.0, 0.0, &row), (199.0, 10.0));
+        assert_eq!(
+            relative_target((95.0, 10.0), 60.0, 0.0, &row),
+            (155.0, 10.0)
+        );
+        assert_eq!(
+            relative_target((95.0, 10.0), 900.0, 0.0, &row),
+            (199.0, 10.0)
+        );
     }
 
     #[test]

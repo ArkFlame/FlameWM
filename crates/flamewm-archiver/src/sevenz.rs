@@ -993,17 +993,7 @@ pub(crate) fn extract_with(
         .map(Path::to_path_buf)
         .map_err(|_| ArchiveError::UnsafePath(stage.clone()))?;
     let result = stage_and_move(
-        tool,
-        archive,
-        dest,
-        &root,
-        &stage,
-        &stage_rel,
-        &roots,
-        &excluded,
-        progress,
-        cancel,
-        sink,
+        tool, archive, dest, &root, &stage, &stage_rel, &roots, &excluded, progress, cancel, sink,
     );
     let _ = fs::remove_dir_all(&stage);
     match result {
@@ -1240,8 +1230,7 @@ fn move_item(
     made: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let (parent_rel, name) = safe_path::split_leaf(rel)?;
-    let src_parent =
-        safe_path::open_dir_beneath(root.as_fd(), &stage_rel.join(parent_rel), false)?;
+    let src_parent = safe_path::open_dir_beneath(root.as_fd(), &stage_rel.join(parent_rel), false)?;
     let dst_parent = safe_path::create_dir_beneath(root.as_fd(), parent_rel, made)?;
     rename_no_replace_at(src_parent.as_fd(), name, dst_parent.as_fd(), name, is_dir)?;
     Ok(())
@@ -1266,11 +1255,7 @@ pub(crate) struct MovedNode {
 ///
 /// Every lookup and unlink is made relative to `root`, the destination handle, so a path swapped
 /// in the destination cannot redirect a rollback outside it.
-pub(crate) fn rollback_moved(
-    root: &OwnedFd,
-    moved: &mut Vec<MovedNode>,
-    made: &mut Vec<PathBuf>,
-) {
+pub(crate) fn rollback_moved(root: &OwnedFd, moved: &mut Vec<MovedNode>, made: &mut Vec<PathBuf>) {
     // `moved` lists each parent before its children, so walking it backwards removes children first.
     for node in moved.drain(..).rev() {
         let Ok((parent_rel, name)) = safe_path::split_leaf(&node.path) else {

@@ -526,7 +526,10 @@ pub fn remount_pass(state: &Mutex<Session>) {
         })
     };
     if let Err(error) = saved {
-        eprintln!("removable-mounts: updating {} failed: {error}", path.display());
+        eprintln!(
+            "removable-mounts: updating {} failed: {error}",
+            path.display()
+        );
     }
     let due: Vec<(String, String)> = settled
         .mount
