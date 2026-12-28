@@ -12,7 +12,7 @@
 
 use super::X11App;
 use super::live_backdrop::{LIVE_INTERVAL, LiveFrame, LiveScene};
-use crate::backdrop::{BlurredCanvas, WindowBackdrop, recapture_due};
+use crate::backdrop::{BlurredCanvas, CropScratch, WindowBackdrop, recapture_due};
 use crate::xlib::*;
 use crate::xlib_ext::XTranslateCoordinates;
 use flamewm_render_core::{RuntimeDocument, WindowBackdropRequest};
@@ -60,12 +60,21 @@ pub(crate) struct WindowBackdropState {
     last_capture: Option<std::time::Instant>,
     /// Spare word buffer: the displaced snapshot's allocation, reused by the next full crop.
     scratch: Vec<u32>,
+    /// Strip buffers of the last moved crop. Kept between moves so a drag reuses their allocations,
+    /// and freed once the drag settles (see [`MOVE_BUFFER_SETTLE`]).
+    moved: Vec<MovedStrip>,
+    /// Taps and line buffers for the moved crops, so a drag step crops without allocating.
+    crop_scratch: CropScratch,
 }
 
 /// Non-live recaptures run at most this often while the window moves (the live path keeps
 /// [`LIVE_INTERVAL`]). Motion that stops leaves a pending deadline, which recaptures the final
 /// position.
 const MOVE_BACKDROP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// How long a drag's strip buffers outlive its last recapture. Drag steps land at least every
+/// [`MOVE_BACKDROP_INTERVAL`] while the window moves, so a pause this long means the drag is over.
+const MOVE_BUFFER_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A strip a moved crop exposed: its `(x, y, width, height)` in window pixels and its words.
 pub(crate) type MovedStrip = ((u32, u32, u32, u32), Vec<u32>);
@@ -122,6 +131,29 @@ pub(crate) fn mirror_capacity(size: (u32, u32)) -> (u32, u32) {
     (grow(size.0), grow(size.1))
 }
 
+/// The exposed rects [`shift_patches`] returns, held inline: a move step allocates nothing for them.
+/// Derefs to the live rects, so callers index and iterate it like a slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShiftPatches {
+    rects: [(u32, u32, u32, u32); 2],
+    len: usize,
+}
+
+impl ShiftPatches {
+    fn push(&mut self, rect: (u32, u32, u32, u32)) {
+        self.rects[self.len] = rect;
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for ShiftPatches {
+    type Target = [(u32, u32, u32, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rects[..self.len]
+    }
+}
+
 /// Pixmap regions that a crop moved from `old_root` to `new_root` does not already hold, as
 /// `(x, y, width, height)` in window pixels. `None` when the shift covers the whole window (or
 /// none of it), where a full upload is simpler.
@@ -130,7 +162,7 @@ pub(crate) fn shift_patches(
     old_root: (i32, i32),
     new_root: (i32, i32),
     size: (u32, u32),
-) -> Option<Vec<(u32, u32, u32, u32)>> {
+) -> Option<ShiftPatches> {
     let (w, h) = (i64::from(size.0), i64::from(size.1));
     let dx = i64::from(new_root.0) - i64::from(old_root.0);
     let dy = i64::from(new_root.1) - i64::from(old_root.1);
@@ -139,7 +171,11 @@ pub(crate) fn shift_patches(
     }
     // The new pixel at `(x, y)` is the old pixel at `(x + dx, y + dy)`, so a move right or down
     // exposes the right or bottom edge, and a move left or up exposes the left or top edge.
-    let mut patches = Vec::with_capacity(2);
+    // At most one rect per axis, so two slots always suffice.
+    let mut patches = ShiftPatches {
+        rects: [(0, 0, 0, 0); 2],
+        len: 0,
+    };
     if dx > 0 {
         patches.push(((w - dx) as u32, 0, dx as u32, size.1));
     } else if dx < 0 {
@@ -196,32 +232,37 @@ pub(crate) fn paste_words(
     }
 }
 
-/// The strips a retained snapshot must be patched with to show the canvas crop at `new_root`,
-/// cropped straight from `canvas`. `None` when the snapshot cannot be shifted (other size, a
-/// jump of a whole window, or no move): the caller then crops the whole window.
+/// Writes the strips a retained snapshot must be patched with, cropped straight from `canvas`, into
+/// `strips`, and returns how many of its entries are live (the first `n`). Entries past `n` keep
+/// their buffers for the next move, so a warm move allocates nothing. `None` when the snapshot
+/// cannot be shifted (other size, a jump of a whole window, or no move): the caller then crops the
+/// whole window.
 pub(crate) fn moved_strips(
     canvas: &BlurredCanvas,
     old: &CapturedSnapshot,
     new_root: (i32, i32),
     size: (u32, u32),
-) -> Option<Vec<MovedStrip>> {
+    strips: &mut Vec<MovedStrip>,
+    crop: &mut CropScratch,
+) -> Option<usize> {
     if (old.width, old.height) != size || old.words.len() != size.0 as usize * size.1 as usize {
         return None;
     }
     let patches = shift_patches(old.root, new_root, size)?;
-    Some(
-        patches
-            .into_iter()
-            .map(|rect| {
-                let (x, y, w, h) = rect;
-                let origin = (
-                    new_root.0.saturating_add(x as i32),
-                    new_root.1.saturating_add(y as i32),
-                );
-                (rect, canvas.crop(origin, (w, h)))
-            })
-            .collect(),
-    )
+    for (index, rect) in patches.iter().copied().enumerate() {
+        let (x, y, w, h) = rect;
+        let origin = (
+            new_root.0.saturating_add(x as i32),
+            new_root.1.saturating_add(y as i32),
+        );
+        if index == strips.len() {
+            strips.push((rect, Vec::new()));
+        }
+        let strip = &mut strips[index];
+        strip.0 = rect;
+        canvas.crop_into_with(origin, (w, h), &mut strip.1, crop);
+    }
+    Some(patches.len())
 }
 
 /// Copies one `(x, y, width, height)` sub-rect of `width`-wide words.
@@ -344,7 +385,15 @@ impl WindowBackdropState {
             live: None,
             last_capture: None,
             scratch: Vec::new(),
+            moved: Vec::new(),
+            crop_scratch: CropScratch::default(),
         }
+    }
+
+    /// Frees the strip buffers and crop taps kept for the last moved crop.
+    fn release_move_buffers(&mut self) {
+        self.moved = Vec::new();
+        self.crop_scratch = CropScratch::default();
     }
 
     /// When the next recapture may run, if it is not due yet: a live refresh paces by
@@ -443,6 +492,7 @@ impl X11App {
             .as_ref()
             .is_some_and(|state| state.stale)
         {
+            self.settle_move_buffers();
             return;
         }
         let snapshot_size = self
@@ -479,6 +529,28 @@ impl X11App {
         if let Err(error) = unsafe { self.capture_window_backdrop() } {
             eprintln!("FLAMEWM_WINDOW_BACKDROP degraded reason={error}");
             self.clear_window_backdrop();
+        }
+        // This capture may have been the last drag step: arm the settle wake now, since nothing
+        // else calls back once the window stops.
+        self.settle_move_buffers();
+    }
+
+    /// Frees a finished drag's strip buffers. A drag keeps them for its next step, so they go once
+    /// no recapture has run for [`MOVE_BUFFER_SETTLE`]. Until then the deadline wakes the loop,
+    /// which runs this again through `refresh_window_backdrop`.
+    fn settle_move_buffers(&mut self) {
+        let Some(state) = self.window_backdrop.as_mut() else {
+            return;
+        };
+        if state.moved.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        match cadence_due(state.last_capture, MOVE_BUFFER_SETTLE, now) {
+            Some(due) => {
+                self.backdrop_deadline = Some(self.backdrop_deadline.map_or(due, |at| at.min(due)));
+            }
+            None => state.release_move_buffers(),
         }
     }
 
@@ -574,10 +646,28 @@ impl X11App {
                             && old.canvas_epoch == Some(epoch)
                             && (old.width, old.height) == (width, height)
                     })
-                    .and_then(|old| moved_strips(canvas, old, (rx, ry), (width, height)));
-                if let Some(strips) = moved {
+                    .and_then(|old| {
+                        moved_strips(
+                            canvas,
+                            old,
+                            (rx, ry),
+                            (width, height),
+                            &mut state.moved,
+                            &mut state.crop_scratch,
+                        )
+                    });
+                if let Some(count) = moved {
+                    // The strip buffers leave the state so `self` can be borrowed for the patch, then
+                    // return to it with their allocations.
+                    let strips = std::mem::take(&mut state.moved);
                     // SAFETY: forwarded from this function's own contract.
-                    return unsafe { self.patch_moved_window_backdrop(&strips, (rx, ry), epoch) };
+                    let result = unsafe {
+                        self.patch_moved_window_backdrop(&strips[..count], (rx, ry), epoch)
+                    };
+                    if let Some(state) = self.window_backdrop.as_mut() {
+                        state.moved = strips;
+                    }
+                    return result;
                 }
                 // Full crop into the scratch buffer, which keeps the last snapshot's allocation.
                 let mut words = std::mem::take(&mut state.scratch);
@@ -856,6 +946,7 @@ impl X11App {
         let display = self.display;
         if let Some(state) = self.window_backdrop.as_mut() {
             state.captured = None;
+            state.release_move_buffers();
             state.generation += 1;
             if let Some(Some(mut live)) = state.live.take() {
                 // SAFETY: the app's display is live until after Drop releases its resources.
@@ -941,12 +1032,12 @@ mod tests {
     fn a_move_patches_only_the_strips_the_shift_exposed() {
         // Moved right and down: the new right column and bottom row are the only unknown pixels.
         assert_eq!(
-            shift_patches((0, 0), (2, 3), (10, 8)),
+            shift_patches((0, 0), (2, 3), (10, 8)).map(|p| p.to_vec()),
             Some(vec![(8, 0, 2, 8), (0, 5, 10, 3)])
         );
         // Moved left and up: the new left column and top row.
         assert_eq!(
-            shift_patches((5, 5), (3, 2), (10, 8)),
+            shift_patches((5, 5), (3, 2), (10, 8)).map(|p| p.to_vec()),
             Some(vec![(0, 0, 2, 8), (0, 0, 10, 3)])
         );
         // A whole-window jump or no move at all rebuilds.
@@ -987,6 +1078,9 @@ mod tests {
             ((0, 0), (-1, -1)),
             ((2, 2), (5, 4)),
         ];
+        // One strip buffer set and one crop scratch across every move, as the live state keeps them.
+        let mut strips = Vec::new();
+        let mut crop = CropScratch::default();
         for (old, new) in moves {
             let mut words = canvas.crop(old, size);
             let retained = CapturedSnapshot {
@@ -996,17 +1090,31 @@ mod tests {
                 root: old,
                 canvas_epoch: Some(1),
             };
-            let strips = moved_strips(&canvas, &retained, new, size).expect("an overlap");
+            let count = moved_strips(&canvas, &retained, new, size, &mut strips, &mut crop)
+                .expect("an overlap");
             let delta = (
                 i64::from(new.0) - i64::from(old.0),
                 i64::from(new.1) - i64::from(old.1),
             );
             shift_words_in_place(&mut words, size, delta);
-            for (rect, pixels) in &strips {
+            for (rect, pixels) in &strips[..count] {
                 paste_words(&mut words, size.0, *rect, pixels);
             }
             assert_eq!(words, canvas.crop(new, size), "move {old:?} -> {new:?}");
         }
+    }
+
+    #[test]
+    fn releasing_a_finished_drag_frees_its_strip_buffers() {
+        let mut state = WindowBackdropState::new(WindowBackdrop {
+            wallpaper: crate::backdrop::DesktopSource::Solid([0x23, 0x26, 0x29]),
+            opacity_percent: 80,
+            blur_percent: 40,
+        });
+        state.moved.push(((0, 0, 1, 1), vec![0; 4096]));
+        state.release_move_buffers();
+        assert!(state.moved.is_empty());
+        assert_eq!(state.moved.capacity(), 0, "the allocation is returned");
     }
 
     #[test]
@@ -1019,8 +1127,10 @@ mod tests {
             root: (0, 0),
             canvas_epoch: Some(1),
         };
-        assert!(moved_strips(&canvas, &retained, (4, 0), (4, 3)).is_none());
-        assert!(moved_strips(&canvas, &retained, (0, 0), (4, 3)).is_none());
+        let (mut strips, mut crop) = (Vec::new(), CropScratch::default());
+        assert!(moved_strips(&canvas, &retained, (4, 0), (4, 3), &mut strips, &mut crop).is_none());
+        assert!(moved_strips(&canvas, &retained, (0, 0), (4, 3), &mut strips, &mut crop).is_none());
+        assert!(strips.is_empty(), "a rebuild leaves no strips behind");
     }
 
     #[test]

@@ -519,12 +519,57 @@ pub(crate) struct NodeBackdropKey {
     pub(crate) opacity: u8,
 }
 
-/// One retained backdrop: the geometry it was blurred with, the captured pixels beneath it (the
-/// exact input), and the blurred pixmap.
+/// Fixed-size fingerprint of a captured backdrop source: its byte length and two independent 64-bit
+/// lanes over the bytes. The cache keeps this instead of the capture itself, so a retained node costs
+/// a few dozen bytes rather than a full-screen RGBA copy. The lanes use different multipliers and
+/// rotations, so a false hit needs both to collide on the same length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceDigest {
+    len: usize,
+    lanes: [u64; 2],
+}
+
+impl SourceDigest {
+    /// Digest of the captured `bytes`. One pass, eight bytes per step, with the trailing bytes folded
+    /// one at a time.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        // Lane 0: FNV-1a 64 prime. Lane 1: golden-ratio multiplier with a rotation after each step.
+        const PRIME_A: u64 = 0x0000_0100_0000_01b3;
+        const PRIME_B: u64 = 0x9e37_79b9_7f4a_7c15;
+        let (blocks, tail) = bytes.as_chunks::<8>();
+        let mut a = 0xcbf2_9ce4_8422_2325_u64;
+        let mut b = 0x243f_6a88_85a3_08d3_u64;
+        for chunk in blocks {
+            let word = u64::from_le_bytes(*chunk);
+            a = (a ^ word).wrapping_mul(PRIME_A);
+            b = (b ^ word).wrapping_mul(PRIME_B).rotate_left(29);
+        }
+        for &byte in tail {
+            a = (a ^ u64::from(byte)).wrapping_mul(PRIME_A);
+            b = (b ^ u64::from(byte)).wrapping_mul(PRIME_B).rotate_left(29);
+        }
+        Self {
+            len: bytes.len(),
+            lanes: [mix64(a), mix64(b)],
+        }
+    }
+}
+
+/// splitmix64 finaliser: moves the well-mixed high bits of a lane into the low bits.
+fn mix64(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// One retained backdrop: the geometry it was blurred with, the digest of the captured pixels beneath
+/// it, and the blurred pixmap.
 #[derive(Debug)]
 struct NodeBackdropEntry {
     key: NodeBackdropKey,
-    source: Vec<u8>,
+    source: SourceDigest,
     pixmap: Pixmap,
 }
 
@@ -541,8 +586,14 @@ pub(crate) struct NodeBackdropCache {
 }
 
 impl NodeBackdropCache {
-    /// Pixmap for `node` when its entry was blurred from exactly `key` and `source`.
-    pub(crate) fn hit(&mut self, node: u32, key: NodeBackdropKey, source: &[u8]) -> Option<Pixmap> {
+    /// Pixmap for `node` when its entry was blurred from exactly `key` and from pixels whose digest is
+    /// `source`.
+    pub(crate) fn hit(
+        &mut self,
+        node: u32,
+        key: NodeBackdropKey,
+        source: SourceDigest,
+    ) -> Option<Pixmap> {
         self.used.insert(node);
         self.entries
             .get(&node)
@@ -571,12 +622,13 @@ impl NodeBackdropCache {
         self.cached(node, key)
     }
 
-    /// Stores `pixmap` for `node`; returns the replaced pixmap for the caller to free.
+    /// Stores `pixmap` for `node` with the digest of the source it was blurred from; returns the
+    /// replaced pixmap for the caller to free.
     pub(crate) fn store(
         &mut self,
         node: u32,
         key: NodeBackdropKey,
-        source: Vec<u8>,
+        source: SourceDigest,
         pixmap: Pixmap,
     ) -> Option<Pixmap> {
         self.used.insert(node);
@@ -750,7 +802,8 @@ impl X11App {
                 ) else {
                     return Ok(());
                 };
-                match self.node_backdrops.hit(node, key, &capture.pixels) {
+                let source = SourceDigest::of(&capture.pixels);
+                match self.node_backdrops.hit(node, key, source) {
                     Some(pixmap) => pixmap,
                     None => {
                         let Some(words) = node_backdrop_words(
@@ -764,9 +817,7 @@ impl X11App {
                             return Ok(());
                         };
                         let pixmap = unsafe { self.upload_argb_pixmap(&words, clip.2, clip.3)? };
-                        if let Some(old) =
-                            self.node_backdrops.store(node, key, capture.pixels, pixmap)
-                        {
+                        if let Some(old) = self.node_backdrops.store(node, key, source, pixmap) {
                             unsafe { crate::native::xresource::free_pixmap_raw(self.display, old) };
                         }
                         pixmap
@@ -984,29 +1035,29 @@ mod tests {
         low.opacity = 13;
         let mut high = low;
         high.opacity = 128;
-        cache.store(3, low, source.clone(), 7);
-        assert_eq!(cache.hit(3, high, &source), None);
-        assert_eq!(cache.hit(3, low, &source), Some(7));
+        cache.store(3, low, SourceDigest::of(&source), 7);
+        assert_eq!(cache.hit(3, high, SourceDigest::of(&source)), None);
+        assert_eq!(cache.hit(3, low, SourceDigest::of(&source)), Some(7));
     }
 
     #[test]
     fn cache_hits_only_on_identical_key_and_source() {
         let mut cache = NodeBackdropCache::default();
-        let source = vec![1_u8; 16];
-        assert_eq!(cache.store(3, key(80), source.clone(), 7), None);
+        let source = SourceDigest::of(&[1_u8; 16]);
+        assert_eq!(cache.store(3, key(80), source, 7), None);
         assert_eq!(
-            cache.hit(3, key(80), &source),
+            cache.hit(3, key(80), source),
             Some(7),
             "same geometry and pixels reuse the blur"
         );
         assert_eq!(
-            cache.hit(3, key(80), &[2_u8; 16]),
+            cache.hit(3, key(80), SourceDigest::of(&[2_u8; 16])),
             None,
             "changed pixels beneath miss"
         );
-        assert_eq!(cache.hit(3, key(40), &source), None, "blur change misses");
+        assert_eq!(cache.hit(3, key(40), source), None, "blur change misses");
         assert_eq!(
-            cache.store(3, key(40), source.clone(), 8),
+            cache.store(3, key(40), source, 8),
             Some(7),
             "replaced pixmap returned"
         );
@@ -1015,12 +1066,12 @@ mod tests {
     #[test]
     fn cache_misses_when_clip_size_changes() {
         let mut cache = NodeBackdropCache::default();
-        let source = vec![1_u8; 16];
+        let source = SourceDigest::of(&[1_u8; 16]);
         let mut resized = key(80);
         resized.clip = (30, 30);
-        assert_eq!(cache.store(3, key(80), source.clone(), 7), None);
+        assert_eq!(cache.store(3, key(80), source, 7), None);
         assert_eq!(
-            cache.hit(3, resized, &source),
+            cache.hit(3, resized, source),
             None,
             "scene resize with same rect misses"
         );
@@ -1029,12 +1080,37 @@ mod tests {
     #[test]
     fn unpainted_nodes_are_pruned_per_frame() {
         let mut cache = NodeBackdropCache::default();
-        cache.store(1, key(80), vec![0], 11);
-        cache.store(2, key(80), vec![0], 12);
+        let zero = SourceDigest::of(&[0]);
+        cache.store(1, key(80), zero, 11);
+        cache.store(2, key(80), zero, 12);
         cache.finish_frame();
-        assert_eq!(cache.hit(1, key(80), &[0]), Some(11));
+        assert_eq!(cache.hit(1, key(80), zero), Some(11));
         assert_eq!(cache.finish_frame(), &[12]);
-        assert_eq!(cache.hit(2, key(80), &[0]), None);
+        assert_eq!(cache.hit(2, key(80), zero), None);
+    }
+
+    #[test]
+    fn source_digest_separates_length_and_any_single_byte_change() {
+        // Two lanes plus length: a one-byte change, a changed tail byte and a length change must all
+        // give different digests, and identical bytes must give identical ones.
+        let base: Vec<u8> = (0..1000_u32).map(|i| (i * 31 % 251) as u8).collect();
+        let digest = SourceDigest::of(&base);
+        assert_eq!(digest, SourceDigest::of(&base));
+        for index in [0, 7, 8, 500, 999] {
+            let mut changed = base.clone();
+            changed[index] ^= 0x01;
+            assert_ne!(digest, SourceDigest::of(&changed), "byte {index} changed");
+        }
+        assert_ne!(digest, SourceDigest::of(&base[..999]), "shorter input");
+        assert_ne!(
+            SourceDigest::of(&[]),
+            SourceDigest::of(&[0]),
+            "empty vs zero byte"
+        );
+        assert!(
+            std::mem::size_of::<SourceDigest>() <= 32,
+            "fixed-size digest"
+        );
     }
 
     fn installed(argb: &[u32], width: u32, height: u32) -> SurfaceBackdrop {
