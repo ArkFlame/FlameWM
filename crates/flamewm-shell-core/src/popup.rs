@@ -2,7 +2,7 @@
 
 use flamewm_api::display::OutputSnapshot;
 use flamewm_api::panels::PanelSnapshot;
-use flamewm_api::{OutputId, PanelEdge, Point, Rect, Size};
+use flamewm_api::{PanelEdge, Point, Rect, Size};
 use flamewm_ui_core::popover::{PopoverEdge, PopoverGeometry};
 use flamewm_ui_core::style::ShellMetrics;
 use flamewm_ui_core::{PopoverDirection, anchor_popover};
@@ -755,6 +755,7 @@ mod bounded_small_work_area_tests {
 #[cfg(test)]
 mod panel_popup_edge_tests {
     use super::*;
+    use flamewm_api::OutputId;
 
     #[test]
     fn panel_popups_open_opposite_each_panel_edge_and_stay_on_output() {

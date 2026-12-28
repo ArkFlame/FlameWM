@@ -714,7 +714,7 @@ impl WatcherState {
     fn next_expiry(&self) -> Option<Instant> {
         self.sent_at
             .iter()
-            .filter(|(serial, _)| self.pending.contains_key(serial))
+            .filter(|&(serial, _)| self.pending.contains_key(serial))
             .filter_map(|(_, sent)| sent.checked_add(REQUEST_TIMEOUT))
             .min()
     }
