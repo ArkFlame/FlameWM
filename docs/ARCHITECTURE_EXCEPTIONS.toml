@@ -372,13 +372,6 @@ canonical_target = "crates/flamewm-x11-canary/src/scenarios/mod.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-x11-canary/src/scenarios/reactor_presentation.rs"
-capability = "unsafe-fn-safety-contract"
-reason = "This scenario is a source-boundary canary: it `include_str!`s render-x11 sources and searches for the literal 'pub(crate) unsafe fn event_loop_with_reactor', so the safety-contract regex matches a quoted string, not a declaration."
-canonical_target = "crates/flamewm-x11-canary/src/scenarios/reactor_presentation.rs"
-remove_by = "0.3.0"
-
-[[exception]]
 path = "crates/flamewm-x11-canary/src/scenarios/snap_border.rs"
 capability = "x11rb-symbol"
 reason = "S1-S4 read `_NET_FRAME_EXTENTS` and push pointer input over the canary's own x11rb connection."
