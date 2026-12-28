@@ -1670,6 +1670,9 @@ impl State {
         }
         self.refresh_dock_struts();
         self.apply_geometry(id);
+        // A cover that appears or clears moves the Docks it hides in X stacking with no X event and
+        // no focus change (a pointer that never moves): restack now so XWayland routes clicks to the game.
+        self.sync_xwayland_stacking();
         // The toggle moved the window, so a confine region the client set in the old coordinates is
         // stale until its next commit: re-check it against the new rect now.
         if let Some(surface) = self.window_wl_surface(id) {
