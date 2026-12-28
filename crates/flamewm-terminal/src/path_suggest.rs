@@ -75,19 +75,38 @@ pub fn escape_unquoted(name: &str) -> String {
     out
 }
 
-/// Whether `line` starts with a command that takes file arguments, and `word` is an argument to it.
-fn takes_files(line: &str, word: &str) -> bool {
-    let mut words = line.split_whitespace();
-    let Some(command) = words.next() else {
-        return false;
-    };
-    // The word being typed is the command itself when it is the first token.
-    line.trim_start() != word && FILE_COMMANDS.contains(&command)
+/// Prefixes that run another command, so `sudo apt install fl` completes like `apt install fl`.
+const WRAPPERS: [&str; 7] = ["sudo", "doas", "env", "command", "nice", "nohup", "time"];
+
+/// `NAME=value` before a command.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// The command `line` runs, past any wrapper, assignment or option before it, and whether a word follows it. A line
+/// whose command is its last word has no arguments yet, so that word is the command being typed.
+fn command_word(line: &str) -> Option<(&str, bool)> {
+    let mut words = line
+        .split_whitespace()
+        .skip_while(|word| WRAPPERS.contains(word) || word.starts_with('-') || is_assignment(word));
+    let command = words.next()?;
+    Some((command, words.next().is_some()))
+}
+
+/// Whether `line` runs a command that takes file arguments and has at least one argument typed.
+fn takes_files(line: &str) -> bool {
+    command_word(line)
+        .is_some_and(|(command, has_args)| has_args && FILE_COMMANDS.contains(&command))
 }
 
 fn wants_package(line: &str) -> bool {
-    let mut words = line.split_whitespace();
-    matches!(words.next(), Some("apt" | "apt-get" | "aptitude" | "dpkg"))
+    command_word(line)
+        .is_some_and(|(command, _)| matches!(command, "apt" | "apt-get" | "aptitude" | "dpkg"))
 }
 
 struct Entry {
@@ -114,7 +133,7 @@ impl PathSuggester {
         if !(text.contains('/')
             || text.starts_with('.')
             || text.starts_with('~')
-            || takes_files(line, text))
+            || takes_files(line))
         {
             return None;
         }
@@ -293,6 +312,17 @@ mod tests {
         assert_eq!(escape_unquoted("flame_0.2.65.deb"), "flame_0.2.65.deb");
         assert_eq!(escape_unquoted("my file.deb"), "my\\ file.deb");
     }
+
+    #[test]
+    fn file_commands_are_found_past_wrappers_and_assignments() {
+        assert_eq!(command_word("sudo apt install fl"), Some(("apt", true)));
+        assert_eq!(command_word("LANG=C sudo cat fl"), Some(("cat", true)));
+        assert_eq!(command_word("sudo apt"), Some(("apt", false)));
+        assert_eq!(command_word("sudo"), None);
+        assert!(takes_files("sudo apt install fl"));
+        assert!(!takes_files("sudo apt"));
+        assert!(!takes_files("sudo fl"));
+    }
 }
 
 /// Suggestion state for the focused line: the file or history suffix shown as the ghost, and the input it was computed
@@ -442,6 +472,16 @@ mod completion_tests {
             suffix, "ame_0.2.65.deb",
             "newest version wins by natural order"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_argument_after_sudo_completes_from_the_cwd() {
+        let dir = dir_with("sudo", &["flame_0.2.65.deb", "notes.txt"]);
+        let history = empty_history();
+        let mut completion = Completion::default();
+        let suffix = completion.suffix(1, "sudo apt install fl", || Some(dir.clone()), &history);
+        assert_eq!(suffix, "ame_0.2.65.deb");
         let _ = fs::remove_dir_all(&dir);
     }
 

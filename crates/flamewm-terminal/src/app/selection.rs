@@ -23,7 +23,9 @@ pub(super) fn next_click_count(
     }
 }
 
-/// Inclusive bounds of the word under `col`: letters, digits and `_`. None for a blank or out-of-range cell.
+/// Inclusive bounds of the word under `col`: letters, digits and `_`. None for a blank or out-of-range cell. The
+/// reference for `word_bounds_cells`, which production uses; tests check the two agree on the same characters.
+#[cfg(test)]
 pub(super) fn word_bounds(chars: &[char], col: usize) -> Option<(usize, usize)> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     if !chars.get(col).copied().is_some_and(is_word) {
@@ -56,7 +58,8 @@ fn cell_char(line: &[crate::screen::Cell], index: usize) -> Option<char> {
     }
 }
 
-/// Word bounds over cells: identical to `word_bounds` on `word_chars(line)`, without building that `Vec<char>`.
+/// Word bounds over cells. A wide glyph's second cell repeats the glyph (`cell_char`), so either half selects the whole
+/// character. Same answers as the char-slice `word_bounds`, without building a `Vec<char>` per double-click.
 fn word_bounds_cells(line: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     if !cell_char(line, col).is_some_and(is_word) {
@@ -71,20 +74,6 @@ fn word_bounds_cells(line: &[crate::screen::Cell], col: usize) -> Option<(usize,
         end += 1;
     }
     Some((start, end))
-}
-
-/// Cells as chars for word bounds: a wide glyph's second cell carries the glyph itself, so double-clicking either
-/// half of it selects the whole character.
-fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
-    let mut out = Vec::with_capacity(line.len());
-    for cell in line {
-        if cell.attrs & crate::screen::attr::SPACER != 0 {
-            out.push(out.last().copied().unwrap_or(' '));
-        } else {
-            out.push(cell.ch);
-        }
-    }
-    out
 }
 
 impl super::Pane {
@@ -244,14 +233,7 @@ impl App {
     }
 
     pub(super) fn select_word(&mut self, id: u64, abs_row: usize, col: usize) {
-        let chars = match self
-            .pane(id)
-            .and_then(|pane| pane.session.screen.line_abs(abs_row))
-        {
-            Some(line) => word_chars(line.as_slice()),
-            None => return,
-        };
-        if let Some((start, end)) = word_bounds(&chars, col) {
+        if let Some((start, end)) = self.word_at(id, abs_row, col) {
             self.select_span(id, Span::normalised((abs_row, start), (abs_row, end)));
         }
     }
