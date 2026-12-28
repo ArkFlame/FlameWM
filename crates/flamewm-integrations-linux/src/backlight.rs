@@ -194,7 +194,8 @@ impl BacklightProvider {
         self.pump
             .as_ref()
             .filter(|pump| pump.is_connected())
-            .map(|pump| pump.watch().fd)
+            .and_then(|pump| pump.watch().ok())
+            .map(|watch| watch.fd)
     }
 
     pub fn wake_armed(&self) -> bool {

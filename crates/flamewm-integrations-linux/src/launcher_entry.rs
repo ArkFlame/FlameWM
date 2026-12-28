@@ -80,7 +80,7 @@ impl LauncherEntryProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     pub fn on_ready(&mut self) -> FlameResult<usize> {

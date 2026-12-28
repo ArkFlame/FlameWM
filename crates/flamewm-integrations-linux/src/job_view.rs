@@ -119,7 +119,7 @@ impl KioJobViewProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     /// Processes one bounded reactor turn. Job updates are accepted only from the unique bus

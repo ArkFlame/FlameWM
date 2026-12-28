@@ -7,8 +7,9 @@ pub use mutation_queue::MutationDispatcher;
 pub use mutation_queue::drain_queue_inline;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::MessageItem;
@@ -73,10 +74,77 @@ impl PendingSession {
     }
 }
 
+/// Bound on the name re-claim after the bus closed our connection. Short on purpose: it runs on the
+/// compositor loop, and a retry that fails is simply tried again on the next backoff tick.
+pub const RECONNECT_NAME_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Longest a re-dial on the calling thread waits for the bus to answer. The open itself runs on a
+/// worker (see [`dial_within`]); a dial that outlasts this is abandoned and tried again later.
+const REDIAL_DIAL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// First wait after a failed re-dial, doubling on each further failure up to [`REDIAL_BACKOFF_MAX`].
+const REDIAL_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const REDIAL_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Opens a session or system bus connection on a worker thread and waits at most `timeout` for it.
+/// A dial that outlasts the wait is dropped with its receiver: the worker then closes the late
+/// connection itself when it finishes, so no connection is kept open by an abandoned attempt.
+fn dial_within(kind: BusKind, timeout: Duration) -> FlameResult<BusPump> {
+    let pending = PendingConnect::start(kind, || {})?;
+    pending.wait_for(timeout).unwrap_or_else(|| {
+        Err(FlameError::unavailable(format!(
+            "control bus did not answer within {} ms",
+            timeout.as_millis()
+        )))
+    })
+}
+
+/// Backoff between re-dials of a bus connection the peer closed. While the window after the last
+/// failed dial is open, a re-dial fails at once, so calls against a dead bus do not each wait for it.
+#[derive(Debug)]
+struct RedialBackoff {
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl RedialBackoff {
+    const fn new() -> Self {
+        Self {
+            retry_at: None,
+            delay: REDIAL_BACKOFF_MIN,
+        }
+    }
+
+    /// `Err` while the window after the last failed dial is still open at `now`.
+    fn ready(&self, now: Instant) -> FlameResult<()> {
+        match self.retry_at {
+            Some(at) if now < at => Err(FlameError::unavailable(format!(
+                "control bus re-dial is backing off for {} ms",
+                at.saturating_duration_since(now).as_millis()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens the next window, sized by the current delay, and doubles the delay for the one after.
+    fn failed(&mut self, now: Instant) {
+        self.retry_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(REDIAL_BACKOFF_MAX);
+    }
+
+    /// A dial succeeded: no window, and the next failure starts from the minimum delay again.
+    fn succeeded(&mut self) {
+        self.retry_at = None;
+        self.delay = REDIAL_BACKOFF_MIN;
+    }
+}
+
 pub struct ControlServer {
-    pump: BusPump,
+    /// Replaced by [`Self::reconnect`] when the bus closes the connection. Callers clone the `Rc`
+    /// through [`Self::pump`], so no borrow is held across a swap.
+    pump: RefCell<Rc<BusPump>>,
     /// Owner-change subscription, held only for its `Drop`, which queues `RemoveMatch`.
-    _owner_changed: MatchSubscription,
+    owner_changed: RefCell<MatchSubscription>,
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
     marquee_owner: RefCell<MarqueeOwner>,
@@ -97,8 +165,8 @@ impl ControlServer {
         pump.own_name_within(flamewm_control_core::BUS_NAME, name_timeout)?;
         let owner_changed = pump.add_match(OWNER_CHANGED_RULE)?;
         Ok(Self {
-            pump,
-            _owner_changed: owner_changed,
+            pump: RefCell::new(Rc::new(pump)),
+            owner_changed: RefCell::new(owner_changed),
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
             marquee_owner: RefCell::new(MarqueeOwner::default()),
@@ -112,17 +180,49 @@ impl ControlServer {
         Self::connect(BusPump::connect(BusKind::Session)?)
     }
 
+    /// The current connection. Clone it before use: a [`Self::reconnect`] swaps it out.
+    fn pump(&self) -> Rc<BusPump> {
+        Rc::clone(&self.pump.borrow())
+    }
+
     /// Whether the bus still has this connection open. Turns false once the daemon closes it.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.pump.is_connected()
+        self.pump().is_connected()
+    }
+
+    /// Adopts a server that [`PendingSession`] connected in place of the one the bus closed. Its
+    /// connection, owner-change match and publish caches replace the old ones, so the next publish
+    /// re-sends every snapshot to the new peers. The caller re-arms its fd source on the new
+    /// connection's watch. The dispatcher and capture state of `fresh` are not used.
+    pub fn replace_connection(&self, fresh: ControlServer) {
+        let ControlServer {
+            pump,
+            owner_changed,
+            ..
+        } = fresh;
+        *self.pump.borrow_mut() = pump.into_inner();
+        *self.owner_changed.borrow_mut() = owner_changed.into_inner();
+        *self.published.borrow_mut() = PublishedState::default();
+    }
+
+    /// Sends the snapshots held back while the bus refused bytes, once it accepts them again. Cheap
+    /// when nothing is held. `on_ready` already runs it after each read/write pass, which is when a
+    /// refusing bus takes bytes again; a caller that publishes outside a bus turn may call it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns the send error. The rest of the held batch is dropped with it: a broken send means
+    /// the connection is gone, and a reconnect starts from an empty cache.
+    pub fn flush_held_publishes(&self) -> FlameResult<()> {
+        flush_held(&self.pump(), &self.published)
     }
 
     /// Flush the final method reply before the session owner exits. A stalled
     /// bus must never prevent logout.
     pub fn flush_before_logout(&self) {
         const DEADLINE: Duration = Duration::from_millis(100);
-        match self.pump.flush_outgoing(DEADLINE) {
+        match self.pump().flush_outgoing(DEADLINE) {
             Ok(true) => {}
             Ok(false) => eprintln!("flamewm: logout reply flush timed out"),
             Err(error) => eprintln!("flamewm: logout reply flush failed: {error}"),
@@ -141,7 +241,8 @@ impl ControlServer {
         host: &mut PlatformHost<E>,
         now_ms: u64,
     ) -> FlameResult<usize> {
-        let pump = &self.pump;
+        let pump_rc = self.pump();
+        let pump: &BusPump = &pump_rc;
         let dispatcher = &self.dispatcher;
         let capture_owner = &self.capture_owner;
         let marquee_owner = &self.marquee_owner;
@@ -153,7 +254,13 @@ impl ControlServer {
             // Any owner change (a subscriber joined, left or was replaced) clears the payload cache,
             // so the next snapshot reaches the new peer instead of being dropped as a repeat.
             if is_name_owner_changed(message) {
-                *published.borrow_mut() = PublishedState::default();
+                // Keeps the held-back snapshots pending: the reset only forgets what was sent.
+                let mut cache = published.borrow_mut();
+                let held = std::mem::take(&mut cache.held);
+                *cache = PublishedState {
+                    held,
+                    ..PublishedState::default()
+                };
             }
             if let Some(name) = name_owner_lost(message) {
                 release_lost_capture_owner(dispatcher, host, capture_owner, &name);
@@ -242,16 +349,19 @@ impl ControlServer {
                 );
             }
         }
+        // Last, so the blocked state read by `flush_held` is the one this pass left behind.
+        flush_held(pump, published)?;
         Ok(handled)
     }
 
+    /// A closed bus yields a quiet fd; callers check [`Self::is_connected`] to reconnect.
     #[must_use]
     pub fn watch(&self) -> flamewm_dbus_reactor::BusWatch {
-        self.pump.watch()
+        self.pump().watch_or_quiet()
     }
 
     pub fn emit_signal(&self, signal: &ControlSignal) -> FlameResult<()> {
-        publish_signal(&self.pump, &self.published, signal)?;
+        publish_signal(&self.pump(), &self.published, signal)?;
         self.emit_resource_status();
         Ok(())
     }
@@ -259,7 +369,7 @@ impl ControlServer {
     /// Owned counterpart of [`Self::emit_signal`]: the signal moves into the payload cache instead
     /// of being deep-cloned there, so a producer that already owns its value saves one copy.
     pub fn emit_signal_owned(&self, signal: ControlSignal) -> FlameResult<()> {
-        publish_signal_owned(&self.pump, &self.published, signal)?;
+        publish_signal_owned(&self.pump(), &self.published, signal)?;
         self.emit_resource_status();
         Ok(())
     }
@@ -267,7 +377,7 @@ impl ControlServer {
     fn emit_resource_status(&self) {
         // The signal has already been sent; a failed status publish is logged, not returned.
         if let Err(error) =
-            publish_resource_status(&self.pump, &self.published, self.resource_status.as_ref())
+            publish_resource_status(&self.pump(), &self.published, self.resource_status.as_ref())
         {
             eprintln!("flamewm: resource status publish failed: {error}");
         }
@@ -286,7 +396,7 @@ impl ControlServer {
         if !publisher.take_changed() {
             return Ok(());
         }
-        let result = publish_resource_status(&self.pump, &self.published, Some(publisher));
+        let result = publish_resource_status(&self.pump(), &self.published, Some(publisher));
         if result.is_err() {
             publisher.mark_changed();
         }
@@ -624,7 +734,7 @@ fn bus_name_owner_rule() -> String {
 }
 
 /// Asks the bus daemon which connection owns `BUS_NAME` now. `None` when nobody owns it.
-fn current_bus_name_owner(pump: &BusPump) -> FlameResult<Option<String>> {
+fn current_bus_name_owner(pump: &BusPump, timeout: Duration) -> FlameResult<Option<String>> {
     let call = Message::new_method_call(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
@@ -633,7 +743,7 @@ fn current_bus_name_owner(pump: &BusPump) -> FlameResult<Option<String>> {
     )
     .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
     .append1(flamewm_control_core::BUS_NAME.to_owned());
-    match pump.call(call, NAME_OWNER_QUERY_TIMEOUT) {
+    match pump.call(call, timeout) {
         Ok(reply) => {
             let owner: String = reply.read1().map_err(|error| {
                 FlameError::unavailable(format!("D-Bus owner reply invalid: {error}"))
@@ -755,6 +865,9 @@ struct PublishedState {
     displays: Option<ControlSignal>,
     /// Last `ResourceStatusChanged` verdict written; `Unset` until one was sent.
     resource: ResourceVerdict,
+    /// Snapshots held back while the bus refused bytes, at most one per kind: the newest payload of
+    /// that kind. They are not written to the cache, so an identical payload still sends later.
+    held: Vec<ControlSignal>,
 }
 
 impl PublishedState {
@@ -787,9 +900,25 @@ impl PublishedState {
         }
     }
 
+    /// Drops the held snapshot of `signal`'s kind. Called when a payload of that kind is sent, or is
+    /// judged a repeat of what the bus already has: a held one is older than either, so it must never
+    /// go out after them.
+    fn supersede_held(&mut self, signal: &ControlSignal) {
+        let kind = std::mem::discriminant(signal);
+        self.held
+            .retain(|held| std::mem::discriminant(held) != kind);
+    }
+
+    /// Holds `signal` back until the bus accepts bytes again, replacing any older one of its kind.
+    fn hold(&mut self, signal: ControlSignal) {
+        self.supersede_held(&signal);
+        self.held.push(signal);
+    }
+
     /// Remembers `signal` as the payload now on the wire. Called only after its send succeeded.
     /// Takes the signal by value so the cached copy is moved, not cloned.
     fn record(&mut self, signal: ControlSignal) {
+        self.supersede_held(&signal);
         match signal {
             ControlSignal::PanelsSnapshotChanged { snapshot } => {
                 self.panels = Some(snapshot.revision);
@@ -824,7 +953,118 @@ fn publish_signal(
     published: &RefCell<PublishedState>,
     signal: &ControlSignal,
 ) -> FlameResult<()> {
+    // Bind the repeat check first: its `Ref` must not live through the `borrow_mut` below.
+    let repeat = published.borrow().is_repeat(signal);
+    if repeat {
+        published.borrow_mut().supersede_held(signal);
+        return Ok(());
+    }
+    if defers_for_backpressure(pump.outbound_blocked(), signal) {
+        published.borrow_mut().hold(signal.clone());
+        return Ok(());
+    }
     publish_with(published, signal, || send_signal(pump, signal))
+}
+
+/// Sends the snapshots held back while the bus refused bytes, once it accepts bytes again. A send
+/// refused again holds its snapshot back once more. A send error drops the rest of the batch: the
+/// connection is broken, and a reconnect starts from an empty cache.
+fn flush_held(pump: &BusPump, published: &RefCell<PublishedState>) -> FlameResult<()> {
+    if pump.outbound_blocked() || published.borrow().held.is_empty() {
+        return Ok(());
+    }
+    let held = std::mem::take(&mut published.borrow_mut().held);
+    for signal in held {
+        publish_signal_owned(pump, published, signal)?;
+    }
+    Ok(())
+}
+
+/// The backpressure rule alone: only snapshots wait. Events such as settings or transactions must
+/// never be dropped, and they are few enough to stay within the quota. Every queued broadcast is
+/// charged to this sender until the subscriber reads it, so a frozen subscriber would otherwise push
+/// the compositor over its quota.
+#[must_use]
+fn defers_for_backpressure(blocked: bool, signal: &ControlSignal) -> bool {
+    blocked && is_snapshot_signal(signal)
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+
+    fn windows_at(revision: u64) -> ControlSignal {
+        ControlSignal::WindowsSnapshotChanged {
+            revision,
+            windows: Vec::new(),
+        }
+    }
+
+    fn snapshot() -> ControlSignal {
+        windows_at(1)
+    }
+
+    fn event() -> ControlSignal {
+        ControlSignal::SettingsChanged {
+            revision: 1,
+            keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_blocked_bus_holds_back_snapshots_only() {
+        assert!(defers_for_backpressure(true, &snapshot()));
+        assert!(!defers_for_backpressure(true, &event()));
+    }
+
+    #[test]
+    fn an_unblocked_bus_sends_everything() {
+        assert!(!defers_for_backpressure(false, &snapshot()));
+        assert!(!defers_for_backpressure(false, &event()));
+    }
+
+    #[test]
+    fn a_held_snapshot_is_not_recorded_as_sent() {
+        // A held snapshot must not look like a repeat once the bus accepts bytes again.
+        let mut cache = PublishedState::default();
+        cache.hold(snapshot());
+        assert!(!cache.is_repeat(&snapshot()));
+    }
+
+    #[test]
+    fn holding_a_kind_again_keeps_only_the_newest_payload() {
+        let mut cache = PublishedState::default();
+        cache.hold(windows_at(1));
+        cache.hold(windows_at(2));
+        assert_eq!(cache.held, vec![windows_at(2)]);
+    }
+
+    #[test]
+    fn a_direct_send_supersedes_the_held_snapshot_of_its_kind() {
+        let mut cache = PublishedState::default();
+        cache.hold(windows_at(1));
+        cache.record(windows_at(2));
+        assert!(cache.held.is_empty());
+    }
+
+    #[test]
+    fn a_repeat_supersedes_the_held_snapshot_of_its_kind() {
+        // The bus holds revision 1; revision 2 was held back, then revision 1 came back.
+        let mut cache = PublishedState::default();
+        cache.record(windows_at(1));
+        cache.hold(windows_at(2));
+        assert!(cache.is_repeat(&windows_at(1)));
+        cache.supersede_held(&windows_at(1));
+        assert!(cache.held.is_empty());
+    }
+
+    #[test]
+    fn supersede_leaves_held_snapshots_of_other_kinds() {
+        let mut cache = PublishedState::default();
+        cache.hold(windows_at(1));
+        cache.supersede_held(&ControlSignal::ShortcutsChanged { revision: 1 });
+        assert_eq!(cache.held, vec![windows_at(1)]);
+    }
 }
 
 /// Owned counterpart of [`publish_signal`]: the repeat check runs against the previous cache
@@ -834,7 +1074,14 @@ fn publish_signal_owned(
     published: &RefCell<PublishedState>,
     signal: ControlSignal,
 ) -> FlameResult<()> {
-    if published.borrow().is_repeat(&signal) {
+    // Bind the repeat check first: its `Ref` must not live through the `borrow_mut` below.
+    let repeat = published.borrow().is_repeat(&signal);
+    if repeat {
+        published.borrow_mut().supersede_held(&signal);
+        return Ok(());
+    }
+    if defers_for_backpressure(pump.outbound_blocked(), &signal) {
+        published.borrow_mut().hold(signal);
         return Ok(());
     }
     send_signal(pump, &signal)?;
@@ -889,7 +1136,12 @@ fn send_signal(pump: &BusPump, signal: &ControlSignal) -> FlameResult<()> {
 }
 
 pub struct ControlClient {
-    pump: BusPump,
+    /// Replaced by [`Self::live_pump`] once the bus has closed the connection.
+    pump: RefCell<Rc<BusPump>>,
+    /// Bus that [`Self::live_pump`] dials again.
+    kind: BusKind,
+    /// Spaces out re-dials after failures, so calls against a dead bus fail fast between attempts.
+    redial: RefCell<RedialBackoff>,
 }
 
 /// Settings snapshot from the session control service; defaults apply when the service is down.
@@ -912,15 +1164,59 @@ pub fn initial_settings() -> flamewm_api::settings::SettingsSnapshot {
 impl ControlClient {
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
         Ok(Self {
-            pump: BusPump::connect(kind)?,
+            pump: RefCell::new(Rc::new(BusPump::connect(kind)?)),
+            kind,
+            redial: RefCell::new(RedialBackoff::new()),
         })
     }
 
-    /// Wraps a connection opened elsewhere, such as by `PendingConnect`, so a UI thread can use the
-    /// client without ever blocking on the bus connect.
+    /// Wraps a session-bus connection opened elsewhere, such as by `PendingConnect`, so a UI thread can
+    /// use the client without ever blocking on the bus connect. A connection the bus later closes is
+    /// re-dialed on the session bus.
     #[must_use]
     pub fn from_pump(pump: BusPump) -> Self {
-        Self { pump }
+        Self {
+            pump: RefCell::new(Rc::new(pump)),
+            kind: BusKind::Session,
+            redial: RefCell::new(RedialBackoff::new()),
+        }
+    }
+
+    /// The connection for the next call. When the bus has closed the current one, a fresh connection
+    /// is opened first, so a call after a daemon restart succeeds. The call itself is never retried
+    /// here: a request the bus may already have delivered must not run twice.
+    ///
+    /// The re-dial waits at most [`REDIAL_DIAL_TIMEOUT`] for the bus, and after a failed dial the next
+    /// one waits out a backoff window (see [`RedialBackoff`]). A call inside that window fails at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error when the bus cannot be reached or the re-dial is backing off.
+    fn live_pump(&self) -> Result<Rc<BusPump>, ControlError> {
+        let current = self.pump();
+        if current.is_connected() {
+            return Ok(current);
+        }
+        let mut redial = self.redial.borrow_mut();
+        redial
+            .ready(Instant::now())
+            .map_err(control_error_from_transport)?;
+        match dial_within(self.kind, REDIAL_DIAL_TIMEOUT) {
+            Ok(pump) => {
+                redial.succeeded();
+                let fresh = Rc::new(pump);
+                *self.pump.borrow_mut() = Rc::clone(&fresh);
+                Ok(fresh)
+            }
+            Err(error) => {
+                redial.failed(Instant::now());
+                Err(control_error_from_transport(error))
+            }
+        }
+    }
+
+    fn pump(&self) -> Rc<BusPump> {
+        Rc::clone(&self.pump.borrow())
     }
 
     pub fn call(
@@ -946,8 +1242,8 @@ impl ControlClient {
         // Decoding the reply needs only the interface/member, so the request arguments move into
         // the outgoing message instead of being cloned first.
         append_wire_values(&mut message, std::mem::take(&mut call.args))?;
-        let reply = self
-            .pump
+        let pump = self.live_pump()?;
+        let reply = pump
             .call(message, timeout)
             .map_err(control_error_from_dbus)?;
         let values = read_args(&reply)?;
@@ -967,25 +1263,34 @@ impl ControlClient {
         .map_err(|error| FlameError::invalid(&error))?;
         message.set_no_reply(true);
         append_wire_values(&mut message, std::mem::take(&mut call.args))?;
-        self.pump
-            .send(message)
-            .map_err(control_error_from_transport)?;
+        let pump = self.live_pump()?;
+        pump.send(message).map_err(control_error_from_transport)?;
         // libdbus only queues a send; the bytes leave on a read/write pass. This connection is not
         // registered with any reactor, so nothing else would write them: one bounded pass here
         // delivers the message now. A broken socket is reported as a refused send.
-        self.pump
-            .flush_outgoing(Duration::ZERO)
+        pump.flush_outgoing(Duration::ZERO)
             .map(|_| ())
             .map_err(control_error_from_transport)
     }
 }
 
 pub struct ControlSignalClient {
-    pump: BusPump,
-    /// Match rules owned by this connection. Dropping them queues each `RemoveMatch`.
-    matches: Vec<MatchSubscription>,
+    /// Replaced by [`Self::reconnect`] when the bus closes the connection. Callers clone the `Rc`
+    /// through [`Self::pump`], so no borrow is held across a swap.
+    pump: RefCell<Rc<BusPump>>,
+    /// Bus that [`Self::reconnect`] dials again.
+    kind: BusKind,
+    /// Signal rules (without the owner rule) restored on every reconnect.
+    rules: Vec<String>,
+    /// Match rules owned by the current connection. Dropping them queues each `RemoveMatch`.
+    matches: RefCell<Vec<MatchSubscription>>,
     /// Unique name of the connection that owns `BUS_NAME`; `None` while nobody owns it.
     owner: RefCell<Option<String>>,
+    /// Set when `BUS_NAME` gains an owner, or after a reconnect; read once by
+    /// [`Self::take_owner_acquired`].
+    owner_acquired: Cell<bool>,
+    /// Spaces out [`Self::reconnect`] attempts after failures; see [`RedialBackoff`].
+    redial: RefCell<RedialBackoff>,
 }
 
 impl ControlSignalClient {
@@ -1011,22 +1316,119 @@ impl ControlSignalClient {
     }
 
     fn connect_rules(kind: BusKind, rules: impl IntoIterator<Item = String>) -> FlameResult<Self> {
-        let pump = BusPump::connect(kind)?;
+        let rules: Vec<String> = rules.into_iter().collect();
+        Self::attach_rules(
+            BusPump::connect(kind)?,
+            kind,
+            rules,
+            NAME_OWNER_QUERY_TIMEOUT,
+        )
+    }
+
+    /// [`Self::connect_scoped`] for a session-bus connection that is already open, such as one a
+    /// `PendingConnect` finished. `owner_timeout` bounds the one blocking owner query.
+    pub fn attach_scoped(
+        pump: BusPump,
+        interface: Option<&str>,
+        owner_timeout: Duration,
+    ) -> FlameResult<Self> {
+        Self::attach_rules(
+            pump,
+            BusKind::Session,
+            vec![signal_match_rule(interface)],
+            owner_timeout,
+        )
+    }
+
+    /// [`Self::connect_scoped_signals`] for a session-bus connection that is already open.
+    /// `owner_timeout` bounds the one blocking owner query.
+    pub fn attach_scoped_signals(
+        pump: BusPump,
+        signals: &[(&str, &str)],
+        owner_timeout: Duration,
+    ) -> FlameResult<Self> {
+        Self::attach_rules(
+            pump,
+            BusKind::Session,
+            signals
+                .iter()
+                .map(|&(interface, member)| signal_member_match_rule(interface, member))
+                .collect(),
+            owner_timeout,
+        )
+    }
+
+    fn attach_rules(
+        pump: BusPump,
+        kind: BusKind,
+        rules: Vec<String>,
+        owner_timeout: Duration,
+    ) -> FlameResult<Self> {
         // Queued rather than awaited, so connecting never blocks on the daemon's AddMatch reply.
         // `on_ready` reports a refused or unanswered rule. A failed rule drops the handles already made.
         let mut matches = rules
-            .into_iter()
-            .map(|rule| pump.add_match(&rule))
+            .iter()
+            .map(|rule| pump.add_match(rule))
             .collect::<FlameResult<Vec<_>>>()?;
         // The owner rule is queued before the owner query: an owner change the query does not see
         // arrives afterwards as a signal, so the tracked owner cannot end up stale.
         matches.push(pump.add_match(&bus_name_owner_rule())?);
-        let owner = current_bus_name_owner(&pump)?;
+        let owner = current_bus_name_owner(&pump, owner_timeout)?;
         Ok(Self {
+            pump: RefCell::new(Rc::new(pump)),
+            kind,
+            rules,
+            matches: RefCell::new(matches),
+            owner: RefCell::new(owner),
+            owner_acquired: Cell::new(false),
+            redial: RefCell::new(RedialBackoff::new()),
+        })
+    }
+
+    /// The current connection. Clone it before use: a [`Self::reconnect`] swaps it out.
+    fn pump(&self) -> Rc<BusPump> {
+        Rc::clone(&self.pump.borrow())
+    }
+
+    /// Replaces a connection the bus closed. Opens a fresh connection on the same bus, restores every
+    /// signal rule, re-queries the owner of `BUS_NAME` and swaps the new state in. The resync flag is
+    /// set, so the caller refetches state that changed while the connection was down (see
+    /// [`Self::take_owner_acquired`]). A failed attempt leaves the old state in place.
+    ///
+    /// The open waits at most [`REDIAL_DIAL_TIMEOUT`] for the bus and runs on a worker thread, and the
+    /// owner query waits at most `owner_timeout`, so a reactor thread stalls for a bounded time even
+    /// while the bus is hung. After a failed attempt, calls inside the backoff window fail at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error when the bus cannot be opened in time, a rule or the owner query fails, or
+    /// the attempt is inside the backoff window.
+    pub fn reconnect(&self, owner_timeout: Duration) -> FlameResult<()> {
+        self.redial.borrow().ready(Instant::now())?;
+        let attached = dial_within(self.kind, REDIAL_DIAL_TIMEOUT).and_then(|pump| {
+            Self::attach_rules(pump, self.kind, self.rules.clone(), owner_timeout)
+        });
+        let fresh = match attached {
+            Ok(fresh) => {
+                self.redial.borrow_mut().succeeded();
+                fresh
+            }
+            Err(error) => {
+                self.redial.borrow_mut().failed(Instant::now());
+                return Err(error);
+            }
+        };
+        let ControlSignalClient {
             pump,
             matches,
-            owner: RefCell::new(owner),
-        })
+            owner,
+            ..
+        } = fresh;
+        *self.pump.borrow_mut() = pump.into_inner();
+        *self.matches.borrow_mut() = matches.into_inner();
+        *self.owner.borrow_mut() = owner.into_inner();
+        self.owner_acquired.set(true);
+        Ok(())
     }
 
     pub fn connect_session() -> FlameResult<Self> {
@@ -1041,14 +1443,38 @@ impl ControlSignalClient {
         Self::connect_scoped_signals(BusKind::Session, signals)
     }
 
+    /// A closed bus yields a quiet fd; callers check [`Self::is_connected`] to reconnect.
     #[must_use]
     pub fn watch(&self) -> flamewm_dbus_reactor::BusWatch {
-        self.pump.watch()
+        self.pump().watch_or_quiet()
     }
 
+    /// `true` once after `BUS_NAME` gained an owner (a control service started or restarted), or after
+    /// a [`Self::reconnect`], on this connection. The caller refetches state that changed while the
+    /// name or the connection was down.
+    #[must_use]
+    pub fn take_owner_acquired(&self) -> bool {
+        self.owner_acquired.replace(false)
+    }
+
+    /// Dispatches the pending bus traffic to `handler`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error once the bus has closed the connection, and when the read/write pass or a
+    /// subscription fails. The caller then retires its fd source and re-attaches or [`Self::reconnect`]s.
+    /// libdbus can close a connection without failing the pass, so the closed state is checked here too:
+    /// otherwise the source would keep a quiet fd and never wake again.
     pub fn on_ready(&self, mut handler: impl FnMut(ControlSignal)) -> FlameResult<usize> {
-        let visited = self.pump.on_ready(|message| {
+        let pump = self.pump();
+        if !pump.is_connected() {
+            return Err(FlameError::unavailable("D-Bus connection closed"));
+        }
+        let visited = pump.on_ready(|message| {
             if let Some(new_owner) = bus_name_owner_change(message) {
+                if !new_owner.is_empty() {
+                    self.owner_acquired.set(true);
+                }
                 *self.owner.borrow_mut() = (!new_owner.is_empty()).then_some(new_owner);
                 return MessageDisposition::Handled;
             }
@@ -1065,7 +1491,10 @@ impl ControlSignalClient {
                 None => MessageDisposition::Unhandled,
             }
         })?;
-        match_acks(&self.matches, Instant::now())?;
+        if !pump.is_connected() {
+            return Err(FlameError::unavailable("D-Bus connection closed"));
+        }
+        match_acks(&self.matches.borrow(), Instant::now())?;
         Ok(visited)
     }
 
@@ -1073,7 +1502,7 @@ impl ControlSignalClient {
     /// its fd must stop watching it (`FdAction::Remove`) rather than keep the registration.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.pump.is_connected()
+        self.pump().is_connected()
     }
 
     /// Earliest deadline of a pending match call. A caller that arms a reactor wake from it must
@@ -1081,7 +1510,7 @@ impl ControlSignalClient {
     /// the bus is silent.
     #[must_use]
     pub fn next_wake(&self) -> Option<Instant> {
-        self.pump.next_match_deadline()
+        self.pump().next_match_deadline()
     }
 }
 
@@ -1242,6 +1671,27 @@ fn element_signature(items: &[WireValue]) -> Cow<'static, str> {
         .map_or(Cow::Borrowed(DICT_SIGNATURE), value_signature)
 }
 
+/// Appends one D-Bus string. libdbus-rs writes a `&str` as a C string, so the bytes after an
+/// interior NUL are dropped without an error. NUL becomes `?`, the placeholder the error text uses
+/// (see `error_reply_text`). The common case, no NUL, appends the borrowed text with no copy.
+fn append_text(out: &mut IterAppend<'_>, text: &str) {
+    if text.contains('\0') {
+        out.append(text.replace('\0', "?").as_str());
+    } else {
+        out.append(text);
+    }
+}
+
+/// Appends a string array as one `as` value, with the same NUL replacement per element.
+fn append_string_array(out: &mut IterAppend<'_>, items: &[String]) {
+    if items.iter().any(|item| item.contains('\0')) {
+        let clean: Vec<String> = items.iter().map(|item| item.replace('\0', "?")).collect();
+        out.append(clean.as_slice());
+    } else {
+        out.append(items);
+    }
+}
+
 fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
     match value {
         WireValue::Bool(v) => out.append(*v),
@@ -1250,8 +1700,8 @@ fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Strin
         WireValue::I32(v) => out.append(*v),
         WireValue::I64(v) => out.append(*v),
         WireValue::Double(v) => out.append(*v),
-        WireValue::String(v) => out.append(v.as_str()),
-        WireValue::StringArray(v) => out.append(v.as_slice()),
+        WireValue::String(v) => append_text(out, v),
+        WireValue::StringArray(v) => append_string_array(out, v),
         WireValue::Bytes(v) => out.append(v.as_slice()),
         WireValue::Array(items) => {
             let element = Signature::new(element_signature(items))?;
@@ -1284,7 +1734,7 @@ fn append_dict_rows(out: &mut IterAppend<'_>, entries: &WireDict) -> Result<(), 
     out.append_dict(&key_sig, &value_sig, |dict| {
         for (key, item) in entries {
             dict.append_dict_entry(|pair| {
-                pair.append(key.as_str());
+                append_text(pair, key);
                 result = append_variant(pair, item);
             });
             if result.is_err() {
@@ -2603,5 +3053,61 @@ mod marquee_owner_tests {
         owner.record_begin(":1.7");
         owner.record_end();
         assert!(!owner.owner_lost(":1.7"));
+    }
+}
+
+#[cfg(test)]
+mod redial_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_backoff_admits_a_dial() {
+        let backoff = RedialBackoff::new();
+        assert!(backoff.ready(Instant::now()).is_ok());
+    }
+
+    #[test]
+    fn a_failed_dial_holds_the_window_then_admits_again() {
+        let mut backoff = RedialBackoff::new();
+        let start = Instant::now();
+        backoff.failed(start);
+        assert!(backoff.ready(start).is_err(), "inside the first window");
+        assert!(
+            backoff.ready(start + REDIAL_BACKOFF_MIN).is_ok(),
+            "the window closes at the minimum delay"
+        );
+    }
+
+    #[test]
+    fn each_failure_doubles_the_window_up_to_the_cap() {
+        let mut backoff = RedialBackoff::new();
+        let start = Instant::now();
+        let mut expected = REDIAL_BACKOFF_MIN;
+        for _ in 0..8 {
+            backoff.failed(start);
+            assert!(backoff.ready(start + expected).is_ok());
+            assert!(
+                backoff
+                    .ready(start + expected - Duration::from_millis(1))
+                    .is_err()
+            );
+            expected = (expected * 2).min(REDIAL_BACKOFF_MAX);
+        }
+        assert_eq!(expected, REDIAL_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn success_clears_the_window_and_restarts_the_delay() {
+        let mut backoff = RedialBackoff::new();
+        let start = Instant::now();
+        backoff.failed(start);
+        backoff.failed(start);
+        backoff.succeeded();
+        assert!(backoff.ready(start).is_ok(), "no window after a success");
+        backoff.failed(start);
+        assert!(
+            backoff.ready(start + REDIAL_BACKOFF_MIN).is_ok(),
+            "the next failure starts from the minimum again"
+        );
     }
 }

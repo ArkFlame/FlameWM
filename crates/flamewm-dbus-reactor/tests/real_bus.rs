@@ -132,7 +132,7 @@ fn poll_pumps(pumps: &[&BusPump]) -> Vec<bool> {
     let watches: Vec<(BorrowedRawFd, PollFlags)> = pumps
         .iter()
         .map(|pump| {
-            let watch = pump.watch();
+            let watch = pump.watch().expect("a live pump has a watch");
             let mut events = PollFlags::empty();
             if watch.events.contains(FdEvents::READABLE) {
                 events |= PollFlags::IN;
@@ -339,7 +339,40 @@ fn outgoing_flush_is_bounded_when_private_bus_is_stalled() {
         started.elapsed() < Duration::from_secs(5),
         "flush exceeded its bound"
     );
+    // The read/write pass cannot push the stalled bytes out either, so the backpressure flag is set.
+    pump.on_ready(|_| MessageDisposition::Unhandled)
+        .expect("bus remains connected");
+    assert!(
+        pump.outbound_blocked(),
+        "a stalled bus leaves outbound bytes queued, which publishers must see"
+    );
     // Daemon::drop kills and reaps this private process, including while stopped.
+}
+
+/// A watch is an error once the bus has closed the connection, and the quiet fallback never reports
+/// readiness: the descriptor libdbus released must not be polled again.
+#[test]
+fn watch_errors_and_goes_quiet_once_the_bus_closes_the_connection() {
+    let mut daemon = Daemon::start();
+    let pump = BusPump::connect_address(&daemon.address).expect("connects");
+    let live = pump.watch().expect("a live connection has a watch");
+    daemon.kill();
+    for _ in 0..ROUNDS {
+        if !pump.is_connected() {
+            break;
+        }
+        // Blocks until the closed socket reports readiness, so each round observes the hangup.
+        let _ = pump.wait_ready(POLL_TIMEOUT);
+    }
+    assert!(!pump.is_connected(), "libdbus reports the closed bus");
+    assert!(pump.watch().is_err(), "a closed connection has no watch");
+    let quiet = pump.watch_or_quiet();
+    assert_eq!(quiet.events, FdEvents::READABLE);
+    assert_ne!(
+        quiet.fd, live.fd,
+        "the closed descriptor is never handed out"
+    );
+    assert_eq!(quiet.generation, 0, "the quiet fd belongs to no pump");
 }
 
 fn request_name(pump: &BusPump, name: &str, flags: u32) -> u32 {

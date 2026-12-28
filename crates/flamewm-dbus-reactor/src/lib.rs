@@ -23,6 +23,9 @@ use flamewm_api::ports::FdEvents;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::dispatcher::MAX_DISPATCH_PER_TURN;
 
+mod notify;
+pub use notify::NotifyRequest;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusKind {
     Session,
@@ -138,6 +141,15 @@ pub enum MessageDisposition {
     Unhandled,
 }
 
+/// Outcome of a `RequestName` call made without queueing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameRequest {
+    /// This connection holds the name: it became the primary owner, or already was.
+    Owned,
+    /// Another connection holds the name (or the daemon refused it); carries the daemon's result code.
+    Taken(u32),
+}
+
 /// One libdbus connection whose I/O is driven by the engine's reactor.
 pub struct BusPump {
     // Shared with each live `MatchSubscription` so dropping the last subscription handle can
@@ -154,6 +166,14 @@ pub struct BusPump {
     watched: Cell<bool>,
     // Stamped on every watch this pump hands out (see `BusWatch::generation`).
     generation: u64,
+    // Quiet fd handed out by `watch_or_quiet` once the connection is gone. Never readable, so a
+    // closed connection cannot keep the reactor waking on a hangup it can no longer read.
+    quiet: DormantWatch,
+    // Whether libdbus still held outbound bytes after the last read/write pass of `on_ready`: the
+    // socket refused them, which means the bus is not reading this connection. Publishers consult it.
+    outbound_blocked: Cell<bool>,
+    // Set once `watch_or_quiet` has reported a lost watch, so a source that stays registered is logged once.
+    watch_lost_reported: Cell<bool>,
 }
 
 impl BusPump {
@@ -162,17 +182,20 @@ impl BusPump {
     /// Reactor threads that must stay responsive use [`PendingConnect`] instead. Steady-state I/O is
     /// nonblocking and externally driven.
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
-        open_channel(kind).map(Self::adopt)
+        open_channel(kind).and_then(Self::adopt)
     }
 
     /// Takes ownership of a connection opened by [`open_channel`] or handed over by [`PendingConnect`].
-    fn adopt(channel: Channel) -> Self {
-        Self {
+    fn adopt(channel: Channel) -> FlameResult<Self> {
+        Ok(Self {
             channel: Rc::new(channel),
             calls: Rc::new(MatchCalls::default()),
             watched: Cell::new(false),
             generation: PUMP_GENERATION.fetch_add(1, Ordering::Relaxed),
-        }
+            quiet: DormantWatch::new()?,
+            outbound_blocked: Cell::new(false),
+            watch_lost_reported: Cell::new(false),
+        })
     }
 
     #[must_use]
@@ -187,18 +210,51 @@ impl BusPump {
         channel.register().map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
         ensure_watchable(&mut channel)?;
-        Ok(Self::adopt(channel))
+        Self::adopt(channel)
     }
 
     /// The fd and interest the reactor must poll. Handing it out marks this connection as
     /// fd-driven, which is what makes a later blocking call re-arm the reactor.
-    #[must_use]
-    pub fn watch(&self) -> BusWatch {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error once the bus has closed this connection. Its fd is then no longer ours to poll:
+    /// libdbus closes it and the number can be reused, so a stale watch would drive the wrong file.
+    /// [`Self::connect`] already proved the fd exists, so the underlying `Channel::watch` cannot reach
+    /// its unwrap on a live connection.
+    pub fn watch(&self) -> FlameResult<BusWatch> {
+        if !self.is_connected() {
+            return Err(FlameError::unavailable("D-Bus connection closed"));
+        }
         self.watched.set(true);
-        BusWatch {
+        Ok(BusWatch {
             generation: self.generation,
             ..watch_contract(self.channel.watch())
-        }
+        })
+    }
+
+    /// [`Self::watch`] for a caller that registers one fd for the connection's lifetime and cannot
+    /// propagate an error. A closed connection yields a quiet fd that never reports readiness, so the
+    /// reactor stays idle instead of spinning on a dead descriptor. Such a caller has no wake of its own
+    /// after the close: it must check [`Self::is_connected`] and reconnect, or it stays quiet.
+    #[must_use]
+    pub fn watch_or_quiet(&self) -> BusWatch {
+        self.watch().unwrap_or_else(|error| {
+            if !self.watch_lost_reported.replace(true) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm: D-Bus watch lost, its reactor source stays quiet: {error}"
+                );
+            }
+            self.quiet.watch(None)
+        })
+    }
+
+    /// Whether libdbus still held outbound bytes after the last read/write pass, meaning the socket
+    /// refused them. A publisher that sees `true` should stop queuing broadcasts: the bus is not reading
+    /// this connection, and every queued message is charged to it until it is read.
+    #[must_use]
+    pub fn outbound_blocked(&self) -> bool {
+        self.outbound_blocked.get()
     }
 
     /// Nonblocking read/write + bounded raw message drain. The raw-visit budget is a hard CPU bound;
@@ -207,9 +263,16 @@ impl BusPump {
         &self,
         mut handler: impl FnMut(&Message) -> MessageDisposition,
     ) -> FlameResult<usize> {
+        // A closed connection has no fd to drive any more. Reporting it here, before any libdbus I/O,
+        // is what tells a quiet-fd client to drop its registration and re-dial.
+        if !self.is_connected() {
+            return Err(FlameError::unavailable("D-Bus connection closed"));
+        }
         self.channel
             .read_write(Some(Duration::ZERO))
             .map_err(|()| FlameError::unavailable("D-Bus connection read/write failed"))?;
+        self.outbound_blocked
+            .set(self.channel.has_messages_to_send());
 
         let mut visited = 0;
         while visited < MAX_DISPATCH_PER_TURN {
@@ -393,6 +456,22 @@ impl BusPump {
 
     /// [`Self::own_name`] with a caller-chosen bound on the blocking round trip.
     pub fn own_name_within(&self, name: &str, timeout: Duration) -> FlameResult<()> {
+        match self.request_name_within(name, timeout)? {
+            NameRequest::Owned => Ok(()),
+            NameRequest::Taken(result) => Err(FlameError::unavailable(format!(
+                "D-Bus name {name} unavailable (result {result})"
+            ))),
+        }
+    }
+
+    /// Asks for a well-known name without queueing, with the default bound. Unlike
+    /// [`Self::own_name`], a name another connection holds is a value, not an error.
+    pub fn request_name(&self, name: &str) -> FlameResult<NameRequest> {
+        self.request_name_within(name, NAME_CALL_TIMEOUT)
+    }
+
+    /// [`Self::request_name`] with a caller-chosen bound on the blocking round trip.
+    pub fn request_name_within(&self, name: &str, timeout: Duration) -> FlameResult<NameRequest> {
         let call = Message::new_method_call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -407,12 +486,29 @@ impl BusPump {
         let result: u32 = reply.read1().map_err(|error| {
             FlameError::unavailable(format!("D-Bus name request reply invalid: {error}"))
         })?;
-        if result != 1 {
-            return Err(FlameError::unavailable(format!(
-                "D-Bus name {name} unavailable (result {result})"
-            )));
-        }
-        Ok(())
+        // 1 = primary owner; 4 = this connection already owns the name. Both mean we hold it.
+        Ok(if matches!(result, 1 | 4) {
+            NameRequest::Owned
+        } else {
+            NameRequest::Taken(result)
+        })
+    }
+
+    /// Gives a well-known name back to the bus (`ReleaseName`), with the default bound. The daemon's
+    /// reply code (released, unknown, not owner) is not an error here: the caller only needs the name
+    /// free for the next claim.
+    pub fn release_name(&self, name: &str) -> FlameResult<()> {
+        let call = Message::new_method_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReleaseName",
+        )
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+        .append1(name.to_owned());
+        self.call(call, NAME_CALL_TIMEOUT)
+            .map(|_| ())
+            .map_err(|error| FlameError::unavailable(format!("D-Bus name release failed: {error}")))
     }
 
     /// Requests registration of `rule` with the bus (`AddMatch`) and returns the owning
@@ -504,13 +600,38 @@ impl PendingConnect {
     /// The finished connection, or `None` while the worker still runs. Never blocks.
     #[must_use]
     pub fn take(&self) -> Option<FlameResult<BusPump>> {
-        match self.result.try_recv() {
-            Ok(opened) => Some(opened.map(BusPump::adopt)),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(FlameError::unavailable(
-                "D-Bus connect thread ended without a result",
-            ))),
-        }
+        receive(&self.result, Duration::ZERO).map(|opened| opened.and_then(BusPump::adopt))
+    }
+
+    /// Waits up to `timeout` for the finished connection, then returns `None` if the worker is still
+    /// running. A `None` keeps the result queued: a later `take` or `wait_for` still adopts it, so a
+    /// late connection is never dropped. The stall on the caller is at most `timeout`.
+    #[must_use]
+    pub fn wait_for(&self, timeout: Duration) -> Option<FlameResult<BusPump>> {
+        receive(&self.result, timeout).map(|opened| opened.and_then(BusPump::adopt))
+    }
+}
+
+/// Reads a worker's result from `result`, waiting at most `wait` (zero means no wait). `None` means
+/// the worker has not finished, and the value stays queued for the next read. A worker that ended
+/// without sending a result is an error, so the caller never waits on it forever.
+fn receive<T>(result: &mpsc::Receiver<FlameResult<T>>, wait: Duration) -> Option<FlameResult<T>> {
+    let received = if wait.is_zero() {
+        result
+            .try_recv()
+            .map_err(|error| error == mpsc::TryRecvError::Disconnected)
+    } else {
+        result
+            .recv_timeout(wait)
+            .map_err(|error| error == mpsc::RecvTimeoutError::Disconnected)
+    };
+    match received {
+        Ok(opened) => Some(opened),
+        // Still running: the sender is alive and the value has not arrived.
+        Err(false) => None,
+        Err(true) => Some(Err(FlameError::unavailable(
+            "D-Bus connect thread ended without a result",
+        ))),
     }
 }
 
@@ -775,17 +896,20 @@ impl DormantWatch {
         Ok(Self { _peer: peer, fd })
     }
 
-    /// The pump's own watch when the bus is connected, otherwise the dormant fd.
+    /// The pump's own watch when the bus is connected, otherwise the dormant fd. A pump the bus has
+    /// closed also yields the dormant fd, so the reactor never polls a descriptor libdbus has released.
     #[must_use]
     pub fn watch(&self, pump: Option<&BusPump>) -> BusWatch {
-        pump.map_or_else(
-            || BusWatch {
-                fd: self.fd.as_raw_fd(),
-                events: FdEvents::READABLE,
-                generation: 0,
-            },
-            BusPump::watch,
-        )
+        pump.and_then(|pump| pump.watch().ok())
+            .unwrap_or_else(|| self.quiet_watch())
+    }
+
+    fn quiet_watch(&self) -> BusWatch {
+        BusWatch {
+            fd: self.fd.as_raw_fd(),
+            events: FdEvents::READABLE,
+            generation: 0,
+        }
     }
 }
 
@@ -800,6 +924,46 @@ mod tests {
         let missing = std::env::temp_dir().join("flamewm-no-such-bus-socket");
         let address = format!("unix:path={}", missing.display());
         assert!(BusPump::connect_address(&address).is_err());
+    }
+
+    /// A bounded wait on a worker that has not finished returns `None` at once, and the result the
+    /// worker sends later is still delivered: a late connection is attached, never lost.
+    #[test]
+    fn bounded_wait_keeps_a_late_result_queued() {
+        let (sender, result) = mpsc::sync_channel::<FlameResult<u32>>(1);
+        assert!(receive(&result, Duration::ZERO).is_none());
+        assert!(receive(&result, Duration::from_millis(5)).is_none());
+        assert!(sender.send(Ok(7)).is_ok());
+        assert!(matches!(
+            receive(&result, Duration::from_millis(5)),
+            Some(Ok(7))
+        ));
+        // Delivered once: a further read finds nothing queued and the sender still alive.
+        assert!(receive(&result, Duration::ZERO).is_none());
+    }
+
+    /// A worker that ends without sending is reported as an error on the bounded path too, so a
+    /// caller never waits out its bound for a result that cannot arrive.
+    #[test]
+    fn bounded_wait_reports_a_worker_that_ended_without_a_result() {
+        let (sender, result) = mpsc::sync_channel::<FlameResult<u32>>(1);
+        drop(sender);
+        assert!(matches!(
+            receive(&result, Duration::from_secs(5)),
+            Some(Err(_))
+        ));
+        assert!(matches!(receive(&result, Duration::ZERO), Some(Err(_))));
+    }
+
+    /// An error from the worker is passed through the bounded wait unchanged.
+    #[test]
+    fn bounded_wait_passes_a_worker_error_through() {
+        let (sender, result) = mpsc::sync_channel::<FlameResult<u32>>(1);
+        assert!(sender.send(Err(FlameError::unavailable("refused"))).is_ok());
+        assert!(matches!(
+            receive(&result, Duration::from_millis(5)),
+            Some(Err(_))
+        ));
     }
 
     #[test]

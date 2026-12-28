@@ -300,7 +300,11 @@ fn refresh_bus_entry(handle: &calloop::LoopHandle<'static, ()>, entry: &mut BusF
         Err(error) => {
             // Report the first failure only; a persistent one retries each turn without logging.
             if entry.registered.take().is_some() {
-                eprintln!("flamewm-reactor: bus fd re-registration failed: {error}");
+                // A full disk or closed stderr must not panic the reactor (panic = abort).
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("flamewm-reactor: bus fd re-registration failed: {error}\n"),
+                );
             }
         }
     }
@@ -909,9 +913,13 @@ fn timer_trace_enabled() -> bool {
 fn trace_log(args: std::fmt::Arguments<'_>) {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     let origin = *ORIGIN.get_or_init(Instant::now);
-    eprintln!(
-        "[flamewm-timer +{:.3}ms] {args}",
-        origin.elapsed().as_secs_f64() * 1000.0
+    // Trace output is best effort: a closed or full stderr must not panic (panic = abort).
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "[flamewm-timer +{:.3}ms] {args}\n",
+            origin.elapsed().as_secs_f64() * 1000.0
+        ),
     );
 }
 

@@ -497,7 +497,7 @@ impl NetworkManagerProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     #[must_use]

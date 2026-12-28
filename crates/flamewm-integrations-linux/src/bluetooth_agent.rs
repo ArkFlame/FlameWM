@@ -779,7 +779,7 @@ impl BluetoothAgent {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     /// Changes how long an unanswered prompt waits before it is rejected.

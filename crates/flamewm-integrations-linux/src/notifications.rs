@@ -645,7 +645,7 @@ impl NotificationProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     /// Hands out the image decode wake's read end, once. The shell registers it with the reactor,

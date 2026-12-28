@@ -828,7 +828,7 @@ impl PolkitAgent {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     /// Dispatches incoming calls on `AGENT_PATH` into the session state and prompt queue.

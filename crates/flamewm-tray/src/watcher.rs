@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use flamewm_api::FlameResult;
 use flamewm_dbus_reactor::{
     ArgType, BusKind, BusPump, BusWatch, Iter, MatchCallOutcome, MatchSubscription, Message,
-    MessageDisposition, MessageItem, MessageItemArray, MessageType, Signature,
+    MessageDisposition, MessageItem, MessageItemArray, MessageType, NameRequest, Signature,
 };
 
 use crate::icon_cache::{IconCache, IconCacheKey};
@@ -65,6 +65,9 @@ const THEME_UNCACHED_TTL: Duration = Duration::from_secs(1);
 /// How long a request to an item may go unanswered before it is treated as failed. A hung
 /// application then cannot hold its layout or refresh slot forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the watcher-name re-claim, which runs on the reactor thread after a drain. A busy bus
+/// fails the claim at this bound; the takeover is then retried on the next drain.
+const TAKEOVER_NAME_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// `org.kde.StatusNotifierItem` methods the tray forwards on user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +208,21 @@ struct WatcherState {
     theme_icons: ThemeIconCache,
     /// Rate limit for diagnostics about rejected registrations.
     rejections: RejectLog,
+    /// True while another connection holds the watcher name. This process is then a host of that
+    /// watcher, as Plasma's tray is when its session already has a watcher: it lists and follows
+    /// the items the holder announces, and it sends no watcher signals of its own.
+    foreign: bool,
+    /// This process's host name, registered with the foreign watcher again on each join.
+    host: String,
+    /// Unique bus name of the foreign watcher, learned from `GetNameOwner`. Its signals are trusted
+    /// only from this sender. `None` until the lookup is answered, and again after the holder leaves.
+    foreign_owner: Option<String>,
+    /// Serial of the `GetNameOwner` call that learns `foreign_owner`.
+    foreign_owner_serial: Option<u32>,
+    /// Serial of the `Get(RegisteredStatusNotifierItems)` call that lists the foreign items.
+    foreign_items_serial: Option<u32>,
+    /// Set when the foreign holder left the bus. The next drain tries to claim the name.
+    takeover: bool,
 }
 
 /// Admits at most one rejection diagnostic per `INTERVAL`. The rest are counted, and the count is
@@ -284,8 +302,8 @@ pub struct TrayWatcher {
 }
 
 impl TrayWatcher {
-    /// Claims the watcher name and registers this process as a host. Fails if another watcher
-    /// already owns the name.
+    /// Claims the watcher name and registers this process as a host. When another watcher already
+    /// owns the name, this process joins it as a host instead and shows its items.
     pub fn connect() -> FlameResult<Self> {
         Self::from_pump(BusPump::connect(BusKind::Session)?)
     }
@@ -294,29 +312,60 @@ impl TrayWatcher {
     /// reconnect opens the connection on a worker thread; the two name requests are the only
     /// round trips awaited here. The signal rules are queued, and `on_ready` checks their replies.
     pub fn from_pump(pump: BusPump) -> FlameResult<Self> {
-        pump.own_name(WATCHER_NAME)?;
         let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
-        pump.own_name(&host)?;
-        let mut state = WatcherState::default();
+        match Self::claim(&pump, &host) {
+            Ok((state, matches)) => Ok(Self {
+                pump,
+                state,
+                matches,
+            }),
+            Err(error) => {
+                // Give back what this connection claimed before it closes. The bus frees the names
+                // of a closed connection too, but only after it reads the hang-up. A replacement that
+                // claims at once could then find the watcher name still held and join it as a host.
+                let _ = pump.release_name(WATCHER_NAME);
+                let _ = pump.release_name(&host);
+                Err(error)
+            }
+        }
+    }
+
+    /// The name claims and signal rules of [`TrayWatcher::from_pump`]. The caller keeps the
+    /// connection, so it can release the claims when this fails.
+    fn claim(pump: &BusPump, host: &str) -> FlameResult<(WatcherState, Vec<MatchSubscription>)> {
+        // Another connection holding the name is not an error: the tray then joins that watcher
+        // as a host, so items still appear (see `WatcherState::join_foreign_watcher`).
+        let owns_watcher = matches!(pump.request_name(WATCHER_NAME)?, NameRequest::Owned);
+        pump.own_name(host)?;
+        let mut state = WatcherState {
+            host: host.to_owned(),
+            ..WatcherState::default()
+        };
         // The host name is ours, so this cannot exceed capacity on an empty registry.
-        let _ = state.registry.add_host(&host);
-        let matches = [
+        let _ = state.registry.add_host(host);
+        let mut rules = vec![
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
             "type='signal',interface='org.kde.StatusNotifierItem'",
-        ]
-        .into_iter()
-        .map(|rule| pump.add_match(rule))
-        .collect::<FlameResult<Vec<_>>>()?;
-        Ok(Self {
-            pump,
-            state,
-            matches,
-        })
+        ];
+        if !owns_watcher {
+            rules.push("type='signal',interface='org.kde.StatusNotifierWatcher'");
+        }
+        let matches = rules
+            .into_iter()
+            .map(|rule| pump.add_match(rule))
+            .collect::<FlameResult<Vec<_>>>()?;
+        if !owns_watcher {
+            state.join_foreign_watcher(pump)?;
+            eprintln!(
+                "flamewm-tray: StatusNotifier watcher name is held by another process; showing its items as a host"
+            );
+        }
+        Ok((state, matches))
     }
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        self.pump.watch()
+        self.pump.watch_or_quiet()
     }
 
     /// Drains pending bus traffic. Returns the number of messages visited.
@@ -327,6 +376,7 @@ impl TrayWatcher {
             matches,
         } = self;
         let visited = pump.on_ready(|message| state.handle(pump, message));
+        state.take_over_if_vacant(pump);
         state.expire_pending(pump, Instant::now());
         // Sent once per item after the whole drain, even when the drain itself reported an error.
         state.flush_dirty(pump);
@@ -348,6 +398,15 @@ impl TrayWatcher {
         let Self { pump, state, .. } = self;
         state.expire_pending(pump, Instant::now());
         state.flush_dirty(pump);
+    }
+
+    /// Gives up the watcher and host names this connection claimed. A replacement connection calls
+    /// it on the old watcher before its own claim: while the old connection still holds the watcher
+    /// name, the new claim is refused and the replacement joins the dead watcher as a host.
+    pub fn release_names(&self) -> FlameResult<()> {
+        let watcher = self.pump.release_name(WATCHER_NAME);
+        let host = self.pump.release_name(&self.state.host);
+        watcher.and(host)
     }
 
     /// Current items in key order with their reduced properties.
@@ -430,6 +489,72 @@ impl TrayWatcher {
                 .append2(x, y);
         self.pump.send(call).map(|_| ())
     }
+
+    /// Forwards one wheel step as `Scroll(delta, "vertical")`. `delta` is `-1` for a step up and
+    /// `1` for a step down, the freedesktop convention where positive means down or right.
+    pub fn scroll(&self, key: &ItemKey, delta: i32) -> FlameResult<()> {
+        let call = Message::new_method_call(key.service(), key.path(), ITEM_INTERFACE, "Scroll")
+            .map_err(|error| {
+                flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
+            })?
+            .append2(delta, "vertical".to_owned());
+        self.pump.send(call).map(|_| ())
+    }
+}
+
+/// What a foreign watcher's signal asks this tray to do with one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForeignChange {
+    Added(ItemKey),
+    Removed(ItemKey),
+}
+
+/// Reads a `StatusNotifierWatcher` item signal (`StatusNotifierItemRegistered` or
+/// `StatusNotifierItemUnregistered`) into the registry change it announces. A malformed argument
+/// or another member yields `None`.
+fn foreign_change(member: &str, argument: &str) -> Option<ForeignChange> {
+    let key = parse_registration(argument, None).ok()?;
+    match member {
+        "StatusNotifierItemRegistered" => Some(ForeignChange::Added(key)),
+        "StatusNotifierItemUnregistered" => Some(ForeignChange::Removed(key)),
+        _ => None,
+    }
+}
+
+/// Registers one item a foreign watcher announced or listed, owned by its service name so that
+/// the item's `NameOwnerChanged` removes it like an item registered here. Returns `true` when the
+/// item is new, so the caller refreshes its props.
+fn adopt_foreign_item(registry: &mut Registry, key: &ItemKey) -> bool {
+    registry.register_item_from(key.clone(), key.service()) == Ok(Registration::Added)
+}
+
+/// Adopts every well-formed item a foreign watcher listed and returns the keys that were new.
+/// Malformed entries are skipped; a full registry stops adding.
+fn adopt_foreign_items(registry: &mut Registry, entries: &[String]) -> Vec<ItemKey> {
+    entries
+        .iter()
+        .filter_map(|entry| parse_registration(entry, None).ok())
+        .filter(|key| adopt_foreign_item(registry, key))
+        .collect()
+}
+
+/// The item strings of a `RegisteredStatusNotifierItems` reply (`as`, possibly inside a variant).
+/// Any other shape yields an empty list.
+fn foreign_registered_items(message: &Message) -> Vec<String> {
+    let items = message.get_items();
+    let [item] = items.as_slice() else {
+        return Vec::new();
+    };
+    match unwrap_variant(item) {
+        MessageItem::Array(array) => array
+            .iter()
+            .filter_map(|entry| match entry {
+                MessageItem::Str(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl WatcherState {
@@ -499,7 +624,7 @@ impl WatcherState {
         let registrant = sender.as_deref().unwrap_or_default();
         match self.registry.register_item_from(key.clone(), registrant) {
             Ok(Registration::Added) => {
-                emit(
+                self.announce(
                     pump,
                     "StatusNotifierItemRegistered",
                     Some(&key.registry_string()),
@@ -549,7 +674,7 @@ impl WatcherState {
             return MessageDisposition::Unhandled;
         };
         match self.registry.add_host(&argument) {
-            Ok(Registration::Added) => emit(pump, "StatusNotifierHostRegistered", None),
+            Ok(Registration::Added) => self.announce(pump, "StatusNotifierHostRegistered", None),
             Ok(Registration::Known) => {}
             Err(_) => {
                 self.log_rejection(|| {
@@ -567,6 +692,21 @@ impl WatcherState {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
+        // Joins a foreign watcher. These calls are not `Pending` requests: a late or missing answer
+        // only leaves the foreign item list short, and the watcher's own signals still arrive.
+        if self.foreign_owner_serial == Some(serial) {
+            self.foreign_owner_serial = None;
+            self.foreign_owner = single_string(message);
+            return;
+        }
+        if self.foreign_items_serial == Some(serial) {
+            self.foreign_items_serial = None;
+            let entries = foreign_registered_items(message);
+            for key in adopt_foreign_items(&mut self.registry, &entries) {
+                self.refresh_registered(pump, &key);
+            }
+            return;
+        }
         self.sent_at.remove(&serial);
         match self.pending.remove(&serial) {
             Some(Pending::Props(key, refresh)) => {
@@ -744,7 +884,7 @@ impl WatcherState {
     /// Removes an item the bus cannot keep, and reports it unregistered like any other removal.
     fn forget_item(&mut self, pump: &BusPump, key: &ItemKey) {
         if self.registry.remove_item(key) {
-            emit(
+            self.announce(
                 pump,
                 "StatusNotifierItemUnregistered",
                 Some(&key.registry_string()),
@@ -767,11 +907,103 @@ impl WatcherState {
         self.prune_icons();
     }
 
+    /// Emits a watcher signal only when this process owns the watcher. A host of a foreign
+    /// watcher must not claim that the watcher's registry changed.
+    fn announce(&self, pump: &BusPump, member: &str, argument: Option<&str>) {
+        if !self.foreign {
+            emit(pump, member, argument);
+        }
+    }
+
+    /// Joins a watcher another process holds: registers this host with it, learns its unique
+    /// name, and lists the items it tracks. The two replies arrive through `method_return`, and
+    /// the holder's own signals keep the list current after that.
+    fn join_foreign_watcher(&mut self, pump: &BusPump) -> FlameResult<()> {
+        self.foreign = true;
+        let register = Message::new_method_call(
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_INTERFACE,
+            "RegisterStatusNotifierHost",
+        )
+        .map_err(|error| {
+            flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
+        })?
+        .append1(self.host.clone());
+        pump.send(register)?;
+        let owner =
+            Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetNameOwner")
+                .map_err(|error| {
+                    flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
+                })?
+                .append1(WATCHER_NAME.to_owned());
+        self.foreign_owner_serial = Some(pump.send(owner)?);
+        let items =
+            Message::new_method_call(WATCHER_NAME, WATCHER_PATH, PROPERTIES_INTERFACE, "Get")
+                .map_err(|error| {
+                    flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
+                })?
+                .append2(
+                    WATCHER_INTERFACE.to_owned(),
+                    "RegisteredStatusNotifierItems".to_owned(),
+                );
+        self.foreign_items_serial = Some(pump.send(items)?);
+        Ok(())
+    }
+
+    /// Claims the watcher name again once its foreign holder has left. If a new process took the
+    /// name first, this host joins that one instead. A failed call or join is retried on the next
+    /// drain: until a new owner is learned, the host's item signals are ignored, so it must not
+    /// stay joined to a holder that has already left.
+    fn take_over_if_vacant(&mut self, pump: &BusPump) {
+        if !self.takeover {
+            return;
+        }
+        self.takeover = false;
+        match pump.request_name_within(WATCHER_NAME, TAKEOVER_NAME_TIMEOUT) {
+            Ok(NameRequest::Owned) => {
+                self.foreign = false;
+                self.foreign_owner = None;
+                self.foreign_owner_serial = None;
+                self.foreign_items_serial = None;
+                eprintln!(
+                    "flamewm-tray: StatusNotifier watcher name is free again; this tray serves it"
+                );
+            }
+            Ok(NameRequest::Taken(_)) => {
+                if self.join_foreign_watcher(pump).is_err() {
+                    self.takeover = true;
+                }
+            }
+            Err(_) => self.takeover = true,
+        }
+    }
+
     fn signal(&mut self, pump: &BusPump, message: &Message) -> MessageDisposition {
         let interface = message.interface();
         let member = message.member();
         if is_daemon_name_owner_change(message) {
             self.name_owner_changed(pump, message);
+            return MessageDisposition::Handled;
+        }
+        // While another process holds the watcher, its item signals are the registry changes to
+        // follow. Only signals from the recorded holder count: any client can send a signal.
+        if self.foreign
+            && interface.as_deref() == Some(WATCHER_INTERFACE)
+            && self.foreign_owner.is_some()
+            && message.sender().as_deref() == self.foreign_owner.as_deref()
+        {
+            if let Some(argument) = single_string(message) {
+                match foreign_change(member.as_deref().unwrap_or_default(), &argument) {
+                    Some(ForeignChange::Added(key)) => {
+                        if adopt_foreign_item(&mut self.registry, &key) {
+                            self.refresh_registered(pump, &key);
+                        }
+                    }
+                    Some(ForeignChange::Removed(key)) => self.forget_item(pump, &key),
+                    None => {}
+                }
+            }
             return MessageDisposition::Handled;
         }
         if interface.as_deref() == Some(ITEM_INTERFACE)
@@ -801,6 +1033,15 @@ impl WatcherState {
         if !new_owner.is_empty() {
             return;
         }
+        // The holder of a foreign watcher left: its items stay listed until the item itself or
+        // its own signals say otherwise, and this host tries to claim the name on the next drain.
+        if self.foreign
+            && (name.as_str() == WATCHER_NAME
+                || self.foreign_owner.as_deref() == Some(name.as_str()))
+        {
+            self.foreign_owner = None;
+            self.takeover = true;
+        }
         // The bus broadcasts every name change, and nearly all are unrelated clients. Only a
         // removal has state to drop, so anything else stops before the per-item sweep.
         let gone = self.registry.remove_for_name(name);
@@ -809,14 +1050,14 @@ impl WatcherState {
             return;
         }
         for key in &gone {
-            emit(
+            self.announce(
                 pump,
                 "StatusNotifierItemUnregistered",
                 Some(&key.registry_string()),
             );
         }
         if host_gone {
-            emit(pump, "StatusNotifierHostUnregistered", None);
+            self.announce(pump, "StatusNotifierHostUnregistered", None);
         }
         self.drop_stale_state();
     }
@@ -2489,5 +2730,75 @@ mod tests {
         assert!(!strictly_within(dir, PathBuf::new()));
         assert!(!strictly_within(dir, PathBuf::from("share")));
         assert!(strictly_within(dir, PathBuf::from("/usr/share")));
+    }
+}
+
+#[cfg(test)]
+mod foreign_watcher_tests {
+    use super::*;
+    use crate::registry::MAX_ITEMS_PER_SENDER;
+
+    fn item(service: &str, path: &str) -> ItemKey {
+        ItemKey::new(service, path).expect("item key")
+    }
+
+    #[test]
+    fn foreign_signals_map_to_adds_and_removals_of_the_same_item() {
+        let key = item(":1.7", "/StatusNotifierItem");
+        let argument = key.registry_string();
+        assert_eq!(
+            foreign_change("StatusNotifierItemRegistered", &argument),
+            Some(ForeignChange::Added(key.clone()))
+        );
+        assert_eq!(
+            foreign_change("StatusNotifierItemUnregistered", &argument),
+            Some(ForeignChange::Removed(key))
+        );
+    }
+
+    #[test]
+    fn foreign_signals_ignore_other_members_and_empty_arguments() {
+        let key = item(":1.7", "/StatusNotifierItem");
+        assert_eq!(
+            foreign_change("StatusNotifierHostRegistered", &key.registry_string()),
+            None
+        );
+        assert_eq!(foreign_change("StatusNotifierItemRegistered", ""), None);
+    }
+
+    #[test]
+    fn adopting_listed_items_skips_duplicates_and_malformed_entries() {
+        let first = item(":1.1", "/StatusNotifierItem");
+        let second = item(":1.2", "/StatusNotifierItem");
+        let entries = vec![
+            first.registry_string(),
+            first.registry_string(),
+            String::new(),
+            second.registry_string(),
+        ];
+        let mut registry = Registry::default();
+        let added = adopt_foreign_items(&mut registry, &entries);
+        assert_eq!(added, vec![first.clone(), second.clone()]);
+        // A second listing adds nothing new: the items are already known.
+        assert!(adopt_foreign_items(&mut registry, &entries).is_empty());
+    }
+
+    #[test]
+    fn adopting_listed_items_stops_at_the_per_sender_budget() {
+        let entries: Vec<String> = (0..MAX_ITEMS_PER_SENDER + 1)
+            .map(|index| item(":1.9", &format!("/Item{index}")).registry_string())
+            .collect();
+        let mut registry = Registry::default();
+        let added = adopt_foreign_items(&mut registry, &entries);
+        assert_eq!(added.len(), MAX_ITEMS_PER_SENDER);
+    }
+
+    #[test]
+    fn adopted_items_are_removed_with_their_service_name() {
+        let key = item(":1.3", "/StatusNotifierItem");
+        let mut registry = Registry::default();
+        assert!(adopt_foreign_item(&mut registry, &key));
+        let gone = registry.remove_for_name(":1.3");
+        assert_eq!(gone, vec![key]);
     }
 }

@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::ptr;
@@ -197,7 +197,7 @@ pub struct ChildPipe {
 /// still unreaped before it calls [`KillHandle::kill`].
 #[derive(Debug)]
 pub enum KillHandle {
-    /// SIGKILL to a child process.
+    /// SIGKILL to a child process and the process group it leads.
     Process(u32),
     /// Shuts down both directions of a socket. The helper sees end of input, and the pipe reads end
     /// of file on its next readiness event.
@@ -222,6 +222,7 @@ impl KillHandle {
 
 impl ChildPipe {
     /// Spawns `command` with piped stdin and stdout. Stdout is nonblocking for reactor reads.
+    /// The child leads a new process group, so [`kill`](Self::kill) also stops the helpers it started.
     ///
     /// # Errors
     /// Returns the spawn error, or an error when the pipes cannot be set up.
@@ -229,6 +230,7 @@ impl ChildPipe {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .process_group(0)
             .spawn()?;
         let setup = (|| -> io::Result<(ChildStdin, ChildStdout)> {
             let stdin = child
@@ -250,7 +252,7 @@ impl ChildPipe {
             Ok(pipes) => pipes,
             Err(error) => {
                 // A dropped `Child` neither kills nor reaps, so release the spawned child here.
-                let _ = child.kill();
+                let _ = kill_group_or_child(&mut child);
                 let _ = detach_reaper(child, REAPER_GRACE);
                 return Err(error);
             }
@@ -419,14 +421,15 @@ impl ChildPipe {
         })
     }
 
-    /// Kills the child if it is still running, or shuts the socket down both ways.
+    /// Kills the child's process group while the child is still running, or shuts the socket down
+    /// both ways.
     ///
     /// # Errors
     /// Returns the kill error.
     pub fn kill(&mut self) -> io::Result<()> {
         match &mut self.transport {
             Transport::Process { state, .. } => match state {
-                ProcessState::Running { child, .. } => child.kill(),
+                ProcessState::Running { child, .. } => kill_group_or_child(child),
                 ProcessState::Reaped { .. } | ProcessState::Detached { .. } => Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "child already released",
@@ -461,9 +464,10 @@ impl ChildPipe {
         }
     }
 
-    /// Sends SIGKILL to `pid`. For a timer that holds no pipe. The caller must pass the pid of a
-    /// child it has not reaped, and must check that the child is still pending before calling.
-    /// Pid 0 names the caller's own process group and is refused.
+    /// Sends SIGKILL to the process group `pid` leads, or to `pid` alone when it leads none. For a
+    /// timer that holds no pipe. The caller must pass the pid of a child it has not reaped, and must
+    /// check that the child is still pending before calling. Pid 0 names the caller's own process
+    /// group and is refused.
     ///
     /// # Errors
     /// Returns `InvalidInput` for pid 0 or a pid that does not fit a process id, or the kill error.
@@ -478,7 +482,9 @@ impl ChildPipe {
             .ok()
             .and_then(rustix::process::Pid::from_raw)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
-        rustix::process::kill_process(raw, rustix::process::Signal::KILL).map_err(io::Error::from)
+        rustix::process::kill_process_group(raw, rustix::process::Signal::KILL)
+            .or_else(|_| rustix::process::kill_process(raw, rustix::process::Signal::KILL))
+            .map_err(io::Error::from)
     }
 
     /// Closes stdin and waits for the child to exit, for at most [`REAP_LIMIT`]. It blocks the
@@ -737,6 +743,20 @@ fn detach_reaper(child: Child, grace: Duration) -> Reaper {
     }
 }
 
+/// SIGKILL to the process group the child leads, so the helpers it started die with it.
+/// [`ChildPipe::spawn`] makes each child its own group leader. When the group cannot be
+/// signalled, the child alone is killed. The child must not be reaped yet, so its pid still
+/// names this group.
+fn kill_group_or_child(child: &mut Child) -> io::Result<()> {
+    match rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    ) {
+        Ok(()) => Ok(()),
+        Err(_) => child.kill(),
+    }
+}
+
 fn reap_or_kill(mut child: Child, grace: Duration, pid_fd: Option<OwnedFd>) {
     let deadline = Instant::now() + grace;
     if let Some(fd) = pid_fd.as_ref() {
@@ -747,7 +767,7 @@ fn reap_or_kill(mut child: Child, grace: Duration, pid_fd: Option<OwnedFd>) {
                 return;
             }
             Ok(false) => {
-                let _ = child.kill();
+                let _ = kill_group_or_child(&mut child);
                 let _ = child.wait();
                 return;
             }
@@ -762,7 +782,7 @@ fn reap_or_kill(mut child: Child, grace: Duration, pid_fd: Option<OwnedFd>) {
             Ok(None) | Err(_) => break,
         }
     }
-    let _ = child.kill();
+    let _ = kill_group_or_child(&mut child);
     let _ = child.wait();
 }
 
@@ -1046,6 +1066,25 @@ mod tests {
     fn kill_pid_refuses_pid_zero_before_any_syscall() {
         let err = ChildPipe::kill_pid(0).expect_err("pid 0 must not reach kill(2)");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// `spawn` makes the child lead its own process group, which is what lets `kill` reach the
+    /// helpers it started. The child is unreaped here, so its `/proc` entry is still readable.
+    #[test]
+    fn spawned_child_leads_its_own_process_group() {
+        let mut pipe = ChildPipe::spawn(&mut sh("sleep 5")).expect("spawn");
+        let pid = pipe.pid();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read stat");
+        // After the parenthesised command name the fields are: state, parent pid, process group.
+        let after_name = stat.rsplit_once(')').expect("stat names the command").1;
+        let pgrp: u32 = after_name
+            .split_whitespace()
+            .nth(2)
+            .and_then(|field| field.parse().ok())
+            .expect("process group field");
+        assert_eq!(pgrp, pid, "the child must lead its own process group");
+        pipe.kill().expect("kill");
+        let _ = pipe.wait();
     }
 
     /// Accepts one connection, reads the two framing lines, echoes them back, then closes.

@@ -51,6 +51,7 @@ pub mod settings_groups;
 pub mod shell;
 pub mod shell_bootstrap;
 pub mod shortcuts;
+pub mod snapshot_gate;
 pub mod switcher;
 pub mod system;
 pub mod uri;
