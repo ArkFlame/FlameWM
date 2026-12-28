@@ -300,11 +300,14 @@ impl ChatStore {
 
     /// Deletes every message and the saved model choice. Durable on return.
     pub fn clear(&mut self) -> Result<(), AssistantError> {
+        // The session reset goes first: it is the step that can fail with nothing touched yet. Had the
+        // files been truncated before it, a failed reset would leave the in-memory window pointing at
+        // offsets that no longer exist, and the next append would corrupt the index.
+        self.set_session(SessionState::default())?;
         self.log.set_len(0)?;
         self.log.sync_all()?;
         self.index.set_len(0)?;
         self.index.sync_all()?;
-        self.set_session(SessionState::default())?;
         self.entries.clear();
         self.cache.clear();
         self.cache_bytes = 0;

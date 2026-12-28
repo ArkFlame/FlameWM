@@ -75,11 +75,15 @@ pub(crate) fn fallback_models() -> Vec<String> {
 
 /// `$XDG_STATE_HOME/flamewm/assistant`, falling back to `~/.local/state`.
 pub(crate) fn state_dir() -> Option<PathBuf> {
-    let home = env::home_dir()?;
-    let base = env::var_os("XDG_STATE_HOME")
+    // The XDG value is used alone when set, so a session that sets it but has no HOME still finds its
+    // state directory. HOME is needed only for the fallback.
+    let base = match env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".local/state"));
+    {
+        Some(base) => base,
+        None => env::home_dir()?.join(".local/state"),
+    };
     Some(base.join("flamewm").join("assistant"))
 }
 
