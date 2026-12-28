@@ -35,6 +35,7 @@ ui/
 @exec scripts/vm-gate.d/docker/guest/vmgate-guest-run
 @exec scripts/build-deb
 @exec scripts/check-xwayland-startup
+@exec scripts/check-mixed-scale
 @exec scripts/equalizer-audio-check.sh
 @exec scripts/wayland-support-visual
 @exec scripts/check-package-matrix

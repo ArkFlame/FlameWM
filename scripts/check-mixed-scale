@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Mixed-scale end-to-end check for the nested FlameWM compositor (winit backend, two outputs).
+#
+#   outer:  private Xvfb (display :57, inside a bwrap sandbox with its own /tmp, HOME, XDG_RUNTIME_DIR)
+#   nested: flamewm-wayland --winit, primary output at the settings scale, one debug virtual output
+#           (FLAMEWM_DEBUG_VIRTUAL_OUTPUTS) at a second scale, desktop + shell autostarted
+#   inner:  XWayland of the nested compositor (the X server the desktop and shell talk to)
+#
+# Scenarios:
+#   mixed    primary 125%, virtual 100%: _FLAMEWM_DEVICE_SCALE absent or 1000, per-output geometry,
+#            fullscreen above the dock, right-click menu at the pointer, then the primary scale is
+#            changed to 150% and the virtual output's windows must not move.
+#   uniform  primary 125%, virtual 125%: _FLAMEWM_DEVICE_SCALE must read 1250.
+#
+# Input (pointer, clicks) only ever goes to the private outer display. The user's :0 session, its
+# settings and its sockets are never opened: the sandbox hides them and HOME points at a tmpfs.
+#
+# Usage: scripts/check-mixed-scale [--dry-run] [--scenario mixed|uniform] [--out DIR]
+# Needs: bwrap Xvfb xwininfo xprop cc (and libX11/libXtst headers for scripts/xinject.c),
+#        make + tests/fullscreen-grid, dbus-run-session, setsid, and built flamewm-wayland,
+#        flamewm-desktop, flamewm-shell in $CARGO_TARGET_DIR/debug (or FLAMEWM_E2E_BIN_DIR).
+# Exit: 0 every check passed, 1 a check failed, 2 usage or missing prerequisite.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+OUTER_DISPLAY_NUM=57
+LOGICAL_W_PRIMARY=1536 # 1920 physical at 125% (winit window size below)
+PHYSICAL_W=1920
+PHYSICAL_H=1080
+VIRTUAL_LOGICAL_W=1280
+VIRTUAL_ORIGIN_X=1536 # the debug seam places the virtual output right of the primary's logical width
+
+usage() {
+    printf '%s\n' 'Usage: scripts/check-mixed-scale [--dry-run] [--scenario mixed|uniform] [--out DIR]' \
+        'Runs the nested two-output scale check in a sandbox; prints PASS/FAIL per check.'
+}
+
+DRY=0
+SCENARIO=all
+OUT=""
+while (( $# )); do
+    case "$1" in
+        --dry-run) DRY=1 ;;
+        --scenario) SCENARIO="${2:?--scenario needs a value}"; shift ;;
+        --out) OUT="${2:?--out needs a directory}"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --inside) break ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# ---------------------------------------------------------------------------------------------
+# Inside the sandbox: one scenario. Arguments: scenario out bindir xinject fsgrid primary virt
+# ---------------------------------------------------------------------------------------------
+if [[ "${1:-}" == --inside ]]; then
+    shift
+    SC=$1 OUT=$2 BINDIR=$3 XINJECT=$4 FSGRID=$5 PRIMARY=$6 VIRT=$7
+    D=":$OUTER_DISPLAY_NUM"
+    RESULTS="$OUT/results-$SC.txt"
+    : >"$RESULTS"
+    export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home/.config XDG_CACHE_HOME=/tmp/home/.cache \
+        XDG_RUNTIME_DIR=/tmp/run
+    mkdir -p "$HOME/.config/flamewm" "$XDG_CACHE_HOME" /tmp/.X11-unix "$XDG_RUNTIME_DIR"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    INNER=""
+    COMP_PID="" XV_PID="" FS_PID=""
+
+    cleanup() {
+        [[ -n "$FS_PID" ]] && kill "$FS_PID" 2>/dev/null || true
+        [[ -n "$COMP_PID" ]] && kill -TERM -- "-$COMP_PID" 2>/dev/null || true
+        [[ -n "$XV_PID" ]] && kill "$XV_PID" 2>/dev/null || true
+    }
+    trap cleanup EXIT
+
+    check() { # check NAME CONDITION-EXIT DETAIL
+        local name=$1 rc=$2 detail=$3
+        if (( rc == 0 )); then
+            printf 'PASS %s/%s: %s\n' "$SC" "$name" "$detail" | tee -a "$RESULTS"
+        else
+            printf 'FAIL %s/%s: %s\n' "$SC" "$name" "$detail" | tee -a "$RESULTS"
+            FAILS=$((FAILS + 1))
+        fi
+    }
+    FAILS=0
+
+    settle() { read -rt "$1" <> <(:) || true; } # one bounded settle, not a poll loop
+
+    write_settings() { printf 'scale.wayland-0=%s\n' "$1" >"$HOME/.config/flamewm/settings.toml"; }
+
+    # Root property _FLAMEWM_DEVICE_SCALE on the inner display, or "absent".
+    device_scale() {
+        local raw
+        raw="$(xprop -display "$INNER" -root _FLAMEWM_DEVICE_SCALE 2>/dev/null || true)"
+        if [[ "$raw" == *"not found"* || -z "$raw" ]]; then echo absent; return; fi
+        echo "${raw##*= }" | tr -d ' '
+    }
+
+    # One line per window in the inner root tree, bottom-to-top stacking order:
+    # id|name|w|h|absx|absy
+    inner_windows() {
+        DISPLAY="$INNER" xwininfo -root -tree | while IFS= read -r line; do
+            if [[ $line =~ ^[[:space:]]*(0x[0-9a-f]+)[[:space:]]+\"([^\"]*)\":.*[[:space:]]([0-9]+)x([0-9]+)\+(-?[0-9]+)\+(-?[0-9]+)[[:space:]]+\+(-?[0-9]+)\+(-?[0-9]+) ]]; then
+                printf '%s|%s|%s|%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" \
+                    "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[7]}" "${BASH_REMATCH[8]}"
+            fi
+        done
+    }
+
+    # Finds the inner display: the first X socket other than the outer one that accepts connections.
+    find_inner() {
+        local attempt n
+        for attempt in $(seq 60); do
+            for n in 0 1 2 3 4 5 6 7 8 9; do
+                (( n == OUTER_DISPLAY_NUM )) && continue
+                [[ -S /tmp/.X11-unix/X$n ]] || continue
+                if "$XINJECT" --display ":$n" wait-x 300 2>/dev/null; then
+                    echo ":$n"
+                    return 0
+                fi
+            done
+            settle 0.2
+        done
+        return 1
+    }
+
+    # ---- start the outer display and the nested compositor -------------------------------
+    Xvfb "$D" -screen 0 1920x1080x24 -nolisten tcp >"$OUT/xvfb-$SC.log" 2>&1 &
+    XV_PID=$!
+    if ! "$XINJECT" --display "$D" wait-x 10000; then
+        check outer-display 1 "Xvfb $D did not accept connections"
+        exit 1
+    fi
+    write_settings "$PRIMARY"
+    COMP_LOG="$OUT/compositor-$SC.log"
+    DISPLAY="$D" FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_WIDTH="$PHYSICAL_W" \
+        FLAMEWM_WAYLAND_HEIGHT="$PHYSICAL_H" FLAMEWM_WAYLAND_SOCKET="wayland-flame-$SC" \
+        FLAMEWM_WAYLAND_AUTOSTART="$BINDIR/flamewm-desktop:$BINDIR/flamewm-shell" \
+        FLAMEWM_DEBUG_VIRTUAL_OUTPUTS="${VIRTUAL_LOGICAL_W}x800@${VIRTUAL_ORIGIN_X},0%$VIRT" \
+        RUST_BACKTRACE=1 setsid dbus-run-session -- "$BINDIR/flamewm-wayland" >"$COMP_LOG" 2>&1 &
+    COMP_PID=$!
+    INNER="$(find_inner)" || { check inner-display 1 "no XWayland display appeared; log=$COMP_LOG"; exit 1; }
+    if "$XINJECT" --display "$INNER" wait-prop _NET_SUPPORTING_WM_CHECK 30000; then
+        check session-ready 0 "inner $INNER has _NET_SUPPORTING_WM_CHECK"
+    else
+        check session-ready 1 "inner $INNER never advertised a window manager"
+        exit 1
+    fi
+    settle 6 # desktop and shell map their windows after the WM is up
+    inner_windows >"$OUT/windows-$SC-start.txt"
+    DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-start.txt"
+
+    # ---- check 1: device scale ----------------------------------------------------------
+    DS="$(device_scale)"
+    if [[ "$SC" == mixed ]]; then
+        if [[ "$DS" == absent || "$DS" == 1000 ]]; then
+            check device-scale 0 "_FLAMEWM_DEVICE_SCALE=$DS (mixed scales: 1.0 or absent)"
+        else
+            check device-scale 1 "_FLAMEWM_DEVICE_SCALE=$DS, expected absent or 1000"
+        fi
+    else
+        if [[ "$DS" == 1250 ]]; then
+            check device-scale 0 "_FLAMEWM_DEVICE_SCALE=1250 (uniform 125%)"
+        else
+            check device-scale 1 "_FLAMEWM_DEVICE_SCALE=$DS, expected 1250"
+        fi
+    fi
+
+    # ---- check 2: per-output panel and desktop geometry ---------------------------------
+    # FlameWM windows on the primary (x < origin) must be as wide as its logical size; windows on
+    # the virtual output (x >= origin) must be as wide as the virtual logical size.
+    geometry_ok=0; geometry_detail="no FlameWM windows"
+    primary_w=$LOGICAL_W_PRIMARY; virt_w=$VIRTUAL_LOGICAL_W
+    if [[ "$SC" == uniform ]]; then primary_w=$((PHYSICAL_W * 100 / 125)); fi
+    bad=0; seen_primary=0; seen_virtual=0; lines=""
+    while IFS='|' read -r id name w h x y; do
+        [[ "$name" == FlameWM* ]] || continue
+        lines+="$name ${w}x${h}+${x}+${y}; "
+        if (( x >= VIRTUAL_ORIGIN_X )); then
+            seen_virtual=1
+            (( w == virt_w )) || bad=1
+        elif (( x >= 0 && y >= 0 )); then
+            seen_primary=1
+            (( w == primary_w )) || bad=1
+        fi
+    done <"$OUT/windows-$SC-start.txt"
+    geometry_detail="$lines"
+    if (( bad == 0 && seen_primary == 1 )); then geometry_ok=0; else geometry_ok=1; fi
+    check output-geometry "$geometry_ok" "primary=${primary_w} virtual=${virt_w} widths; $geometry_detail"
+
+    # ---- check 3: fullscreen window above the dock in the inner stacking ----------------
+    if [[ -x "$FSGRID" ]]; then
+        DISPLAY="$INNER" "$FSGRID" --mode ewmh-fs-premap --log "$OUT/fsgrid-$SC.log" >/dev/null 2>&1 &
+        FS_PID=$!
+        settle 4 # fsgrid does not set _NET_WM_PID reliably, so wait by its window name instead
+        # A fullscreen game yields its dock only while it is the active fullscreen, which needs keyboard
+        # focus: click the game on the outer display (inside the primary output) to give it focus.
+        fs_origin="$(DISPLAY="$D" xwininfo -root -tree | sed -n "s/.*${PHYSICAL_W}x${PHYSICAL_H}+\(-\?[0-9]*\)+\(-\?[0-9]*\).*/\1 \2/p" | head -1)"
+        if [[ -n "$fs_origin" ]]; then
+            read -r fox foy <<<"$fs_origin"
+            "$XINJECT" --display "$D" move $((fox + 400)) $((foy + 300)) click 1 >/dev/null
+            settle 1
+        fi
+        active="$(DISPLAY="$INNER" xprop -root _NET_ACTIVE_WINDOW 2>/dev/null || true)"
+        printf 'active-window %s\n' "$active" >>"$OUT/fullscreen-$SC.focus"
+        DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-fullscreen.txt"
+        if grep -q 'FSGRID' "$OUT/tree-$SC-fullscreen.txt"; then
+            inner_windows >"$OUT/windows-$SC-fullscreen.txt"
+            # xwininfo lists the top-most child first, so a smaller line number is higher in the stack.
+            fs_idx=$(awk -F'|' '/FSGRID/{print NR; exit}' "$OUT/windows-$SC-fullscreen.txt")
+            dock_idx=$(awk -F'|' '$2 == "FlameWM panel"{print NR; exit}' "$OUT/windows-$SC-fullscreen.txt")
+            if [[ -n "$fs_idx" && -n "$dock_idx" ]] && (( fs_idx < dock_idx )); then
+                check fullscreen-above-dock 0 "fullscreen tree line $fs_idx above dock line $dock_idx (top-first)"
+            else
+                check fullscreen-above-dock 1 "fullscreen tree line ${fs_idx:-none}, dock line ${dock_idx:-none}: dock is above the fullscreen window (top-first)"
+            fi
+        else
+            check fullscreen-above-dock 1 "fsgrid window never mapped"
+        fi
+        kill "$FS_PID" 2>/dev/null || true; FS_PID=""
+        settle 1
+    else
+        check fullscreen-above-dock 1 "fsgrid client not built: $FSGRID"
+    fi
+
+    # ---- check 4: right-click menu at the pointer ---------------------------------------
+    # Locate the outer winit window (physical size) and right-click inside it on the outer display.
+    outer_origin="$(DISPLAY="$D" xwininfo -root -tree | while IFS= read -r l; do
+        if [[ $l =~ [[:space:]]${PHYSICAL_W}x${PHYSICAL_H}\+(-?[0-9]+)\+(-?[0-9]+)[[:space:]]+\+(-?[0-9]+)\+(-?[0-9]+) ]]; then
+            echo "${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"; break
+        fi
+    done)"
+    if [[ -n "$outer_origin" ]]; then
+        read -r ox oy <<<"$outer_origin"
+        before="$(inner_windows | awk -F'|' '{print $1"|"$2"|"$3"|"$4"|"$5"|"$6}' | sort)"
+        # Move and click in one invocation: XTEST state can reset when the injecting client exits.
+        "$XINJECT" --display "$D" move $((ox + 600)) $((oy + 300)) click 3 >/dev/null
+        settle 1.5
+        pointer="$("$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p')"
+        px=${pointer%,*}; py=${pointer#*,}
+        menu=""
+        # A menu is any FlameWM window whose id/geometry differs from before the click and is larger than 1x1.
+        while IFS='|' read -r id name w h x y; do
+            [[ "$name" == FlameWM* ]] || continue
+            (( w > 1 && h > 1 )) || continue
+            grep -qxF "$id|$name|$w|$h|$x|$y" <<<"$before" && continue
+            menu="$id $name ${w}x${h}+${x}+${y}"
+            mx=$x; my=$y
+        done < <(inner_windows)
+        if [[ -n "$menu" ]]; then
+            if (( mx == px && my == py )); then
+                check menu-at-pointer 0 "menu $menu at pointer root=$px,$py"
+            else
+                check menu-at-pointer 1 "menu $menu, pointer root=$px,$py"
+            fi
+        else
+            check menu-at-pointer 1 "no new window after right-click; pointer root=$px,$py"
+        fi
+        # Dismiss the menu with Escape on the outer display only.
+        "$XINJECT" --display "$D" key down Escape key up Escape >/dev/null
+        settle 0.5
+    else
+        check menu-at-pointer 1 "outer winit window not found"
+    fi
+
+    # ---- check 5: changing one output's scale leaves the other output's windows alone ----
+    if [[ "$SC" == mixed ]]; then
+        virt_before="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o' "$OUT/windows-$SC-start.txt" | sort)"
+        write_settings 150
+        settle 5
+        inner_windows >"$OUT/windows-$SC-after.txt"
+        virt_after="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o' "$OUT/windows-$SC-after.txt" | sort)"
+        # Compare name, size and position, not the X id, which may be recreated.
+        cut -d'|' -f2-6 <<<"$virt_before" >"$OUT/virt-$SC-before.txt"
+        cut -d'|' -f2-6 <<<"$virt_after" >"$OUT/virt-$SC-after.txt"
+        if [[ -n "$virt_before" ]] && cmp -s "$OUT/virt-$SC-before.txt" "$OUT/virt-$SC-after.txt"; then
+            check scale-change-isolated 0 "virtual output windows unchanged after primary 125->150"
+        else
+            check scale-change-isolated 1 "virtual output windows changed or absent; see $OUT/virt-$SC-*.txt"
+        fi
+        DS2="$(device_scale)"
+        if [[ "$DS2" == absent || "$DS2" == 1000 ]]; then
+            check device-scale-after-change 0 "still mixed: _FLAMEWM_DEVICE_SCALE=$DS2"
+        else
+            check device-scale-after-change 1 "_FLAMEWM_DEVICE_SCALE=$DS2 while scales differ"
+        fi
+    fi
+
+    DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-end.txt" 2>/dev/null || true
+    printf 'SCENARIO %s failures=%s results=%s\n' "$SC" "$FAILS" "$RESULTS"
+    exit $(( FAILS > 0 ))
+fi
+
+# ---------------------------------------------------------------------------------------------
+# Outer: prerequisites, binaries, sandboxed scenario runs.
+# ---------------------------------------------------------------------------------------------
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.target}"
+BINDIR="${FLAMEWM_E2E_BIN_DIR:-$TARGET_DIR/debug}"
+for bin in flamewm-wayland flamewm-desktop flamewm-shell; do
+    [[ -x "$BINDIR/$bin" ]] || { echo "FLAMEWM-MIXED: missing $BINDIR/$bin (cargo build -p flamewm-wm-wayland -p flamewm-desktop -p flamewm-shell)" >&2; exit 2; }
+done
+for tool in bwrap Xvfb xwininfo xprop dbus-run-session setsid cc make awk; do
+    command -v "$tool" >/dev/null || { echo "FLAMEWM-MIXED: missing tool: $tool" >&2; exit 2; }
+done
+if (( DRY )); then
+    printf 'FLAMEWM-MIXED: dry run ok; bindir=%s scenarios=%s\n' "$BINDIR" "$SCENARIO"
+    exit 0
+fi
+
+CACHE="${XDG_CACHE_HOME:-${HOME:?}/.cache}/flamewm"
+OUT="${OUT:-$CACHE/check-mixed-scale/$(date +%Y%m%d-%H%M%S)}"
+[[ -n "$OUT" ]] || { echo "FLAMEWM-MIXED: empty output dir" >&2; exit 2; }
+mkdir -p "$OUT/bin"
+OUT="$(cd "$OUT" && pwd -P)"
+XINJECT="$OUT/bin/xinject"
+if [[ ! -x "$XINJECT" || "$ROOT/scripts/xinject.c" -nt "$XINJECT" ]]; then
+    cc -O2 -Wall -o "$XINJECT" "$ROOT/scripts/xinject.c" \
+        $(pkg-config --cflags --libs x11 xtst 2>/dev/null || echo '-lX11 -lXtst') -lm
+fi
+make -s -C "$ROOT/tests/fullscreen-grid" >/dev/null 2>&1 || true
+FSGRID="$ROOT/tests/fullscreen-grid/build/fsgrid-x11"
+
+run_scenario() { # run_scenario NAME PRIMARY_PCT VIRTUAL_PCT
+    bwrap --die-with-parent --new-session --unshare-net --unshare-pid \
+        --ro-bind / / --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --tmpfs /tmp \
+        --tmpfs /run/user --tmpfs /run/dbus \
+        --tmpfs /run/systemd --bind "$OUT" "$OUT" \
+        --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY \
+        --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv FLAMEWM_XWAYLAND_SHARP \
+        bash "$SELF" --inside "$1" "$OUT" "$BINDIR" "$XINJECT" "$FSGRID" "$2" "$3"
+}
+
+status=0
+case "$SCENARIO" in
+    mixed) run_scenario mixed 125 100 || status=1 ;;
+    uniform) run_scenario uniform 125 125 || status=1 ;;
+    all) run_scenario mixed 125 100 || status=1; run_scenario uniform 125 125 || status=1 ;;
+    *) usage >&2; exit 2 ;;
+esac
+printf 'FLAMEWM-MIXED: evidence=%s status=%s\n' "$OUT" "$status"
+exit "$status"
