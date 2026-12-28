@@ -158,7 +158,7 @@ const FALLBACK_ARROW: [&str; 19] = [
 
 /// Environment override for the pointer path: `hardware` or `software`. Unset or any other value
 /// lets the output decide (see [`choose_cursor_path`]).
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[cfg(feature = "drm")]
 pub const CURSOR_ENV: &str = "FLAMEWM_CURSOR";
 
 /// Which compositor path draws the pointer on an output.
@@ -194,12 +194,13 @@ pub fn choose_cursor_path(
 }
 
 /// Opt-in (`FLAMEWM_PREFER_HW_CURSOR=1|true|on|yes`). Default off, so the path is unchanged.
-/// Not wired yet: the caller is `drm/outputs.rs` (`decide_path`), which is not owned by this change.
-#[allow(dead_code)]
+/// Not wired yet: no production caller reads it. Test-only so the parser's doc link stays valid.
+#[cfg(test)]
 pub const PREFER_HW_CURSOR_ENV: &str = "FLAMEWM_PREFER_HW_CURSOR";
 
 /// Parses [`PREFER_HW_CURSOR_ENV`]. Anything other than an affirmative word keeps the default.
-#[allow(dead_code)]
+/// Test-only until `drm/outputs.rs` wires the opt-in.
+#[cfg(test)]
 pub fn prefer_hw_cursor_enabled(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|word| {
         ["1", "true", "on", "yes"]
@@ -212,7 +213,7 @@ pub fn prefer_hw_cursor_enabled(value: Option<&str>) -> bool {
 /// image (`no-argb8888`, `no-cursor-size`). `Kind::Cursor` elements are still composed into the primary
 /// plane by the DRM compositor when they do not fit, so this only changes where a fitting image lands.
 /// `no-cursor-plane` (no plane at all) and every other reason stay software.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn prefer_hw_override(enabled: bool, probe_reason: &str) -> bool {
     enabled && matches!(probe_reason, "no-argb8888" | "no-cursor-size")
 }

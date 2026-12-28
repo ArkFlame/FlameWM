@@ -103,12 +103,12 @@ impl FlipRing {
         self.next = (self.next + 1) % RING_CAPACITY;
     }
 
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
@@ -124,7 +124,7 @@ impl FlipRing {
     }
 
     /// Records from oldest to newest.
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = &FlipRecord> {
         let len = self.buf.len();
         let start = if len == RING_CAPACITY { self.next } else { 0 };
@@ -169,17 +169,12 @@ impl OutputTrace {
         }
     }
 
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
-    pub fn ring(&self) -> &FlipRing {
-        &self.ring
-    }
-
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub fn counters(&self) -> FlipCounters {
         self.counters
     }
 
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub fn jitter(&self) -> [u64; JITTER_BUCKET_COUNT] {
         self.jitter
     }

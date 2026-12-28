@@ -18,13 +18,15 @@
 
 /// Nanoseconds per second.
 pub(crate) const NS_PER_SEC: u64 = 1_000_000_000;
-/// Nanoseconds per microsecond.
+/// Nanoseconds per microsecond. Test-only: the legacy vblank stamp path is its only user.
+#[cfg(test)]
 pub(crate) const NS_PER_USEC: u64 = 1_000;
-/// Microseconds per second. `tv_usec` must be strictly below this.
+/// Microseconds per second. `tv_usec` must be strictly below this. Test-only, like `NS_PER_USEC`.
+#[cfg(test)]
 pub(crate) const USEC_PER_SEC: u32 = 1_000_000;
 
-/// One flip completion in the clock's units.
-#[cfg_attr(not(test), allow(dead_code))] // raw vblank stamp path: no call site yet
+/// One flip completion in the clock's units. Test-only: no production caller builds stamps yet.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlipStamp {
     /// DRM vblank sequence, 32-bit as the kernel delivers it. Widen with [`widen_sequence`].
@@ -35,7 +37,7 @@ pub(crate) struct FlipStamp {
 
 /// Builds a stamp from the legacy DRM vblank event fields. `None` when `tv_usec` is out of range
 /// or the timestamp is zero (unset).
-#[cfg_attr(not(test), allow(dead_code))] // raw vblank stamp path: no call site yet
+#[cfg(test)]
 pub(crate) fn stamp_from_vblank(tv_sec: u32, tv_usec: u32, seq: u32) -> Option<FlipStamp> {
     if tv_usec >= USEC_PER_SEC {
         return None;
@@ -62,7 +64,7 @@ pub(crate) fn realtime_to_monotonic(
 /// * No anchor: the value is returned as is, widened.
 /// * Forward delta (wrapping `i32` delta > 0): advanced across the 2^32 wrap if needed.
 /// * Delta of zero or behind the anchor: `None`, the flip is stale.
-#[cfg_attr(not(test), allow(dead_code))] // mirrors on_flip_u32 for diagnostics: no call site yet
+#[cfg(test)]
 pub(crate) fn widen_sequence(anchor: Option<u64>, seq: u32) -> Option<u64> {
     let Some(prev) = anchor else {
         return Some(u64::from(seq));

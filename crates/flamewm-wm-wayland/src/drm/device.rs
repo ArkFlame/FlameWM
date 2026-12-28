@@ -503,7 +503,8 @@ pub(crate) fn recover_render(decision: &mut RenderDecision, failure: Failure) {
 
 /// Recovery from a failed offload (renderer creation, import or copy): the display card keeps
 /// presenting through the unchanged single-GPU path; no hotplug or resume state is consulted.
-#[allow(dead_code)] // kept for the next stage; no live caller yet
+/// Test-only: the production recovery path does not call it yet.
+#[cfg(test)]
 pub(crate) fn fallback_selection(selection: RenderGpuSelection) -> RenderGpuSelection {
     match selection {
         RenderGpuSelection::Local { output } => RenderGpuSelection::Local { output },
@@ -513,8 +514,8 @@ pub(crate) fn fallback_selection(selection: RenderGpuSelection) -> RenderGpuSele
 
 /// Revalidates a selection after a udev change or a session resume. A vanished render card drops
 /// back to local; a vanished output card is reported as `None` so the existing scanout-failure
-/// path remains the one that stops the session.
-#[allow(dead_code)] // kept for the next stage; no live caller yet
+/// path remains the one that stops the session. Test-only until a udev or resume hook calls it.
+#[cfg(test)]
 pub(crate) fn revalidate_selection(
     selection: RenderGpuSelection,
     caps: &[GpuCaps],

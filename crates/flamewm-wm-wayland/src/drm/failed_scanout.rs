@@ -118,7 +118,7 @@ impl FailedScanoutCache {
     }
 
     /// Forgets every refusal and every backoff. Called on modeset and hotplug.
-    #[allow(dead_code)] // no live caller since the device-reset path stopped clearing it; kept for modeset/hotplug
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.refused.clear();
         self.budgets.clear();
@@ -126,7 +126,7 @@ impl FailedScanoutCache {
 
     /// Number of remembered refused buffers.
     #[must_use]
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.refused.len()
     }
