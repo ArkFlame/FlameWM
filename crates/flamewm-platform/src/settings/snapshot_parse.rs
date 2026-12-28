@@ -46,6 +46,9 @@ impl ConfigStore {
         let mut seen_keys = std::collections::BTreeSet::new();
         // Legacy per-button styles: read only, each reduced to "is square".
         let mut legacy_square_flags = Vec::new();
+        // An editor may save a UTF-8 byte-order mark. `trim` does not remove it, so left in place
+        // it would make the first key unknown and silently drop that setting.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {

@@ -315,3 +315,18 @@ fn out_of_range_scalar_is_clamped_without_quarantine() {
     assert!(notice.contains("unparsable"), "{notice}");
     assert!(!broken.exists(), "structural damage is quarantined");
 }
+
+/// Case 13: a byte-order mark saved by an editor must not hide the first setting in the file.
+#[test]
+fn byte_order_mark_on_the_first_key_keeps_that_setting() {
+    let scratch = ScratchDir::new("bom-first-key");
+    let path = scratch.file("settings.conf");
+    fs::write(&path, "\u{feff}accent=#112233\nrevision=4\n").expect("bom fixture");
+
+    let outcome = load_settings(&path, EPOCH);
+
+    assert!(outcome.notice.is_none(), "{:?}", outcome.notice);
+    assert_eq!(outcome.settings.accent, "#112233", "first key survives the BOM");
+    assert_eq!(outcome.settings.revision, 4);
+    assert_eq!(scratch.entries(), vec![path], "no quarantine file");
+}

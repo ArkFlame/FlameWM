@@ -11,7 +11,8 @@ use std::process::Command;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flamewm_applications::ApplicationCatalog;
 use rustix::fs::{FlockOperation, flock};
@@ -474,21 +475,15 @@ impl ApplicationSettings {
 #[derive(Debug, Clone, Default)]
 pub struct XdgWatch(Vec<PathBuf>);
 
-/// Identity of one watched XDG path; absent paths compare as `modified: None, len: 0`.
-/// Entries keep the path order of [`ApplicationSettings::stamp`], so no path is stored.
+/// Identity of one watched XDG path; an absent path is `None`. Entries keep the path order of
+/// [`ApplicationSettings::stamp`], so no path is stored. The full [`FileStamp`] is compared, not
+/// just the modification time and length, so an atomic replacement shows within one timestamp tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StampEntry {
-    modified: Option<SystemTime>,
-    len: u64,
-}
+struct StampEntry(Option<FileStamp>);
 
 impl StampEntry {
     fn of(path: &Path) -> Self {
-        let metadata = fs::metadata(path).ok();
-        Self {
-            modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
-            len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
-        }
+        Self(fs::metadata(path).ok().as_ref().map(FileStamp::of))
     }
 }
 
@@ -970,11 +965,23 @@ pub(crate) fn read_capped(path: &Path) -> io::Result<String> {
     })
 }
 
+/// How long [`lock_for_update`] waits for another process's read-modify-write before it gives up.
+/// Every holder finishes in milliseconds, so a longer wait means the holder is stuck. The caller
+/// then gets `WouldBlock` instead of hanging forever.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Pause between non-blocking attempts while another process holds the lock.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+
 /// Exclusive advisory lock on the sibling `<name>.lock` file, held until the returned handle drops.
 /// Serialises read-modify-write cycles of one config file across processes (settings app, shell,
 /// WM), so a concurrent writer's change to another key is merged instead of lost. The lock file
 /// is opened `O_NOFOLLOW` with mode `0600`, so a planted symlink cannot redirect the lock.
 pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
+    acquire_exclusive(open_lock_file(path)?, LOCK_WAIT)
+}
+
+/// Opens (creating if needed) the sibling `<name>.lock` file of `path`, without taking the lock.
+fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     let mut lock_name = path
         .file_name()
         .ok_or_else(|| invalid("config path must name a file"))?
@@ -986,16 +993,32 @@ pub(crate) fn lock_for_update(path: &Path) -> io::Result<fs::File> {
     {
         fs::create_dir_all(parent)?;
     }
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(flamewm_api::safe_config::O_NOFOLLOW)
-        .open(path.with_file_name(lock_name))?;
-    flock(&file, FlockOperation::LockExclusive)?;
-    Ok(file)
+        .open(path.with_file_name(lock_name))
+}
+
+/// Takes the exclusive lock on `file`, retrying a non-blocking attempt until `wait` has elapsed.
+/// A holder that never releases yields `WouldBlock` rather than blocking the caller indefinitely.
+fn acquire_exclusive(file: fs::File, wait: Duration) -> io::Result<fs::File> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(error) => {
+                let error = io::Error::from(error);
+                if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+        }
+        thread::sleep(LOCK_POLL);
+    }
 }
 
 /// Text to edit while holding [`lock_for_update`]: the user's current copy when it exists, else the
@@ -1186,10 +1209,13 @@ const MAX_MIME_OUTPUT: usize = 4096;
 /// this only bounds memory for very long sessions.
 const MIME_CACHE_LIMIT: usize = 128;
 
-/// Identity of a file's cached MIME answer: length, modification time and
-/// inode-change time. A replacement or edit changes at least one field.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Identity of a file: device and inode, length, modification time and inode-change time. An atomic
+/// rewrite gives the path a new inode, so it changes `inode` even when a same-size write lands in
+/// the same timestamp tick and leaves the other fields equal. Used by the MIME cache and the XDG
+/// watch stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
+    inode: (u64, u64),
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
@@ -1199,6 +1225,7 @@ impl FileStamp {
     fn of(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
+            inode: (metadata.dev(), metadata.ino()),
             len: metadata.len(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
@@ -1849,5 +1876,74 @@ mod tests {
             "the watch list must cover the created directories"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn same_size_atomic_rewrite_moves_the_stamp_within_one_timestamp_tick() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-xdg-atomic-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user = root.join("config");
+        fs::create_dir_all(&user).unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![user.clone()],
+            data_dirs: vec![root.join("share")],
+            desktops: Vec::new(),
+        };
+        // Both texts have the same length. The modification time is pinned to one value, so only
+        // the inode can tell the two files apart.
+        let tick = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mimeapps = user.join("mimeapps.list");
+        fs::write(&mimeapps, "[Default Applications]\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&mimeapps)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+        let before = settings.stamp();
+        // Rewritten the way the atomic writer does it: a sibling temp renamed over the path.
+        let temp = user.join("mimeapps.list.next");
+        fs::write(&temp, "[Default Associations]\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+        fs::rename(&temp, &mimeapps).unwrap();
+        assert_ne!(
+            settings.stamp(),
+            before,
+            "a same-size atomic rewrite must move the stamp"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn held_config_lock_gives_up_instead_of_blocking_forever() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-lock-wait-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("mimeapps.list");
+        let held = acquire_exclusive(open_lock_file(&target).unwrap(), Duration::ZERO).unwrap();
+        let started = Instant::now();
+        // A second open file description contends with the first even inside one process.
+        let error = acquire_exclusive(open_lock_file(&target).unwrap(), Duration::from_millis(30))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a held lock must not block the caller for long"
+        );
+        drop(held);
+        acquire_exclusive(open_lock_file(&target).unwrap(), Duration::ZERO)
+            .expect("the lock is free once released");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
