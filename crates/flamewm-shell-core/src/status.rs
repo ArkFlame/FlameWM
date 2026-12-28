@@ -23,9 +23,10 @@ impl StatusViews {
     pub fn from_snapshot_gated(system: &SystemSnapshot) -> Self {
         let network_visible = system.network.availability != ServiceAvailability::Unavailable;
         // A missing backend has no mute state: its fallback snapshot must not read as muted.
-        let audio_visible = system.audio.availability != ServiceAvailability::Unavailable;
-        let audio_muted = audio_visible && system.audio.muted;
-        let input_muted = audio_visible
+        // The tray slot itself is always shown; only its state follows the backend.
+        let audio_backend = system.audio.availability != ServiceAvailability::Unavailable;
+        let audio_muted = audio_backend && system.audio.muted;
+        let input_muted = audio_backend
             && system
                 .audio
                 .default_endpoint(AudioEndpointKind::Source)
@@ -71,9 +72,11 @@ impl StatusViews {
                 networking_enabled: system.network.networking_enabled,
             },
             audio: AudioView {
-                visible: audio_visible,
+                // Always shown: a failed or restarting audio backend must not make
+                // the volume icon vanish. It shows the muted glyph until the backend reports.
+                visible: true,
                 enabled: system.audio.availability == ServiceAvailability::Available,
-                icon: if audio_muted {
+                icon: if !audio_backend || audio_muted {
                     IconRole::AudioMuted
                 } else {
                     match system.audio.volume_percent {
@@ -82,7 +85,7 @@ impl StatusViews {
                         _ => IconRole::AudioHigh,
                     }
                 },
-                label: text(audio_visible, &system.audio.sink_name),
+                label: text(audio_backend, &system.audio.sink_name),
                 volume_percent: system.audio.volume_percent.min(100),
                 muted: audio_muted,
                 input_muted,

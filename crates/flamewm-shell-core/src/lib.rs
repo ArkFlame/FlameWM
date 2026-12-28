@@ -487,7 +487,9 @@ mod tests {
         system.audio.availability = ServiceAvailability::Unavailable;
         system.media.availability = ServiceAvailability::Unavailable;
         let views = StatusViews::from_snapshot(&system);
-        assert!(!views.network.visible && !views.audio.visible && !views.media.visible);
+        assert!(!views.network.visible && !views.media.visible);
+        // The volume tray slot never collapses: a failed backend shows its muted state.
+        assert!(views.audio.visible);
     }
 
     #[test]
@@ -497,10 +499,14 @@ mod tests {
         system.audio.muted = true;
         system.audio.volume_percent = 0;
         let audio = StatusViews::from_snapshot(&system).audio;
-        assert!(!audio.visible);
+        // Regression: a dead audio backend (helper crash, PulseAudio not ready) must keep the
+        // tray icon on screen in its unavailable state instead of hiding it.
+        assert!(audio.visible);
         assert!(!audio.enabled);
         assert!(!audio.muted);
-        assert_ne!(audio.icon, IconRole::AudioMuted);
+        assert!(!audio.input_muted);
+        assert_eq!(audio.icon, IconRole::AudioMuted);
+        assert_eq!(audio.label, "");
     }
 
     #[test]
