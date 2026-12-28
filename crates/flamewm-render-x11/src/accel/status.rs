@@ -48,7 +48,12 @@ pub fn probe_gpu_renderer() -> Result<String, String> {
         .lock()
         .map_err(|_| "GPU probe state is poisoned".to_owned())?;
     cached
-        .get_or_insert_with(|| gles::GpuBlur::new().map(|gpu| gpu.device().to_owned()))
+        .get_or_insert_with(|| {
+            // The probe never loads a GL driver in its own process. The helper child owns the driver,
+            // under the same deadlines as the render path, so a driver call stuck in uninterruptible
+            // sleep cannot pin this process and the caller can kill it.
+            helper::RemoteGpu::spawn(helper::GpuMode::Hardware).map(|gpu| gpu.device().to_owned())
+        })
         .clone()
 }
 

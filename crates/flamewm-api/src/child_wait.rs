@@ -12,6 +12,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,19 +43,32 @@ pub fn park(pidfd: Option<&OwnedFd>, timeout: Duration) {
     }
 }
 
+/// Children handed to a reaper thread that has not yet seen them exit.
+static REAPING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many children [`reap_on_thread`] is still waiting on. A caller about to start another
+/// process into the same stuck resource (a GPU driver lock) checks this first and refuses while it
+/// is non-zero.
+#[must_use]
+pub fn reaping() -> usize {
+    REAPING.load(Ordering::Acquire)
+}
+
 /// Hands `child` to a detached thread named `name` that waits for it, so the caller never blocks on
 /// a child that ignores `SIGKILL` (stuck in uninterruptible sleep). When no thread can be started,
 /// the child comes back in `Err` for the caller to sample, park or drop; dropping a `Child` never
-/// reaps it.
+/// reaps it. [`reaping`] counts the child until its reaper sees it exit.
 ///
 /// # Errors
 ///
 /// Returns the child when the reaper thread cannot be spawned.
 pub fn reap_on_thread(child: Child, name: String) -> Result<(), Child> {
     // The child sits behind an `Arc<Mutex<_>>` so a failed spawn, which drops the thread's closure,
-    // still leaves it reachable here.
+    // still leaves it reachable here. The count rises before the spawn so the reaper's decrement
+    // can never run first.
     let slot = Arc::new(Mutex::new(Some(child)));
     let reaper_slot = Arc::clone(&slot);
+    REAPING.fetch_add(1, Ordering::AcqRel);
     let spawned = thread::Builder::new().name(name).spawn(move || {
         let taken = reaper_slot
             .lock()
@@ -63,10 +77,12 @@ pub fn reap_on_thread(child: Child, name: String) -> Result<(), Child> {
         if let Some(mut child) = taken {
             let _ = child.wait();
         }
+        REAPING.fetch_sub(1, Ordering::AcqRel);
     });
     if spawned.is_ok() {
         return Ok(());
     }
+    REAPING.fetch_sub(1, Ordering::AcqRel);
     let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     match taken {
         Some(child) => Err(child),

@@ -2,6 +2,7 @@
 //! It reads only the stored `renderBackend`. The Settings process never loads a GPU library.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Segment ids in `ui/settings.html`. Vulkan is shown disabled until it is built (phase 4).
 pub(crate) const RENDER_BACKEND_OPTIONS: &[(&str, &str)] = &[
@@ -45,6 +46,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
 /// so only retention is bounded and the child never blocks on a full pipe.
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
+/// Set once a probe ran into a driver that did not answer. The stuck helper stays in the driver
+/// while the kernel holds it, so a later probe would only start another into the same lock.
+static PROBE_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Note shown while [`PROBE_STUCK`] is set.
+const PROBE_STUCK_NOTE: &str =
+    "GPU check: the driver did not answer earlier in this session; restart Settings to check again";
+
 /// Runs `flamewm-render-x11 --gpu-probe` next to this binary (PATH as fallback) and returns
 /// the note line. The child owns every GL load; a hung driver is killed after 10 seconds.
 pub(crate) fn run_probe_child() -> String {
@@ -52,6 +61,9 @@ pub(crate) fn run_probe_child() -> String {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    if PROBE_STUCK.load(Ordering::Acquire) {
+        return PROBE_STUCK_NOTE.to_owned();
+    }
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("flamewm-render-x11")))
@@ -68,7 +80,7 @@ pub(crate) fn run_probe_child() -> String {
     };
     // Drain the pipe on a reader thread while waiting: polling for exit first can deadlock
     // once the probe writes more than the pipe buffer.
-    let mut reader = child.stdout.take().map(|mut stdout| {
+    let reader = child.stdout.take().map(|mut stdout| {
         std::thread::spawn(move || {
             let mut bytes: Vec<u8> = Vec::new();
             let mut chunk = [0_u8; 8192];
@@ -95,14 +107,22 @@ pub(crate) fn run_probe_child() -> String {
         Duration::from_millis(50),
     );
     if !matches!(exited, Ok(Some(_))) {
+        // A child stuck in a driver call ignores SIGKILL until the kernel releases it. Waiting here
+        // would pin this probe worker for good, so the child goes to a reaper thread, and the
+        // reader is detached: it ends on its own when the pipe closes.
         let _ = child.kill();
-        let _ = child.wait();
-        if let Some(reader) = reader.take() {
-            let _ = reader.join();
-        }
-        return "GPU check: timed out after 10 s".to_owned();
+        let _ =
+            flamewm_api::child_wait::reap_on_thread(child, "settings-gpu-probe-reap".to_owned());
+        drop(reader);
+        PROBE_STUCK.store(true, Ordering::Release);
+        return "GPU check: timed out after 10 s; restart Settings to check again".to_owned();
     }
     let out = reader.map_or_else(String::new, |reader| reader.join().unwrap_or_default());
+    // The probe reports its own helper timeout and exits normally, but its helper is left stuck in
+    // the driver. Latch the same way so a new probe does not start another helper into it.
+    if out.contains("reason=helper reply timed out") {
+        PROBE_STUCK.store(true, Ordering::Release);
+    }
     format!("GPU check: {}", out.trim())
 }
 

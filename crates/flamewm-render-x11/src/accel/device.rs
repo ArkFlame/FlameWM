@@ -1,6 +1,7 @@
 //! GPU device init, the per-thread slot and its generation, and the hardware start decision.
 
 use super::*;
+use flamewm_api::child_wait;
 
 /// A GPU pixel backend. `PixelBackend` stays the op contract: on error the frame is untouched.
 pub(crate) trait GpuPixels: PixelBackend {
@@ -94,7 +95,8 @@ pub(crate) fn open_gpu() -> GpuSlot {
     let started = std::thread::Builder::new()
         .name("flamewm-gpu-open".to_owned())
         .spawn(move || {
-            let opened = open_chain(&|mode| {
+            let opened = open_chain(&|mode: helper::GpuMode| -> Result<OpenedGpu, String> {
+                refuse_while_stuck(child_wait::reaping())?;
                 helper::RemoteGpu::spawn(mode).map(|gpu| Box::new(gpu) as OpenedGpu)
             });
             // A receiver dropped with its thread means nobody wants the device: dropping `opened`
@@ -122,6 +124,19 @@ pub(crate) fn open_gpu_with(
     match open_chain(spawn) {
         Some(gpu) => GpuSlot::Ready(gpu),
         None => GpuSlot::Failed,
+    }
+}
+
+/// Refuses a new helper start while `stuck` helpers killed earlier are still inside the driver. A
+/// start made then would queue behind the same driver lock, and the retry after a timeout would
+/// only add another stuck process.
+fn refuse_while_stuck(stuck: usize) -> Result<(), String> {
+    if stuck == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{stuck} earlier GPU helper(s) still stuck in the driver; not starting another"
+        ))
     }
 }
 
@@ -255,4 +270,16 @@ pub(crate) fn try_gpu_batch(
     ops: &[PixelOp<'_>],
 ) -> bool {
     try_gpu(&mut |backend| backend.paint_batch(pixels, width, height, ops))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_helper_is_refused_only_while_an_earlier_one_is_stuck() {
+        assert_eq!(refuse_while_stuck(0), Ok(()));
+        let refused = refuse_while_stuck(2).unwrap_err();
+        assert!(refused.starts_with("2 earlier GPU helper(s)"), "{refused}");
+    }
 }
