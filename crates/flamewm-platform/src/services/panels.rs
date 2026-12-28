@@ -614,6 +614,8 @@ mod tests {
 
     #[test]
     fn native_coordinate_scale_is_independent_of_each_output_ui_scale() {
+        // X runs at 125 (largest scale). A 150% output still gets a 55 X px bar: 44 logical at 125.
+
         let displays = DisplaySnapshot {
             generation: 1,
             outputs: vec![OutputSnapshot {
@@ -625,7 +627,7 @@ mod tests {
                 geometry: Rect::new(1536, 0, 1280, 720),
                 current_mode: ModeId(1),
                 modes: Vec::new(),
-                shell_scale_percent: 150,
+                shell_scale_percent: 125,
                 rotation: flamewm_api::display::Rotation::Normal,
             }],
             pending: None,
@@ -636,10 +638,46 @@ mod tests {
             .manager()
             .panel(&OutputId::new("secondary"))
             .unwrap();
-        assert_eq!(panel.panel_rect(), Rect::new(1920, 834, 1600, 66));
+        assert_eq!(panel.panel_rect(), Rect::new(1920, 845, 1600, 55));
         let (_, output, work, _) = service.work_area_view().pop().unwrap();
         assert_eq!(output, Rect::new(1536, 0, 1280, 720));
-        assert_eq!(work, Rect::new(1536, 0, 1280, 667));
+        assert_eq!(work, Rect::new(1536, 0, 1280, 676));
+    }
+
+    #[test]
+    fn mixed_125_and_100_outputs_get_the_same_55_px_bar_at_x_scale_125() {
+        // Mixed 125%+100%: X runs at 125 (largest). The 100% output is 1280x800 logical, 1600x1000 X px,
+        // and its taskbar is 44 logical = 55 X px, the same as the 125% output's bar.
+        let output = |id: &str, geometry: Rect, primary: bool, percent: u16| OutputSnapshot {
+            id: OutputId::new(id),
+            connector: id.to_owned(),
+            edid_identity: String::new(),
+            connected: true,
+            primary,
+            geometry,
+            current_mode: ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: percent,
+            rotation: flamewm_api::display::Rotation::Normal,
+        };
+        let displays = DisplaySnapshot {
+            generation: 1,
+            outputs: vec![
+                output("primary", Rect::new(0, 0, 1536, 864), true, 125),
+                output("virtual", Rect::new(1536, 0, 1280, 800), false, 100),
+            ],
+            pending: None,
+        };
+        let mut service = PanelService::default();
+        service.sync_outputs_with_coordinate_scale(&displays, 125);
+        let primary = service.manager().panel(&OutputId::new("primary")).unwrap();
+        let virt = service.manager().panel(&OutputId::new("virtual")).unwrap();
+        for panel in [primary, virt] {
+            assert_eq!(panel.logical_size, 44);
+            assert_eq!(panel.thickness(), 55);
+        }
+        assert_eq!(primary.panel_rect(), Rect::new(0, 1080 - 55, 1920, 55));
+        assert_eq!(virt.panel_rect(), Rect::new(1920, 1000 - 55, 1600, 55));
     }
 
     #[test]

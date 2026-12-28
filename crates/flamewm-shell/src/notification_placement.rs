@@ -140,7 +140,7 @@ pub(super) fn for_output(
                 panel.visible,
             )
         }),
-        output.shell_scale_percent,
+        flamewm_shell::runtime::x_px_scale_percent(output.shell_scale_percent),
         icon,
     )
 }

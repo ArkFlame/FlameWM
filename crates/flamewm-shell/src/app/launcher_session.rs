@@ -290,10 +290,9 @@ impl ShellLoop {
         output: Option<&flamewm_api::OutputId>,
     ) -> Result<(), UiBackendError> {
         if let Some(output) = output {
-            let scale_percent = self
-                .surfaces
-                .placement_for_output(output)
-                .map(|placement| placement.output.shell_scale_percent);
+            let scale_percent = self.surfaces.placement_for_output(output).map(|placement| {
+                crate::runtime::x_px_scale_percent(placement.output.shell_scale_percent)
+            });
             if let Some(scale_percent) = scale_percent {
                 let icon_px =
                     launcher_icon_device_px(flamewm_shell::runtime::panel_ui_scale(scale_percent));

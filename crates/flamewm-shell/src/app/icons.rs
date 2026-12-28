@@ -111,7 +111,7 @@ impl ShellLoop {
                     let fallback = projection::task_icon_device_px(output);
                     let tray_edge = flamewm_shell::tray_host::icon_device_px(
                         flamewm_shell::runtime::panel_ui_scale(
-                            output.map_or(100, |output| output.shell_scale_percent),
+                            flamewm_shell::runtime::output_x_scale_percent(output),
                         ),
                     );
                     let mut edges = self.task_icon_caches.get(&handle).map_or(

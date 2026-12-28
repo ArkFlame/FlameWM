@@ -7,7 +7,7 @@ use flamewm_api::OutputId;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
 
 use super::launcher_surface::launcher_rect;
-use super::{panel_ui_scale, ui_error, ShellSurfaces};
+use super::{panel_ui_scale, ui_error, x_px_scale_percent, ShellSurfaces};
 use crate::popup_controller;
 
 /// Logical width of a card, the fixed width of a prompt dialog (KDE polkit-kde-agent precedent).
@@ -29,7 +29,7 @@ impl ShellSurfaces {
         let placement = self.placement();
         let work_area = placement.work_area;
         let output = placement.output.id.clone();
-        let scale = panel_ui_scale(placement.output.shell_scale_percent);
+        let scale = panel_ui_scale(x_px_scale_percent(placement.output.shell_scale_percent));
         runtime
             .apply_output_scale(surface, scale)
             .map_err(ui_error)?;

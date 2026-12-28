@@ -123,7 +123,7 @@ impl ShellSurfaces {
                 placement.output.id.clone(),
                 placement.output.geometry,
                 placement.panel.edge,
-                placement.output.shell_scale_percent,
+                x_px_scale_percent(placement.output.shell_scale_percent),
             );
             panel.set_logical_size(placement.panel.logical_size);
             panel.frame = frame;
@@ -145,7 +145,7 @@ impl ShellSurfaces {
             };
             // A binary XShape mask alone makes jagged corners: the painted taskbar
             // must also use the same physical radius through its scaled UI scene.
-            let scale_percent = placement.output.shell_scale_percent;
+            let scale_percent = x_px_scale_percent(placement.output.shell_scale_percent);
             let logical_radius = radius as f32 / panel_ui_scale(scale_percent);
             runtime
                 .with_document(record.panel, |document| {
@@ -685,7 +685,9 @@ impl ShellSurfaces {
             let panel = record.placement.panel.geometry;
             let edge = record.placement.panel.edge;
             // Compare native panel pixels with the output in native pixels.
-            let ui_scale = panel_ui_scale(record.placement.output.shell_scale_percent);
+            let ui_scale = panel_ui_scale(x_px_scale_percent(
+                record.placement.output.shell_scale_percent,
+            ));
             let native_scale = flamewm_ui_x11::device_scale() as f32;
             let scale = |value: i32| (value as f32 * native_scale).round() as i32;
             let logical = record.placement.output.geometry;
@@ -721,7 +723,9 @@ impl ShellSurfaces {
             runtime
                 .apply_output_scale(
                     record.panel,
-                    panel_ui_scale(record.placement.output.shell_scale_percent),
+                    panel_ui_scale(x_px_scale_percent(
+                        record.placement.output.shell_scale_percent,
+                    )),
                 )
                 .map(|_| ())
                 .map_err(|error| format!("panel ui scale: {error:?}"))?;
@@ -761,12 +765,13 @@ impl ShellSurfaces {
         label: &str,
         surfaces: &[SurfaceHandle],
     ) -> Result<(), String> {
-        let scale_percent = self
-            .for_output(output)
-            .ok_or_else(|| self.output_unavailable(label, output))?
-            .placement
-            .output
-            .shell_scale_percent;
+        let scale_percent = x_px_scale_percent(
+            self.for_output(output)
+                .ok_or_else(|| self.output_unavailable(label, output))?
+                .placement
+                .output
+                .shell_scale_percent,
+        );
         for &surface in surfaces {
             runtime
                 .apply_output_scale(surface, panel_ui_scale(scale_percent))
@@ -903,7 +908,7 @@ fn root_pointer_for_panel(
         origin,
         x,
         y,
-        panel.placement.output.shell_scale_percent,
+        x_px_scale_percent(panel.placement.output.shell_scale_percent),
         flamewm_ui_x11::device_scale() as f32,
     )
 }

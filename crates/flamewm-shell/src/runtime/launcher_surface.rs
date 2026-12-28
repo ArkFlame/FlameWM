@@ -9,7 +9,7 @@ use flamewm_api::{OutputId, Rect, Size};
 use flamewm_shell_core::popup::PopupRefusal;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
 
-use super::{panel_ui_scale, ui_error, ShellSurfaces};
+use super::{panel_ui_scale, ui_error, x_px_scale_percent, ShellSurfaces};
 use crate::popup_controller;
 use crate::popup_role::PopupRole;
 
@@ -53,7 +53,9 @@ impl ShellSurfaces {
             .for_output(output)
             .ok_or_else(|| format!("launcher output {output} is unavailable"))?;
         let work_area = panel.placement.work_area;
-        let scale = panel_ui_scale(panel.placement.output.shell_scale_percent);
+        let scale = panel_ui_scale(x_px_scale_percent(
+            panel.placement.output.shell_scale_percent,
+        ));
         runtime
             .apply_output_scale(launcher, scale)
             .map_err(ui_error)?;

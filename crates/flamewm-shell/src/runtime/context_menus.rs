@@ -64,13 +64,13 @@ impl ShellRuntime {
             .panels
             .iter()
             .find(|panel| &panel.output == output);
-        let scale = self
-            .snapshot
-            .displays
-            .outputs
-            .iter()
-            .find(|candidate| &candidate.id == output)
-            .map_or(100, |candidate| candidate.shell_scale_percent);
+        let scale = crate::runtime::output_x_scale_percent(
+            self.snapshot
+                .displays
+                .outputs
+                .iter()
+                .find(|candidate| &candidate.id == output),
+        );
         let capacity = crate::projection::task_slot_capacity_for_panel(
             panel,
             scale,

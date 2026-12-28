@@ -177,8 +177,9 @@ impl ShellLoop {
         // vertically inside it, so they never cover the panel strip.
         let work_area = placement.work_area;
         let panel_edge = placement.panel.edge;
-        // The helper lays the popup out at this output's scale, as the shell lays out its own surfaces.
-        let scale_percent = placement.output.shell_scale_percent;
+        // The helper lays the popup out at the shared X scale, as the shell lays out its own surfaces.
+        let scale_percent =
+            crate::runtime::x_px_scale_percent(placement.output.shell_scale_percent);
         // Retained panel rect: the helper clips slide transit frames against the dock.
         let dock = self
             .surfaces

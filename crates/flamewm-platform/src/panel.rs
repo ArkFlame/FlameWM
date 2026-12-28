@@ -65,7 +65,7 @@ impl OutputPanel {
             output_rect,
             edge,
             scale_percent: effective_scale(scale_percent),
-            coordinate_scale_percent: 100,
+            coordinate_scale_percent: effective_scale(scale_percent),
             logical_size: DEFAULT_PANEL_LOGICAL_SIZE,
             frame: TaskbarFrame::default(),
             taskbar_enabled: true,
@@ -76,7 +76,7 @@ impl OutputPanel {
     #[must_use]
     pub fn inset(&self) -> i32 {
         if self.frame.floating {
-            logical_to_physical(self.frame.margin, self.scale_percent)
+            logical_to_physical(self.frame.margin, self.x_px_per_logical())
         } else {
             0
         }
@@ -86,10 +86,19 @@ impl OutputPanel {
     #[must_use]
     pub fn corner_radius(&self) -> i32 {
         if self.frame.floating {
-            logical_to_physical(self.frame.radius, self.scale_percent).min(self.thickness() / 2)
+            logical_to_physical(self.frame.radius, self.x_px_per_logical())
+                .min(self.thickness() / 2)
         } else {
             0
         }
+    }
+
+    /// X pixels per logical px for this bar. XWayland runs at the largest output scale, so the shared
+    /// coordinate scale covers every output. Plain X11 reports 100 (its root is physical), so the output's
+    /// own scale is the only source there. Either way a 100% output on a 125% X root gets 125.
+    #[must_use]
+    pub fn x_px_per_logical(&self) -> u16 {
+        self.coordinate_scale_percent.max(self.scale_percent)
     }
 
     pub fn set_logical_size(&mut self, size: u16) -> bool {
@@ -102,7 +111,7 @@ impl OutputPanel {
 
     #[must_use]
     pub fn thickness(&self) -> i32 {
-        logical_to_physical(self.logical_size, self.scale_percent)
+        logical_to_physical(self.logical_size, self.x_px_per_logical())
     }
 
     #[must_use]
@@ -707,7 +716,7 @@ mod tests {
     #[test]
     fn window_rect_scales_margin_with_output_scale() {
         let mut panel = floating_panel(PanelEdge::Bottom, 8, 0);
-        panel.scale_percent = 150;
+        panel.coordinate_scale_percent = 150;
         // Margin 8 logical at 150% is 12 physical; bar thickness is 66.
         let bar = panel.panel_rect();
         assert_eq!(bar.height, 66);
@@ -733,7 +742,7 @@ mod tests {
         assert_eq!(huge.corner_radius(), 22);
 
         let mut scaled = floating_panel(PanelEdge::Bottom, 8, 60);
-        scaled.scale_percent = 125;
+        scaled.coordinate_scale_percent = 125;
         assert_eq!(scaled.thickness(), 55);
         assert_eq!(scaled.inset(), 10);
         assert_eq!(scaled.corner_radius(), 27);

@@ -55,9 +55,16 @@ pub(super) fn resolve_output_layout(
             );
             Vec::new()
         });
+    // Icons are X-sized: use the shared XWayland scale (largest output), as `runtime::x_px_scale_percent`.
+    let native_percent = (flamewm_ui_x11::device_scale() * 100.0).round() as u16;
     let scales = outputs
         .iter()
-        .map(|output| (output.id.clone(), output.shell_scale_percent))
+        .map(|output| {
+            (
+                output.id.clone(),
+                output.shell_scale_percent.max(native_percent),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let raw = outputs
         .iter()

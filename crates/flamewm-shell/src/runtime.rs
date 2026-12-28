@@ -802,7 +802,10 @@ fn create_panel_surface(
     // laid out in CSS pixels; without the document scale the bar stops at
     // 44 device pixels and leaves an undrawn band at the bottom edge.
     let scale = runtime
-        .apply_output_scale(panel, panel_ui_scale(placement.output.shell_scale_percent))
+        .apply_output_scale(
+            panel,
+            panel_ui_scale(x_px_scale_percent(placement.output.shell_scale_percent)),
+        )
         .map(|_| ())
         .map_err(|error| format!("panel ui scale: {error:?}"));
     // The gradient fade image defaults to the Start logo across the whole bar; hide it before
@@ -1045,6 +1048,28 @@ fn status_popup_config(
 
 fn checked_size(value: i32) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| format!("invalid surface size {value}"))
+}
+
+/// Panel and X-geometry scale in percent for an output: the larger of the native X device scale
+/// (`_FLAMEWM_DEVICE_SCALE`, the largest live output scale) and the output's own `shell_scale_percent`.
+/// XWayland clients render at the native scale, so a 100% output on a 125% X root still gets 125 X px
+/// per logical px. Plain X11 (no device property) falls back to the output's own scale.
+#[must_use]
+pub fn x_px_scale_percent(output_scale_percent: u16) -> u16 {
+    let native = (native_device_scale_thousandths() + 5) / 10;
+    u16::try_from(native)
+        .unwrap_or(PANEL_UI_SCALE_PERCENT_MIN)
+        .max(output_scale_percent)
+}
+
+/// Shared X scale for shell surfaces on `output` (no output in view: 100). Every X-coordinate size
+/// uses this, never the output's own `shell_scale_percent` alone, so one bar/menu/popup matches
+/// the XWayland root on every output.
+#[must_use]
+pub fn output_x_scale_percent(output: Option<&flamewm_api::display::OutputSnapshot>) -> u16 {
+    x_px_scale_percent(output.map_or(PANEL_UI_SCALE_PERCENT_MIN, |output| {
+        output.shell_scale_percent
+    }))
 }
 
 /// Accepted `shell_scale_percent` range for [`panel_ui_scale`], in percent.

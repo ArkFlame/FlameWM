@@ -224,7 +224,9 @@ impl ShellLoop {
         } else {
             projection::dock_status_width(&snapshot.system, items)
         };
-        let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
+        let scale = flamewm_shell::runtime::panel_ui_scale(
+            flamewm_shell::runtime::output_x_scale_percent(Some(output)),
+        );
         // Layout and frame are the expensive part of a menu-open tick: pointer motion keeps
         // calling sync_dock, so reuse them while every input but the menu itself is unchanged.
         let layout_key = DockLayoutKey {

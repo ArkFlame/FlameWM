@@ -101,8 +101,7 @@ const TRAY_WEATHER_GLYPH_IDS: &[&str] = &[
 /// how desktop entries request icons.
 #[must_use]
 pub fn task_icon_px(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
-    let scale =
-        crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent));
+    let scale = crate::runtime::panel_ui_scale(crate::runtime::output_x_scale_percent(output));
     (TASK_ICON_LOGICAL_PX * scale).round() as u32
 }
 
@@ -112,8 +111,7 @@ pub fn task_icon_px(output: Option<&flamewm_api::display::OutputSnapshot>) -> u3
 /// the legacy `1.0f32.to_bits()` the no-output entry point passes.
 #[must_use]
 fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
-    crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent))
-        .to_bits()
+    crate::runtime::panel_ui_scale(crate::runtime::output_x_scale_percent(output)).to_bits()
 }
 
 /// Effective shell-scale percent for `scale_percent`, derived from
@@ -545,7 +543,7 @@ pub(crate) fn project_taskbar_height(
     let Some(panel) = view.panel else {
         return Ok(());
     };
-    let scale_percent = view.output.map_or(100, |output| output.shell_scale_percent);
+    let scale_percent = crate::runtime::output_x_scale_percent(view.output);
     let (width, height) = taskbar_css_size(panel, scale_percent);
     document.size("taskbar", width, height)?;
     let (left, top) = taskbar_css_offset(panel, scale_percent);
@@ -682,8 +680,7 @@ fn task_icon_css_edge() -> f32 {
 /// at most 1 px — exact per-rect sizing would need the laid-out CSS origin.
 #[must_use]
 pub fn task_icon_device_px(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
-    let scale =
-        crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent));
+    let scale = crate::runtime::panel_ui_scale(crate::runtime::output_x_scale_percent(output));
     (task_icon_css_edge() * scale).round() as u32
 }
 
@@ -1114,7 +1111,7 @@ pub(crate) fn last_tray_button_budget() -> usize {
 pub(crate) fn task_slot_capacity_for_view(view: &PanelView<'_>) -> usize {
     task_slot_capacity_for_panel(
         view.panel,
-        view.output.map_or(100, |output| output.shell_scale_percent),
+        crate::runtime::output_x_scale_percent(view.output),
         tray_button_budget(&view.snapshot.system, view.items),
     )
 }
@@ -1273,7 +1270,7 @@ pub(crate) fn panel_usage_fits(view: &PanelView<'_>) -> bool {
     let Some(panel) = view.panel else {
         return false;
     };
-    let scale = view.output.map_or(100, |output| output.shell_scale_percent);
+    let scale = crate::runtime::output_x_scale_percent(view.output);
     let length = if panel.edge.is_horizontal() {
         taskbar_css_width(panel.geometry.width, scale)
     } else {

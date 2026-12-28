@@ -79,7 +79,9 @@ impl ShellLoop {
                 let geometry = output.geometry;
                 output_bounds = Some(geometry);
                 let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
-                let scale = flamewm_shell::runtime::panel_ui_scale(output.shell_scale_percent);
+                let scale = flamewm_shell::runtime::panel_ui_scale(
+                    flamewm_shell::runtime::output_x_scale_percent(Some(output)),
+                );
                 let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
                 let inset = if taskbar_shown && dock_edge(panel.edge) == frame.edge {
                     if frame.edge.is_vertical() {

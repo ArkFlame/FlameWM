@@ -2548,7 +2548,7 @@ fn project_panel_critical(
         .and_then(|(_, output)| surfaces.placement_for_output(output))
         .map_or(async_projection::START_ICON_PX, |placement| {
             async_projection::start_icon_device_px(crate::runtime::panel_ui_scale(
-                placement.output.shell_scale_percent,
+                crate::runtime::x_px_scale_percent(placement.output.shell_scale_percent),
             ))
         });
     runtime

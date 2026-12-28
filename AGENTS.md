@@ -93,6 +93,10 @@ The user must never see an upscaled (blurry) screen. Full history: `docs/XWAYLAN
 
 Do:
 - Run XWayland at the **largest** live output scale (`xwayland_client_scale_for` = `Scale::largest`).
+- X-coordinate sizing uses the shared X coordinate scale (`_FLAMEWM_DEVICE_SCALE`, the largest output
+  scale; `panel_coordinate_scale_percent`, `shell_scale` via `runtime::x_px_scale_percent` / `runtime::output_x_scale_percent`), never one
+  output's own `shell_scale_percent`. Per-output scale only drives compositor rendering. A 100% output
+  in a mixed setup has 1.25 X px per logical px: its taskbar is 44 logical = 55 X px, like the 125% one.
 - Fix wrong size, offset or menu position on one screen in the client or geometry conversion
   (`_FLAMEWM_DEVICE_SCALE`, logical px, live rescale), never by changing the XWayland scale policy.
 - Verify every scaling change with `scripts/check-mixed-scale` (both scenarios) AND look for

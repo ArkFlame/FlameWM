@@ -108,8 +108,10 @@ pub fn project_panel_for_changed_reporting(
 /// the retained key mask it behind an unchanged CSS-size raster.
 #[must_use]
 fn tray_device_scale_bits(output: Option<&flamewm_api::display::OutputSnapshot>) -> u32 {
-    crate::runtime::panel_ui_scale(output.map_or(100, |output| output.shell_scale_percent))
-        .to_bits()
+    crate::runtime::panel_ui_scale(output.map_or(100, |output| {
+        crate::runtime::x_px_scale_percent(output.shell_scale_percent)
+    }))
+    .to_bits()
 }
 
 /// Whether every panel record's retained tray state already equals the state
@@ -340,14 +342,18 @@ pub(super) fn project_panel_geometry(
     crate::projection::record_tray_button_budget(tray_buttons);
     let capacity = crate::projection::task_slot_capacity_for_panel(
         view.panel,
-        view.output.map_or(100, |output| output.shell_scale_percent),
+        view.output.map_or(100, |output| {
+            crate::runtime::x_px_scale_percent(output.shell_scale_percent)
+        }),
         tray_buttons,
     );
     let (rendered, overflow) =
         crate::projection::task_slot_split(slot_count, view.items.activities, capacity);
     let key = PanelGeometryKey {
         panel: view.panel.cloned(),
-        scale_percent: view.output.map_or(100, |output| output.shell_scale_percent),
+        scale_percent: view.output.map_or(100, |output| {
+            crate::runtime::x_px_scale_percent(output.shell_scale_percent)
+        }),
         factor_bits: crate::taskbar_scale::factor().to_bits(),
         rendered,
         overflow,

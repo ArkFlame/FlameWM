@@ -234,7 +234,9 @@ impl ShellLoop {
             .outputs
             .iter()
             .find(|candidate| &candidate.id == output)?;
-        let scale = panel_ui_scale(display.shell_scale_percent);
+        let scale = panel_ui_scale(crate::runtime::x_px_scale_percent(
+            display.shell_scale_percent,
+        ));
         let rect = tooltip::card_rect(button, strip, placement.edge, display.geometry, scale);
         Some((rect, scale))
     }

@@ -164,7 +164,9 @@ pub fn fullscreen_focus_target(snapshot: &ShellSnapshot) -> Option<(Rect, f32)> 
         .map(|candidate| {
             (
                 candidate.geometry,
-                f32::from(candidate.shell_scale_percent) / 100.0,
+                f32::from(crate::runtime::x_px_scale_percent(
+                    candidate.shell_scale_percent,
+                )) / 100.0,
             )
         })
 }
@@ -183,7 +185,9 @@ pub fn output_targets(snapshot: &ShellSnapshot) -> Vec<(Rect, f32)> {
         .map(|output| {
             (
                 output.geometry,
-                f32::from(output.shell_scale_percent) / 100.0,
+                f32::from(crate::runtime::x_px_scale_percent(
+                    output.shell_scale_percent,
+                )) / 100.0,
             )
         })
         .collect()

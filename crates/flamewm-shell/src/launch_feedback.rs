@@ -280,9 +280,7 @@ impl LaunchFeedback {
             return Ok(expiry);
         };
         let output = output_at(displays, px, py);
-        let scale = output
-            .map_or(100, |o| u32::from(o.shell_scale_percent))
-            .clamp(50, 400);
+        let scale = u32::from(crate::runtime::output_x_scale_percent(output)).clamp(50, 400);
         let side = ((BASE_ICON as u32 * scale + 50) / 100).clamp(8, 64);
         // Compare borrowed sequence fields before allocating a new request key.
         // Pointer updates must not clone app IDs/icons on every active poll.

@@ -151,11 +151,9 @@ impl ShellLoop {
         // Record this output's device-pixel icon edge before projecting, so
         // re-projections that carry no output in scope reuse it (mirrors the
         // launcher's `set_icon_device_px` in `project_launcher`).
-        if let Some(scale_percent) = self
-            .surfaces
-            .placement_for_output(output)
-            .map(|placement| placement.output.shell_scale_percent)
-        {
+        if let Some(scale_percent) = self.surfaces.placement_for_output(output).map(|placement| {
+            crate::runtime::x_px_scale_percent(placement.output.shell_scale_percent)
+        }) {
             let icon_px = async_projection::start_icon_device_px(
                 flamewm_shell::runtime::panel_ui_scale(scale_percent),
             );

@@ -340,7 +340,7 @@ impl ShellSurfaces {
             .for_output(output)
             .ok_or_else(|| self.output_unavailable("context menu", output))?;
         // A device-scale refresh leaves the scale percent unchanged, so the size stays valid.
-        let percent = panel.placement.output.shell_scale_percent;
+        let percent = x_px_scale_percent(panel.placement.output.shell_scale_percent);
         let logical = context_menu_size(rows);
         let size = flamewm_api::Size::new(
             flamewm_platform::panel::logical_to_physical(logical.width.max(0) as u16, percent),

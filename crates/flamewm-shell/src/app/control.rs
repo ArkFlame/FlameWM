@@ -911,7 +911,7 @@ pub(super) fn active_output_target(
     let osd_output =
         |output: &flamewm_api::display::OutputSnapshot| flamewm_shell::osd::OsdOutput {
             geometry: output.geometry,
-            scale_percent: output.shell_scale_percent,
+            scale_percent: flamewm_shell::runtime::x_px_scale_percent(output.shell_scale_percent),
             primary: output.primary,
             connected: output.connected,
         };
@@ -931,7 +931,7 @@ pub(super) fn active_output_target(
     let panel = surfaces.placement().output.clone();
     let panel = flamewm_shell::osd::OsdOutput {
         geometry: panel.geometry,
-        scale_percent: panel.shell_scale_percent,
+        scale_percent: flamewm_shell::runtime::x_px_scale_percent(panel.shell_scale_percent),
         primary: panel.primary,
         connected: panel.connected,
     };
