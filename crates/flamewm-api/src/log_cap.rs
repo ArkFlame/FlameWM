@@ -171,13 +171,26 @@ impl CappedWriter {
             if queued > 0 && queued + unit > self.max {
                 self.write_group(&buf[group.clone()]);
                 self.file = None;
-                let _ = rotate_generations(&self.path, self.keep);
+                let rotated = rotate_generations(&self.path, self.keep).is_ok();
                 self.reopen();
+                if !rotated {
+                    self.truncate_live();
+                }
                 group = group.end..group.end;
             }
             group.end += unit as usize;
         }
         self.write_group(&buf[group]);
+    }
+
+    /// Empties the open file after a rotation that could not run, so the cap still bounds the live
+    /// file. Without this the file would keep growing and every later write would retry the rotation.
+    fn truncate_live(&mut self) {
+        if let Some(file) = self.file.as_ref()
+            && file.set_len(0).is_ok()
+        {
+            self.len = 0;
+        }
     }
 
     /// One syscall for `bytes`, which never crosses a rotation point. Errors are dropped.
@@ -416,6 +429,25 @@ mod tests {
         assert!(generation_path(&log, 1).exists());
         assert!(generation_path(&log, 2).exists());
         assert!(!generation_path(&log, 3).exists());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn writer_keeps_the_cap_when_rotation_cannot_run() {
+        let dir = scratch("cap-refused");
+        let log = dir.join("wayland-session.9-10.log");
+        // A non-empty directory at the last generation makes `remove_file` fail, so every rotation
+        // is refused before anything is renamed.
+        let blocker = generation_path(&log, 2);
+        fs::create_dir_all(&blocker).expect("blocker dir");
+        fs::write(blocker.join("held"), b"x").expect("blocker file");
+        let mut writer = CappedWriter::new(log.clone(), 100, 2);
+        for _ in 0..50 {
+            writer.write_bytes(b"0123456789abcdef");
+        }
+        let current = fs::metadata(&log).expect("current").len();
+        assert!(current <= 100, "current {current}");
+        assert!(!generation_path(&log, 1).exists());
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
