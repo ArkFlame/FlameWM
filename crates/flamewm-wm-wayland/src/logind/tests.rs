@@ -444,6 +444,34 @@ pub(super) fn activation_switches_to_the_session_vt() {
     );
 }
 
+/// The production pre-activation check is a single read, so an inactive session is activated at once
+/// instead of after a multi-second poll. Validation reads `Active` once and the probe adds one more.
+#[test]
+pub(super) fn inactive_session_is_activated_without_a_validation_poll() {
+    let fake = Rc::new(FakeBus::new());
+    fake.active.set(false);
+    let bus: Rc<dyn Bus> = fake.clone();
+    LogindSession::open_with_bus_waiting(
+        bus,
+        Some("5"),
+        None,
+        ActiveWait::PROBE,
+        ActiveWait::IMMEDIATE,
+        Some(2),
+    )
+    .expect("activated without a validation poll");
+    let calls = fake.calls();
+    let first_activate = calls
+        .iter()
+        .position(|call| *call == Call::Activate)
+        .expect("Session.Activate was called");
+    let reads_before = calls[..first_activate]
+        .iter()
+        .filter(|call| **call == Call::Active)
+        .count();
+    assert!(reads_before <= 2, "expected at most two reads before Activate: {calls:?}");
+}
+
 /// Fail closed: a session logind will not activate must not be taken over, and control goes back.
 #[test]
 pub(super) fn still_inactive_after_activation_fails_closed() {

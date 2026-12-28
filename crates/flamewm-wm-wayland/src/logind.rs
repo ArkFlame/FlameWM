@@ -24,10 +24,10 @@
 //! logind has made the session the active one on its seat: the VT is still owned by the greeter while
 //! the session is being set up. `TakeControl` does not change that — it only hands us the devices —
 //! so this module activates the session itself, the way libseat (cosmic-comp) and wlroots' logind
-//! backend do: validation polls `Active` for a short bounded time (see [`ActiveWait`]), then
+//! backend do: validation reads `Active` once (see [`ActiveWait`]), then
 //! `org.freedesktop.login1.Session.Activate()` is called on our own session path, plus
 //! `org.freedesktop.login1.Seat.SwitchTo(XDG_VTNR)` when the session has a VT, and `Active` is
-//! polled again. The whole wait is bounded at ~5 s. Skipping the activation is what leaves a
+//! polled again until it reports true. The wait after activation is bounded at ~2 s. Skipping the activation is what leaves a
 //! compositor holding DRM master on a VT that still belongs to the greeter: the CRTC is taken and
 //! blanked, nothing is ever presented and our input/VT handling is never live.
 //!
@@ -481,6 +481,10 @@ struct Inner {
     /// The sleep delay inhibitor, held while the session is live. `None` after a release for suspend
     /// and when `Inhibit` failed (fail open: suspend then proceeds without waiting for us).
     sleep_inhibitor: Option<OwnedFd>,
+    /// Whether the session wants a sleep inhibitor. Cleared by a release for suspend and set again by
+    /// a re-take request, even one that lands during a bus reconnect. A reconnect takes the inhibitor
+    /// when this is set, so a resume that arrives mid-reconnect is never lost.
+    sleep_inhibit_wanted: bool,
 }
 
 /// Why the session asks logind for a sleep delay. Shown in `loginctl list-inhibitors`.
@@ -622,9 +626,10 @@ struct Validated {
 
 /// Bounded wait for the `Active` property, in logind property reads.
 ///
-/// libseat blocks until the seat is active, and a compositor is routinely started while the VT still
-/// belongs to the greeter. Ten reads over three seconds cover a normal session setup; after that the
-/// session is activated explicitly and one more short wait decides whether to proceed or fail.
+/// libseat does not wait for the greeter's VT to hand over: it activates the session itself. A session
+/// that is not active yet is therefore activated at once (see [`activate`]), and only the reads after
+/// that are waited for. The startup log of a healthy login spent 2779 ms in the seat stage before
+/// `Session.Activate` was sent, because validation used to poll for three seconds first.
 #[derive(Clone, Copy, Debug)]
 struct ActiveWait {
     attempts: usize,
@@ -632,17 +637,17 @@ struct ActiveWait {
 }
 
 impl ActiveWait {
-    /// The validation budget: 10 × 300 ms.
-    const DEFAULT: Self = Self {
-        attempts: 10,
-        interval: Duration::from_millis(300),
+    /// The pre-activation check: one read, no pause. The caller activates an inactive session next.
+    const PROBE: Self = Self {
+        attempts: 1,
+        interval: Duration::ZERO,
     };
 
-    /// The budget after `Session.Activate` + `Seat.SwitchTo`: 20 × 100 ms, so validation and
-    /// activation together stay bounded at ~5 s.
+    /// The budget after `Session.Activate` + `Seat.SwitchTo`: 100 × 20 ms, about 2 s. The first read
+    /// happens without a pause, and the poll stops at the first read that reports `Active`.
     const AFTER_ACTIVATE: Self = Self {
-        attempts: 20,
-        interval: Duration::from_millis(100),
+        attempts: 100,
+        interval: Duration::from_millis(20),
     };
 
     /// The same number of reads without the pauses, so the tests exercise the polling loop itself.
@@ -776,8 +781,8 @@ fn is_own_session(bus: &dyn Bus, session_path: &str, uid: u32) -> Result<bool, L
 ///
 /// Only a user session on the expected seat may be controlled: a greeter or another seat's session
 /// belongs to somebody else, and taking control of it would steal their devices. A session of our
-/// own that is not active yet is waited for (see [`ActiveWait`]) instead of rejected; any other
-/// inactive session is still rejected.
+/// own that is not active yet is not rejected: it is reported inactive, and [`open_with_bus_waiting`]
+/// activates it at once (see [`ActiveWait`]). Any other inactive session is still rejected.
 fn validate_session(
     bus: &dyn Bus,
     session_path: &str,
@@ -888,7 +893,7 @@ impl LogindSession {
             bus,
             session_id,
             expected_seat,
-            ActiveWait::DEFAULT,
+            ActiveWait::PROBE,
             ActiveWait::AFTER_ACTIVATE,
             vt_number(),
         )
@@ -927,6 +932,7 @@ impl LogindSession {
             generation: 0,
             reconnect_bus: None,
             sleep_inhibitor: None,
+            sleep_inhibit_wanted: true,
         }));
         let events = EventQueue::new();
         let sleep = SleepQueue::new();
@@ -1100,11 +1106,11 @@ impl LogindSession {
     /// dropped (and its connection closed) when a step fails, so a half-restored bus never becomes
     /// live.
     fn reestablish(&self, bus: Rc<dyn Bus>) -> Result<(), LogindError> {
-        let (session_path, had_inhibitor, controlled) = {
+        let (session_path, inhibit_wanted, controlled) = {
             let inner = self.inner.borrow();
             (
                 inner.session_path.clone(),
-                inner.sleep_inhibitor.is_some(),
+                inner.sleep_inhibit_wanted,
                 inner.controlled,
             )
         };
@@ -1124,8 +1130,8 @@ impl LogindSession {
         }
         let active = bus.session_active(&session_path)?;
         // The old inhibitor belonged to the dead connection, so it is replaced. A deliberate
-        // release for suspend is not undone: only a held inhibitor is taken again.
-        let inhibitor = if had_inhibitor {
+        // release for suspend is not undone: only a wanted inhibitor is taken again.
+        let inhibitor = if inhibit_wanted {
             acquire_sleep_inhibitor(bus.as_ref())
         } else {
             None
@@ -1134,9 +1140,7 @@ impl LogindSession {
         inner.bus = bus;
         inner.active = active;
         inner.controlled = controlled;
-        if had_inhibitor {
-            inner.sleep_inhibitor = inhibitor;
-        }
+        inner.sleep_inhibitor = inhibitor;
         inner.generation = bump_generation(inner.generation);
         Ok(())
     }
@@ -1203,14 +1207,18 @@ impl LogindSession {
     /// descriptor is closed here, which is the release logind waits for; the caller does its scanout
     /// quiesce before calling this.
     pub fn release_sleep_inhibitor(&self) -> bool {
-        self.inner.borrow_mut().sleep_inhibitor.take().is_some()
+        let mut inner = self.inner.borrow_mut();
+        inner.sleep_inhibit_wanted = false;
+        inner.sleep_inhibitor.take().is_some()
     }
 
     /// Takes the sleep delay inhibitor again after resume. A no-op when one is already held. Fail open:
-    /// a refused `Inhibit` is logged and the session continues without it.
+    /// a refused `Inhibit` is logged and the session continues without it. While a reconnect is in
+    /// progress the want is recorded only: the reconnect takes the inhibitor on the fresh bus.
     pub fn retake_sleep_inhibitor(&self) {
         let bus = {
-            let inner = self.inner.borrow();
+            let mut inner = self.inner.borrow_mut();
+            inner.sleep_inhibit_wanted = true;
             if inner.sleep_inhibitor.is_some()
                 || inner.bus_error.is_some()
                 || inner.reconnect.is_some()
@@ -1728,5 +1736,26 @@ mod reconnect_tests {
         session.pump();
         assert!(!session.reconnecting());
         assert_eq!(session.bus_error().as_deref(), Some("connection closed"));
+    }
+
+    /// A resume that is drained while the bus is reconnecting must not lose the sleep inhibitor: the
+    /// re-take is recorded and the reconnect takes the inhibitor on the fresh bus.
+    #[test]
+    fn resume_during_reconnect_retakes_the_sleep_inhibitor_on_the_fresh_bus() {
+        let (session, old) = session();
+        let fresh = Rc::new(super::tests::FakeBus::new());
+        let fresh_bus: Rc<dyn Bus> = fresh.clone();
+        session.inner.borrow_mut().reconnect_bus = Some(Rc::new(move || Ok(fresh_bus.clone())));
+
+        assert!(session.release_sleep_inhibitor(), "released for suspend");
+        *old.pump_fault.borrow_mut() = Some("connection closed".to_owned());
+        session.pump();
+        assert!(session.reconnecting());
+
+        session.retake_sleep_inhibitor();
+        assert!(!session.holds_sleep_inhibitor(), "no bus to ask yet");
+        assert!(session.reconnect(), "the first attempt is immediate");
+        assert!(session.holds_sleep_inhibitor());
+        assert_eq!(fresh.count(&Call::Inhibit), 1);
     }
 }
