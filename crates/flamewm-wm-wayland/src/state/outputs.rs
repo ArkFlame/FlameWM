@@ -760,9 +760,7 @@ impl State {
     /// otherwise `XWayland` stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses
     /// this through `flamewm_space`, so panels and struts follow it.
     ///
-    /// Shared by every live output (see `xwayland_client_scale_for`). Mixed scales run at 1.0 and the
-    /// compositor scales each output itself: the largest scale left the other output's X clients
-    /// upscaled and its pointer offset.
+    /// Shared by every live output (see `xwayland_client_scale_for`).
     pub fn xwayland_scale(&self) -> Scale {
         if !xwayland_sharp_enabled() {
             return Scale::UNIT;
@@ -820,20 +818,10 @@ impl State {
 
 /// `XWayland` runs at the output scale (issue #501), so X clients are sharp by default. The escape
 /// hatch `FLAMEWM_XWAYLAND_SHARP=0` restores the old upscaled 1.0 buffers. Read once.
-/// `XWayland`'s client scale for the given live output scales. Every output at one scale gives that
-/// scale (sharp: the X root is device pixels on all of them). Mixed scales give [`Scale::UNIT`]: X
-/// clients then render at 1.0 and each output scales its own. Unscaled with no outputs. Order does
-/// not matter, so a hotplug that adds or drops an output re-derives the same answer.
+/// The largest live output scale, as `KWin` does: the X root holds enough pixels for the densest
+/// screen, and lower-scale screens are downscaled. Never below it, or the denser screen blurs.
 pub(crate) fn xwayland_client_scale_for<I: IntoIterator<Item = Scale>>(scales: I) -> Scale {
-    let mut scales = scales.into_iter();
-    let Some(first) = scales.next() else {
-        return Scale::UNIT;
-    };
-    if scales.all(|scale| scale == first) {
-        first
-    } else {
-        Scale::UNIT
-    }
+    Scale::largest(scales)
 }
 
 pub fn xwayland_sharp_enabled() -> bool {
@@ -863,52 +851,24 @@ mod tests {
         Scale::new(factor).expect("test scale is positive")
     }
 
-    /// Mixed output scales run XWayland at 1.0; uniform ones share their scale; a single output is its
-    /// own scale; hotplug order never changes the answer.
+    /// The densest output sets the XWayland scale, in any hotplug order, so no screen is upscaled.
     #[test]
-    fn xwayland_client_scale_is_shared_only_when_every_output_agrees() {
-        // Mixed: laptop 125% + HDMI 100%, in both orders.
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.25), scale(1.0)]),
-            Scale::UNIT
-        );
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.0), scale(1.25)]),
-            Scale::UNIT
-        );
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.0), scale(1.5), scale(1.25)]),
-            Scale::UNIT
-        );
-        // Uniform: every output at 125% keeps sharp XWayland.
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.25), scale(1.25)]),
-            scale(1.25)
-        );
-        // Single output and no output.
-        assert_eq!(xwayland_client_scale_for([scale(1.5)]), scale(1.5));
+    fn xwayland_client_scale_is_the_largest_output_scale() {
+        for (scales, want) in [
+            (vec![1.25, 1.0], 1.25),
+            (vec![1.0, 1.25], 1.25),
+            (vec![1.0, 1.5, 1.25], 1.5),
+            (vec![1.25, 1.25], 1.25),
+            (vec![1.0, 1.0], 1.0),
+            (vec![1.5], 1.5),
+        ] {
+            let got = xwayland_client_scale_for(scales.into_iter().map(scale));
+            assert_eq!(got, scale(want));
+        }
         assert_eq!(xwayland_client_scale_for(std::iter::empty()), Scale::UNIT);
-        // Hotplug: 125% alone, then a 100% HDMI joins (mixed), then a 125% HDMI joins (uniform again).
-        assert_eq!(xwayland_client_scale_for([scale(1.25)]), scale(1.25));
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.25), scale(1.0)]),
-            Scale::UNIT
-        );
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.25), scale(1.0), scale(1.25)]),
-            Scale::UNIT
-        );
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.0), scale(1.0)]),
-            Scale::UNIT
-        );
-        assert_eq!(
-            xwayland_client_scale_for([scale(1.25), scale(1.25)]),
-            scale(1.25)
-        );
     }
 
-    /// `carry_layers_from` treats "same output" as `previous == self.output`, and a renamed anchor
+    /// `carry_layers_from`
     /// is a new object even under a name it had before. Equality must stay object identity, or the
     /// carry would skip a replaced anchor (the orphaned-panel case) or move a live one.
     #[test]

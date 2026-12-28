@@ -7,7 +7,7 @@
 #   inner:  XWayland of the nested compositor (the X server the desktop and shell talk to)
 #
 # Scenarios:
-#   mixed    primary 125%, virtual 100%: _FLAMEWM_DEVICE_SCALE absent or 1000, per-output geometry,
+#   mixed    primary 125%, virtual 100%: _FLAMEWM_DEVICE_SCALE 1250, per-output geometry,
 #            fullscreen above the dock, right-click menu at the pointer, then the primary scale is
 #            changed to 150% and the virtual output's windows must not move.
 #   uniform  primary 125%, virtual 125%: _FLAMEWM_DEVICE_SCALE must read 1250.

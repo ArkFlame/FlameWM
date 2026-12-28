@@ -86,3 +86,20 @@ Lessons:
 - Staged Settings icons live under `assets/breeze/`, not `assets/web/breeze/`.
 - A new executable in `scripts/` must be listed in `packaging/source-manifest.txt`, or `scripts/build-deb` stops.
 - Run `cargo clippy` by itself (seconds when warm); chaining the test suite after it is what takes minutes.
+
+## Display scaling and blur (user order, permanent, all agents and subagents)
+
+The user must never see an upscaled (blurry) screen. Full history: `docs/XWAYLAND-SCALING.md`.
+
+Do:
+- Run XWayland at the **largest** live output scale (`xwayland_client_scale_for` = `Scale::largest`).
+- Fix wrong size, offset or menu position on one screen in the client or geometry conversion
+  (`_FLAMEWM_DEVICE_SCALE`, logical px, live rescale), never by changing the XWayland scale policy.
+- Verify every scaling change with `scripts/check-mixed-scale` (both scenarios) AND look for
+  sharpness: a nested geometry PASS says nothing about blur.
+- State any visual-quality cost to the user and get approval BEFORE shipping it.
+
+Do not:
+- Never run XWayland below the largest output scale (no 1.0 "for mixed scales", no default
+  `FLAMEWM_XWAYLAND_SHARP=0`). Shipped in 0.2.92-0.2.95: the whole 125% screen was blurry.
+- Never call an upscale "slightly soft" or trade sharpness for another bug fix.

@@ -9,14 +9,20 @@ Scope:
 - KWin / Plasma: vendored trees under `.vendor/` (`kwin-master`, `kwin-full`, `kwin`, `plasma-workspace`, `plasma-desktop`). Paths are relative to the repo root.
 - Symptom under study: at 125% with mixed outputs (one 125% panel, one 100% HDMI), sharp XWayland seemed to misplace clicks and the taskbar, so the session env sets `FLAMEWM_XWAYLAND_SHARP=0`.
 
+## 0. Rules (do not repeat the 0.2.92-0.2.95 blur)
+
+XWayland runs at the largest live output scale, never lower. Running it at 1.0 for mixed scales made
+the 125% screen blurry. Size or offset bugs on another screen are fixed in clients and geometry
+conversion, not by lowering this scale. See "Display scaling and blur" in `AGENTS.md`.
+
 ## 1. Mechanism in one paragraph
 
 Sharp mode (default since 2026-12-24) runs XWayland at one client scale for the whole X screen,
 so an X pixel is a device pixel. The client scale is the shared output scale when every live output
-has the same one. When outputs differ (laptop 125% + HDMI 100%) it is 1.0, and the compositor scales
-each output's X clients itself, so each output keeps its own size and pointer mapping. The rule is
-`xwayland_client_scale_for` in `outputs.rs`. The old largest-scale rule (KWin's, `.vendor/kwin-master/src/workspace.cpp:696-709`)
-offset and shrank the other output. X geometry is `logical * client_scale`. Fallback
+has the same one. When outputs differ (laptop 125% + HDMI 100%) it is the largest one, so no screen is
+upscaled; lower-scale screens are downscaled. FlameWM clients size in logical px from the published
+scale, so sizes match per screen. The rule is `xwayland_client_scale_for` in `outputs.rs` (KWin,
+`.vendor/kwin-master/src/workspace.cpp:696-709`). A 1.0 rule for mixed scales was tried in 0.2.92-0.2.95 and blurred the 125% screen. X geometry is
 (`FLAMEWM_XWAYLAND_SHARP=0`) keeps the client scale at 1.0, so X buffers are upscaled by the
 compositor at fractional scales (the blur). The switch is read once per process (`OnceLock`) and
 only the exact string `0` turns it off (`crates/flamewm-wm-wayland/src/state/outputs.rs:813-825`).
