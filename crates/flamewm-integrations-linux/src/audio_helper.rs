@@ -11,10 +11,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use flamewm_api::system::{
     AudioDefaultInputAction, AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot,
@@ -34,14 +37,14 @@ pub const HELPER_BINARY: &str = "flamewm-audio-helper";
 /// never a fixed short tick.
 const RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
 const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest Drop waits for the writer and reader threads. Drop runs on the compositor thread, so a
+/// thread that is still blocked after this is detached rather than joined.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Cap on queued ordered requests. Value requests coalesce per target instead of queueing.
 const ORDERED_CAP: usize = 32;
 /// Cap on distinct targets with a pending value, so the latest-value map stays bounded too.
 const PENDING_VALUES_CAP: usize = 64;
-/// Longest a caller waits for queue room before its request fails with Unavailable. The caller is
-/// the compositor thread, so a stalled helper must not hold it for longer than this.
-const ENQUEUE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 const WRITER_STOPPED: &str = "audio helper writer thread is not running";
 const QUEUE_FULL: &str = "audio helper request queue is full";
 
@@ -84,6 +87,53 @@ struct Process {
     /// It stays set until the reader records its verdict (backoff or none), and no request may
     /// spawn or check the backoff in between; see `Core::await_reap`.
     reaping: bool,
+    /// Reader threads of the sessions started so far. Finished ones are pruned on each spawn; Drop
+    /// waits a bounded time for the rest.
+    readers: Vec<JoinHandle<()>>,
+}
+
+/// Count of the writer and reader threads still running. Drop waits on it with a deadline instead
+/// of joining, so a thread blocked on a pipe that outlives the helper cannot hang the caller.
+#[derive(Default)]
+struct Liveness {
+    running: Mutex<usize>,
+    idle: Condvar,
+}
+
+/// Held by one thread for its lifetime. Dropping it, whether the thread ran or its spawn failed,
+/// releases the count.
+struct LiveGuard(Arc<Liveness>);
+
+impl Liveness {
+    fn enter(self: &Arc<Self>) -> LiveGuard {
+        *lock(&self.running) += 1;
+        LiveGuard(Arc::clone(self))
+    }
+
+    /// Waits until no thread is running or `deadline` passes, whichever comes first.
+    fn wait_idle(&self, deadline: std::time::Instant) {
+        let mut running = lock(&self.running);
+        while *running > 0 {
+            let Some(timeout) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return;
+            };
+            running = self
+                .idle
+                .wait_timeout(running, timeout)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        let mut running = lock(&self.0.running);
+        *running -= 1;
+        if *running == 0 {
+            self.0.idle.notify_all();
+        }
+    }
 }
 
 /// Per-target latest value or ordered action waiting for the writer thread.
@@ -137,10 +187,10 @@ enum Pop {
 }
 
 impl RequestQueue {
-    /// Queue one request. Waits at most `ENQUEUE_WAIT` for room when a cap is reached, and never
-    /// waits on the helper itself. Returns the reason when the request was not queued.
+    /// Queue one request without waiting. The caller is the compositor thread, and a full queue means
+    /// the writer is stalled, so the request is refused at once. Returns the reason when it was not
+    /// queued.
     fn push(&self, request: AudioRequest) -> Result<(), &'static str> {
-        let deadline = std::time::Instant::now() + ENQUEUE_WAIT;
         let mut state = lock(&self.state);
         if state.closed {
             return Err(WRITER_STOPPED);
@@ -150,13 +200,8 @@ impl RequestQueue {
             return Ok(());
         }
         if let Some(key) = request.coalesce_key() {
-            state = self
-                .wait_for_room(state, deadline, |queue| {
-                    queue.latest.contains_key(&key) || queue.latest.len() < PENDING_VALUES_CAP
-                })
-                .ok_or(QUEUE_FULL)?;
-            if state.closed {
-                return Err(WRITER_STOPPED);
+            if !state.latest.contains_key(&key) && state.latest.len() >= PENDING_VALUES_CAP {
+                return Err(QUEUE_FULL);
             }
             state.next_seq = state.next_seq.wrapping_add(1);
             let version = state.next_seq;
@@ -164,11 +209,8 @@ impl RequestQueue {
                 .latest
                 .insert(key, VersionedRequest { version, request });
         } else {
-            state = self
-                .wait_for_room(state, deadline, |queue| queue.ordered.len() < ORDERED_CAP)
-                .ok_or(QUEUE_FULL)?;
-            if state.closed {
-                return Err(WRITER_STOPPED);
+            if state.ordered.len() >= ORDERED_CAP {
+                return Err(QUEUE_FULL);
             }
             state.next_seq = state.next_seq.wrapping_add(1);
             let seq = state.next_seq;
@@ -179,28 +221,6 @@ impl RequestQueue {
         }
         self.wake.notify_all();
         Ok(())
-    }
-
-    /// Wait until `has_room` holds, the queue closes, or `deadline` passes. Returns the guard when
-    /// the caller may proceed (room or closed), or None when the deadline passed with no room.
-    fn wait_for_room<'a>(
-        &'a self,
-        mut state: MutexGuard<'a, QueueState>,
-        deadline: std::time::Instant,
-        has_room: impl Fn(&QueueState) -> bool,
-    ) -> Option<MutexGuard<'a, QueueState>> {
-        while !has_room(&state) && !state.closed {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            state = self
-                .wake
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        Some(state)
     }
 
     /// Take the next request. With `hold_until`, waits for that instant first so a request queued
@@ -326,6 +346,8 @@ struct Core {
     requests: Arc<RequestQueue>,
     /// Notified when a reader thread records its verdict and clears `Process::reaping`.
     reaped: Arc<Condvar>,
+    /// Counts the writer and reader threads, so Drop can wait for them with a bound.
+    live: Arc<Liveness>,
 }
 
 /// Lazily spawned audio helper; holds no libpulse state in the WM process.
@@ -373,11 +395,16 @@ impl AudioHelper {
             process: Arc::new(Mutex::new(Process::default())),
             requests: Arc::clone(&requests),
             reaped: Arc::new(Condvar::new()),
+            live: Arc::new(Liveness::default()),
         });
         let writer_core = Arc::clone(&core);
+        let writer_live = core.live.enter();
         let writer = thread::Builder::new()
             .name("flamewm-audio-writer".to_owned())
-            .spawn(move || writer_core.run_writer())
+            .spawn(move || {
+                let _live = writer_live;
+                writer_core.run_writer();
+            })
             .map_err(|error| FlameError::new(ErrorCode::IoFailure, error.to_string()))?;
         Ok(Self {
             core,
@@ -407,9 +434,8 @@ impl AudioHelper {
         self.send(&AudioRequest::DefaultInput(action))
     }
 
-    /// Queue one request for the writer thread. Never waits on the helper, and waits for queue room
-    /// for at most `ENQUEUE_WAIT`; fails with Unavailable when the writer has stopped or the queue
-    /// stays full.
+    /// Queue one request for the writer thread. Never waits, on the helper or on queue room; fails
+    /// with Unavailable when the writer has stopped or the queue is full.
     fn send(&self, request: &AudioRequest) -> FlameResult<()> {
         let queue = self.requests.as_ref().ok_or_else(writer_stopped)?;
         queue
@@ -572,16 +598,23 @@ impl Core {
         let callback = Arc::clone(&self.on_snapshot);
         let shared = Arc::clone(&self.process);
         let reaped = Arc::clone(&self.reaped);
+        // Counted under the process lock; Drop sets `shutdown` under that lock, so it sees this thread.
+        let live = self.live.enter();
         // The reader blocks on the process lock until the session below is installed, so it can
         // never see its own session missing and skip the reap.
-        let reader = thread::Builder::new()
+        let Ok(reader) = thread::Builder::new()
             .name("flamewm-audio-reader".to_owned())
-            .spawn(move || read_events(stdout, &callback, &shared, &reaped, id));
-        if reader.is_err() {
+            .spawn(move || {
+                let _live = live;
+                read_events(stdout, &callback, &shared, &reaped, id);
+            })
+        else {
             drop(process);
             retire(child);
             return false;
-        }
+        };
+        process.readers.retain(|handle| !handle.is_finished());
+        process.readers.push(reader);
         process.session = Some(Session {
             id,
             child,
@@ -597,6 +630,8 @@ impl Core {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            // Its own group, so `kill_helper_tree` also reaches anything the helper started.
+            .process_group(0)
             .spawn()
             .map_err(|error| {
                 FlameError::new(
@@ -647,22 +682,31 @@ impl Core {
 
 impl Drop for AudioHelper {
     fn drop(&mut self) {
-        // Mark shutdown and take the live session under the lock, then kill it outside the lock.
-        // The kill unblocks a writer stuck on a full stdin pipe; `shutdown` stops a writer that is
-        // still spawning from installing a new helper. Then close the queue (waking any backoff
-        // wait) and join the writer.
-        let session = {
+        // Runs on the compositor thread, so every wait here is bounded. Mark shutdown and take the
+        // live session and the thread handles under the lock, then kill the session outside it. The
+        // kill unblocks a writer stuck on a full stdin pipe; `shutdown` stops a writer that is still
+        // spawning from installing a new helper (readers are spawned under the same lock, after that
+        // check), and stops readers and `publish_unavailable` from emitting. Then close the queue
+        // (waking any backoff wait) and wait up to `SHUTDOWN_GRACE` for the threads to finish.
+        let (session, handles) = {
             let mut process = lock(&self.core.process);
             process.shutdown = true;
-            process.session.take()
+            (process.session.take(), std::mem::take(&mut process.readers))
         };
         if let Some(session) = session {
             retire(session.child);
         }
         self.requests.take();
         self.core.requests.close();
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        let writer = self.writer.take();
+        self.core.live.wait_idle(std::time::Instant::now() + SHUTDOWN_GRACE);
+        // A finished thread is joined at once. One still blocked on a pipe that a process outside
+        // the helper's group holds open is detached: it ends when that pipe closes, and it emits
+        // nothing meanwhile because `shutdown` is set.
+        for handle in writer.into_iter().chain(handles) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -705,8 +749,16 @@ fn read_events(
         };
         match decoder.push_line(line) {
             Ok(Some(snapshot)) => {
+                // Lock order is callback, then process (as in `publish_unavailable`). `shutdown` is
+                // checked under both, so nothing is emitted once Drop has begun.
+                let Ok(mut emit) = callback.lock() else {
+                    continue;
+                };
                 {
                     let mut state = lock(process);
+                    if state.shutdown {
+                        break;
+                    }
                     state.last_generation = snapshot.generation;
                     state.last_server_generation = snapshot.server_generation;
                     // Only a helper that connected to its backend clears the backoff.
@@ -714,9 +766,7 @@ fn read_events(
                         state.failures = 0;
                     }
                 }
-                if let Ok(mut emit) = callback.lock() {
-                    emit(snapshot);
-                }
+                emit(snapshot);
             }
             Ok(None) => {}
             Err(_) => decoder = SnapshotDecoder::default(),
@@ -746,7 +796,7 @@ fn read_events(
     let Some(Session { mut child, .. }) = taken else {
         return;
     };
-    let _ = child.kill();
+    kill_helper_tree(&mut child);
     let crashed = child.wait().is_ok_and(|status| !status.success());
     // The verdict and the cleared flag share one critical section, so a waiting request wakes to
     // either a backoff or a clean slate, never to the gap between them. A clean exit arms nothing.
@@ -783,13 +833,22 @@ fn reap_exited(process: &mut Process) -> Option<ExitStatus> {
     }
 }
 
+/// Kill the helper and every process in its group, so a grandchild that inherited the helper's
+/// pipes dies too and the reader sees EOF. Must run before the child is reaped: the group id is the
+/// leader's pid, and that pid is not reused while the group still has members, so the signal
+/// cannot reach a stranger.
+fn kill_helper_tree(child: &mut Child) {
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    let _ = child.kill();
+}
+
 /// Stop and collect a helper that is no longer usable. Returns its status when it is already
 /// collected. Callers take the child out of the process lock first, so a child stuck in
 /// uninterruptible I/O never holds that lock in `wait`: an exit that is not yet visible goes to a
 /// detached reaper. The one caller that still runs it under the lock is `reap_exited`'s error
 /// path, which needs a failing `waitpid`; it does no I/O on the helper.
 fn retire(mut child: Child) -> Option<ExitStatus> {
-    let _ = child.kill();
+    kill_helper_tree(&mut child);
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
@@ -803,13 +862,17 @@ fn retire(mut child: Child) -> Option<ExitStatus> {
 }
 
 /// Publish Unavailable with the last seen generations so the host accepts the state change
-/// and repeated failures dedupe instead of republishing on every retry.
+/// and repeated failures dedupe instead of republishing on every retry. Nothing is published after
+/// Drop has begun. Lock order is callback, then process, as in `read_events`.
 fn publish_unavailable(callback: &Mutex<SnapshotCallback>, process: &Mutex<Process>) {
+    let mut emit = lock(callback);
     let (generation, server_generation) = {
         let state = lock(process);
+        if state.shutdown {
+            return;
+        }
         (state.last_generation, state.last_server_generation)
     };
-    let mut emit = lock(callback);
     emit(AudioSnapshot {
         availability: ServiceAvailability::Unavailable,
         generation,
@@ -887,6 +950,47 @@ mod tests {
             pid.is_some() && helper.child_pid().is_none()
         });
         pid.expect("spawned child pid")
+    }
+
+    // REGRESSION: the compositor calls `send`, so a full queue must refuse at once instead of
+    // holding the caller for room. Distinct endpoints fill the value map to its cap.
+    #[test]
+    fn full_value_queue_refuses_a_new_target_without_waiting() {
+        let queue = RequestQueue::default();
+        for index in 0..PENDING_VALUES_CAP {
+            let target = AudioTarget::Endpoint {
+                id: u32::try_from(index).expect("small index"),
+                kind: AudioEndpointKind::Sink,
+            };
+            let action = AudioVolumeAction {
+                target,
+                ..volume_action()
+            };
+            queue
+                .push(AudioRequest::Volume(action))
+                .expect("room below the cap");
+        }
+        let extra = AudioVolumeAction {
+            target: AudioTarget::Endpoint {
+                id: u32::try_from(PENDING_VALUES_CAP).expect("small index"),
+                kind: AudioEndpointKind::Sink,
+            },
+            ..volume_action()
+        };
+        assert_eq!(
+            queue.push(AudioRequest::Volume(extra)),
+            Err(QUEUE_FULL),
+            "a target beyond the cap is refused"
+        );
+        let repeat = AudioVolumeAction {
+            percent: 7,
+            ..volume_action()
+        };
+        assert_eq!(
+            queue.push(AudioRequest::Volume(repeat)),
+            Ok(()),
+            "a known target still coalesces at the cap"
+        );
     }
 
     #[test]
@@ -1028,6 +1132,34 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "queueing 2000 requests blocked the caller for {:?}",
+            started.elapsed()
+        );
+    }
+
+    // REGRESSION: a grandchild that inherits the helper's stdout keeps the pipe open after the
+    // helper exits. Drop runs on the compositor thread, so it must return within its bound instead
+    // of joining the reader, and nothing may be emitted after it.
+    #[test]
+    fn drop_is_bounded_when_a_grandchild_holds_the_helper_stdout() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let helper = AudioHelper::new(
+            PathBuf::from("/bin/sh"),
+            vec![
+                "-c".to_owned(),
+                "sleep 30 & read _line; printf 'snapshot available 9 1 1 50 0 x\\nend\\n'; exit 0"
+                    .to_owned(),
+            ],
+            Box::new(move |snapshot| lock(&sink).push(snapshot)),
+        )
+        .expect("writer thread starts");
+        helper.request_snapshot().expect("request queued");
+        wait_for(|| !lock(&seen).is_empty());
+        let started = Instant::now();
+        drop(helper);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "dropping the helper waited {:?} for a grandchild",
             started.elapsed()
         );
     }
