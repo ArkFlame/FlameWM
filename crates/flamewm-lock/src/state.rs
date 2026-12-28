@@ -200,6 +200,17 @@ impl LockState {
             }
         }
     }
+
+    /// Charges a verdict whose attempt was cancelled or superseded. A wrong guess still counts
+    /// toward the backoff, so cancelling cannot be used to skip the delay. The verdict never changes
+    /// the status of the running attempt and never releases the lock.
+    pub fn finish_abandoned(&mut self, outcome: Outcome, now: Instant) {
+        if matches!(outcome, Outcome::Denied | Outcome::Unavailable) {
+            self.failures = self.failures.saturating_add(1);
+            let delay = delay_after_failures(self.failures);
+            self.locked_until = (!delay.is_zero()).then(|| now + delay);
+        }
+    }
 }
 
 fn edited_if(changed: bool) -> Effect {
@@ -305,6 +316,33 @@ mod tests {
             !state.accepts_input(now),
             "the fifth unavailable answer must wait"
         );
+    }
+
+    #[test]
+    fn abandoned_wrong_guesses_still_charge_the_backoff() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        for _ in 0..3 {
+            state.begin_authentication(now);
+            state.cancel_authentication();
+            state.finish_abandoned(Outcome::Denied, now);
+        }
+        // The fourth failure, on the live attempt, is the first one that waits: 2 s.
+        state.begin_authentication(now);
+        assert!(!state.finish(Outcome::Denied, now));
+        assert!(!state.accepts_input(now + Duration::from_secs(1)));
+        assert!(state.accepts_input(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn abandoned_verdicts_never_unlock_or_change_status() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        state.begin_authentication(now);
+        state.finish_abandoned(Outcome::Unlocked, now);
+        state.finish_abandoned(Outcome::PasswordExpired, now);
+        assert_eq!(state.status(), Status::Authenticating);
+        assert!(!state.accepts_input(now));
     }
 
     #[test]

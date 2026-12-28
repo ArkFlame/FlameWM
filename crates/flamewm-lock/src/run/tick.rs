@@ -117,8 +117,13 @@ impl LockLoop {
             }
         }
         wipe_keys(&mut batch.keys);
-        while let Ok(outcome) = self.outcome_rx.try_recv() {
+        while let Ok((attempt, outcome)) = self.outcome_rx.try_recv() {
             crate::pam::retire_probes_after_attempt(outcome);
+            if !self.state.attempt_is_current(attempt) {
+                // Cancelled or superseded: it may charge the backoff, nothing more.
+                self.state.finish_abandoned(outcome, now);
+                continue;
+            }
             if self.state.finish(outcome, now) {
                 if self.pending_root_geometry.is_some() {
                     self.pending_auth_success = true;

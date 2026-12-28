@@ -1236,6 +1236,8 @@ impl LockClient {
         // must not change the status of the attempt now running.
         if !self.state.attempt_is_current(attempt) {
             eprintln!("flamewm-lock: dropped a verdict from a cancelled attempt");
+            self.state
+                .finish_abandoned(outcome, std::time::Instant::now());
             return;
         }
         match outcome {

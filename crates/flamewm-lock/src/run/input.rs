@@ -79,6 +79,7 @@ impl LockLoop {
 
     pub(super) fn submit(&mut self) {
         let secret = self.state.begin_authentication(std::time::Instant::now());
+        let attempt = self.state.attempt();
         let user = self.username.clone();
         let outcome_tx = self.outcome_tx.clone();
         let waker = self.waker.clone();
@@ -93,13 +94,13 @@ impl LockLoop {
                 .unwrap_or(Outcome::Unavailable);
                 drop(secret);
                 // The receiver lives as long as the loop; a send error means it is gone.
-                let _ = outcome_tx.send(outcome);
+                let _ = outcome_tx.send((attempt, outcome));
                 // Apply the result at once instead of on the next idle tick.
                 let _ = waker.wake();
             });
         if spawned.is_err() {
             pam::record_failure("pam", "cannot spawn the PAM authentication worker");
-            let _ = self.outcome_tx.send(Outcome::Unavailable);
+            let _ = self.outcome_tx.send((attempt, Outcome::Unavailable));
             let _ = self.waker.wake();
         }
     }

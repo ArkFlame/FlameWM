@@ -175,7 +175,7 @@ fn lock_on(
     let keys = Rc::new(RefCell::new(KeyBatch::default()));
     let clicks = Rc::new(RefCell::new(Vec::<String>::new()));
     let control_signals = Rc::new(RefCell::new(Vec::<ControlSignal>::new()));
-    let (outcome_tx, outcome_rx) = mpsc::channel::<Outcome>();
+    let (outcome_tx, outcome_rx) = mpsc::channel::<(u64, Outcome)>();
     let (power_tx, power_rx) = mpsc::channel::<PowerEvent>();
     let (mut wake_reader, wake_writer) =
         UnixStream::pair().map_err(|error| format!("frame pacer socket: {error}"))?;
@@ -458,8 +458,9 @@ struct LockLoop {
     /// Reactor slot that wakes the loop for the next DPMS-on attempt; see `settle_display`.
     display_retry_at: Option<WakeDeadline>,
     username: String,
-    outcome_tx: Sender<Outcome>,
-    outcome_rx: Receiver<Outcome>,
+    /// Verdicts tagged with the attempt id they answer (see `LockState::attempt_is_current`).
+    outcome_tx: Sender<(u64, Outcome)>,
+    outcome_rx: Receiver<(u64, Outcome)>,
     unlocked: bool,
 }
 
