@@ -35,6 +35,7 @@ const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const SET: &str = "Set";
 const TRUSTED: &str = "Trusted";
+const RFKILL_BLOCKED: &str = "Bluetooth is blocked by a radio switch (rfkill)";
 pub const DEFAULT_ADAPTER: &str = "hci0";
 /// Match rules for the list. Sender filtering is done by the bus, not by this module.
 const MATCH_PROPERTIES: &str = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez'";
@@ -1385,9 +1386,7 @@ impl BluetoothDeviceControl {
         }
         // A change the radio switch forbids must fail visibly, not return Ok as if it applied.
         if self.rfkill_blocked.get() && self.state.borrow().powered != powered {
-            return Err(FlameError::unavailable(
-                "Bluetooth is blocked by a radio switch (rfkill)",
-            ));
+            return Err(FlameError::unavailable(RFKILL_BLOCKED));
         }
         self.request_power(powered)
     }
@@ -1403,8 +1402,17 @@ impl BluetoothDeviceControl {
             let _ = self.set_discovering(false);
         }
         let state = self.state.borrow();
-        if !state.available || self.rfkill_blocked.get() || state.powered == powered {
+        if !state.available || state.powered == powered {
             return Ok(());
+        }
+        if self.rfkill_blocked.get() {
+            // A blocked radio cannot be powered on: report that instead of a silent success. A
+            // power-off on a blocked radio needs no bus call, so it stays a quiet no-op.
+            return if powered {
+                Err(FlameError::unavailable(RFKILL_BLOCKED))
+            } else {
+                Ok(())
+            };
         }
         let link = self.link.borrow();
         let Some(pump) = link.pump.as_ref() else {
@@ -1932,6 +1940,43 @@ mod tests {
         // hci0 has no switch here, so a hard-wired hci0 read would wrongly report "not blocked".
         assert!(!adapter_rfkill_blocked_in(&root, "hci0"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Available adapter with the given power state, blocked by rfkill, and no bus link.
+    fn blocked_control(powered: bool) -> BluetoothDeviceControl {
+        let control = BluetoothDeviceControl {
+            link: absent_link(1, None),
+            state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
+            dormant: DormantWatch::new().expect("pair"),
+            rfkill_blocked: Cell::new(true),
+            rfkill_adapter: RefCell::new(ADAPTER.to_owned()),
+            rfkill_root: PathBuf::from(SYSFS_BLUETOOTH),
+            power_intent: None,
+            power_store: None,
+            power_restore: RefCell::new(StartupPowerRestore::default()),
+            user_power_toggled: Cell::new(false),
+            pending_power: Cell::new(None),
+        };
+        {
+            let mut state = control.state.borrow_mut();
+            state.available = true;
+            state.powered = powered;
+        }
+        control
+    }
+
+    #[test]
+    fn power_on_while_rfkill_blocked_reports_unavailable() {
+        let control = blocked_control(false);
+        let error = control.request_power(true).expect_err("blocked radio");
+        assert_eq!(error.code, flamewm_api::ErrorCode::Unavailable);
+        assert!(!control.state.borrow().powered);
+    }
+
+    #[test]
+    fn already_matching_power_while_rfkill_blocked_stays_ok() {
+        let control = blocked_control(true);
+        assert!(control.request_power(true).is_ok());
     }
 
     #[test]

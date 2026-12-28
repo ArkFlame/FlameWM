@@ -6,12 +6,14 @@
 //! forces the radio on: the system default stands.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flamewm_api::paths::XdgDirs;
 
 const FILE_NAME: &str = "bluetooth-power";
+static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerIntent {
@@ -59,15 +61,25 @@ pub fn load(path: &Path) -> Option<PowerIntent> {
         .and_then(|text| PowerIntent::parse(&text))
 }
 
-/// Writes through a sibling temp file and renames it into place, so a crash mid-write never
-/// leaves a truncated file that `load` would read back as unset.
+/// Writes through a sibling temp file, syncs it to disk, then renames it into place, so a crash
+/// mid-write never leaves a truncated file that `load` would read back as unset. Each save gets its
+/// own `<pid>.<n>.tmp` name (the same scheme as `removable_mounts`), so concurrent writers cannot
+/// truncate each other's temp file. A failed write or rename removes its temp file.
 pub fn save(path: &Path, intent: PowerIntent) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, format!("{}\n", intent.as_str()))?;
-    fs::rename(&tmp, path)
+    let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{sequence}.tmp", std::process::id()));
+    let written = fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(format!("{}\n", intent.as_str()).as_bytes())?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Startup decision, settled by the first adapter observation. Returns `true` at most once, and
@@ -145,5 +157,54 @@ mod tests {
         assert_eq!(PowerIntent::parse("1"), None);
         assert_eq!(PowerIntent::from_powered(false), PowerIntent::Off);
         assert_eq!(PowerIntent::Off.as_str(), "off");
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-bt-power-{tag}-{}-{}",
+            std::process::id(),
+            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn save_round_trips_and_leaves_no_temp_file() {
+        let dir = fresh_dir("ok");
+        let path = dir.join(FILE_NAME);
+        save(&path, PowerIntent::Off).expect("save");
+        assert_eq!(load(&path), Some(PowerIntent::Off));
+        assert_eq!(entry_names(&dir), vec![FILE_NAME.to_owned()]);
+        save(&path, PowerIntent::On).expect("second save");
+        assert_eq!(load(&path), Some(PowerIntent::On));
+        assert_eq!(entry_names(&dir), vec![FILE_NAME.to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rename_removes_its_temp_file() {
+        let dir = fresh_dir("rename");
+        // A directory at the target name makes the final rename fail after the temp file is written.
+        let path = dir.join(FILE_NAME);
+        fs::create_dir_all(&path).expect("blocking dir");
+        assert!(save(&path, PowerIntent::Off).is_err());
+        assert_eq!(entry_names(&dir), vec![FILE_NAME.to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
