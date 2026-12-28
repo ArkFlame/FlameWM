@@ -1,5 +1,4 @@
 use super::*;
-use x11rb::protocol::xproto::{KeyPressEvent, KeyReleaseEvent};
 
 #[test]
 fn grab_wait_is_bounded_by_the_deadline_and_the_retry_tick() {

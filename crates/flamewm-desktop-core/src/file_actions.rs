@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 
 /// Treat dangling symlinks as occupied directory entries too.
 fn path_entry_exists(path: &Path) -> bool {
@@ -181,6 +182,12 @@ fn is_case_only_rename(old: &Path, target: &Path) -> bool {
         return false;
     };
     old_meta.dev() == target_meta.dev() && old_meta.ino() == target_meta.ino()
+}
+
+/// The desktop's one `renameat2(RENAME_NOREPLACE)` call: `EEXIST` when `to` is taken. `EINVAL`,
+/// `ENOTSUP` and `ENOSYS` mean the filesystem lacks the flag, and the caller chooses the fallback.
+pub(crate) fn renameat_no_replace(from: &Path, to: &Path) -> Result<(), rustix::io::Errno> {
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
 }
 
 /// Rename `old` to `new` without replacing an existing destination.

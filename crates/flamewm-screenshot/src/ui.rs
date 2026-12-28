@@ -12,6 +12,8 @@ use x11rb::protocol::xproto::{
     ChangeGCAux, ConnectionExt as _, CoordMode, CreateGCAux, CreateWindowAux, EventMask, GrabMode,
     GrabStatus, ImageFormat, Point, Rectangle, WindowClass,
 };
+#[cfg(test)]
+use x11rb::protocol::xproto::{KeyPressEvent, KeyReleaseEvent};
 use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME};
 
 fn err(e: impl std::fmt::Display) -> String {

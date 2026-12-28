@@ -5,6 +5,9 @@
 pub const MAX_VOLUME_PERCENT: u8 = 150;
 /// Volume cap without "raise maximum volume" (over-amplification).
 pub const BASE_VOLUME_PERCENT: u8 = 100;
+/// Longest Wi-Fi secret in bytes accepted for submission and typed in the prompt. A WPA-PSK
+/// passphrase is at most 63 octets, a 64-digit hex key 64, and an SAE password 255.
+pub const MAX_WIFI_SECRET_BYTES: usize = 256;
 
 /// Volume cap for the shared "raise maximum volume" value: 150 when raised, else 100.
 #[must_use]

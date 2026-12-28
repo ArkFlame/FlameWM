@@ -46,37 +46,43 @@ impl<S: Copy + Eq> PopupState<S> {
     /// no-op while the controller still holds it.
     pub fn open<H: PopupHost<Surface = S>>(
         &mut self,
-        host: &mut H,
+        runtime: &mut H,
         surface: S,
     ) -> Result<(), UiBackendError> {
-        self.resync(&*host);
+        self.resync(&*runtime);
         if let Some(previous) = self.open {
             if previous == surface {
                 return Ok(());
             }
-            host.hide_popup(previous)?;
+            runtime.hide_popup(previous)?;
             self.open = None;
         }
-        host.show_popup(surface)?;
+        runtime.show_popup(surface)?;
         self.open = Some(surface);
         Ok(())
     }
 
     /// Hides the open popup, if any. A destroyed popup is forgotten without a hide.
-    pub fn close<H: PopupHost<Surface = S>>(&mut self, host: &mut H) -> Result<(), UiBackendError> {
-        self.resync(&*host);
+    pub fn close<H: PopupHost<Surface = S>>(
+        &mut self,
+        runtime: &mut H,
+    ) -> Result<(), UiBackendError> {
+        self.resync(&*runtime);
         let Some(surface) = self.open else {
             return Ok(());
         };
-        host.hide_popup(surface)?;
+        runtime.hide_popup(surface)?;
         self.open = None;
         Ok(())
     }
 
     /// Drops the recorded popup when the host no longer holds its surface. `open` and `close` call
     /// it; call it before reading [`Self::is_open`] or [`Self::active`] after a batch of events.
-    pub fn resync<H: PopupHost<Surface = S>>(&mut self, host: &H) {
-        if self.open.is_some_and(|surface| !host.popup_alive(surface)) {
+    pub fn resync<H: PopupHost<Surface = S>>(&mut self, runtime: &H) {
+        if self
+            .open
+            .is_some_and(|surface| !runtime.popup_alive(surface))
+        {
             self.open = None;
         }
     }

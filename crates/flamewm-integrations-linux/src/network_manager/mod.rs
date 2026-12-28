@@ -38,9 +38,8 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most unsaved access points one snapshot carries (saved and connected ones are always kept).
 const MAX_VISIBLE_ACCESS_POINTS: usize = 256;
-/// Longest Wi-Fi secret in bytes accepted for submission and typed in the prompt. A WPA-PSK
-/// passphrase is at most 63 octets, a 64-digit hex key 64, and an SAE password 255.
-pub const MAX_WIFI_SECRET_BYTES: usize = 256;
+// The cap is owned by `flamewm_api::system`, shared with the shell's secret buffer.
+pub use flamewm_api::system::MAX_WIFI_SECRET_BYTES;
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";

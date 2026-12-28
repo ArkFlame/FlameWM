@@ -1,5 +1,5 @@
 use super::*;
-use flamewm_integrations_linux::network_manager::MAX_WIFI_SECRET_BYTES;
+use flamewm_api::system::MAX_WIFI_SECRET_BYTES;
 
 /// Ephemeral Wi-Fi password buffer. Debug prints only its length, and clearing or dropping it
 /// wipes the whole allocation like the polkit password field. The value never leaves the helper

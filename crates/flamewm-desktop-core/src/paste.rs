@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
-    Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, XattrFlags, access, fchmod,
-    lgetxattr, lgetxattr_query, linkat, llistxattr, llistxattr_query, lsetxattr, open, openat,
-    renameat_with, statat, unlinkat,
+    Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, XattrFlags, access, fchmod, lgetxattr,
+    lgetxattr_query, linkat, llistxattr, llistxattr_query, lsetxattr, open, openat, statat,
+    unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -74,10 +74,11 @@ fn permission_denied(path: &Path) -> String {
     format!("{}: Permission denied", path.display())
 }
 
-/// Same-device rename that never replaces an existing entry (`renameat2` with `NOREPLACE`). A filesystem
-/// that rejects that flag (`EINVAL`, `ENOTSUP`, `ENOSYS`) gets [`rename_by_claim`] instead.
+/// Same-device rename that never replaces an existing entry (`renameat2` with `NOREPLACE`, issued by
+/// [`crate::file_actions::renameat_no_replace`]). A filesystem that rejects that flag (`EINVAL`,
+/// `ENOTSUP`, `ENOSYS`) gets [`rename_by_claim`] instead.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+    match crate::file_actions::renameat_no_replace(from, to) {
         Ok(()) => Ok(()),
         Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => rename_by_claim(from, to),
         Err(error) => Err(error.into()),
