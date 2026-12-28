@@ -143,15 +143,24 @@ pub fn key_state_from_wire(state: u32) -> Option<KeyState> {
     }
 }
 
+/// The primary output's logical size, the space pointer coordinates live in. The screencopy size is
+/// physical pixels, which on a scaled output would let a virtual pointer run past the output's edge.
+fn pointer_size(state: &State) -> (u32, u32) {
+    (
+        state.output_size.w.max(0) as u32,
+        state.output_size.h.max(0) as u32,
+    )
+}
+
 fn apply_relative(state: &mut State, dx: f64, dy: f64, time: u32) {
-    let size = state.screencopy_output_size();
+    let size = pointer_size(state);
     let current = (state.pointer.x, state.pointer.y);
     let (x, y) = relative_target(current, dx, dy, size);
     let _ = state.on_motion(Point::<f64, Logical>::from((x, y)), time);
 }
 
 fn apply_absolute(state: &mut State, x: u32, y: u32, x_extent: u32, y_extent: u32, time: u32) {
-    let size = state.screencopy_output_size();
+    let size = pointer_size(state);
     if let Some((x, y)) = absolute_target(x, y, x_extent, y_extent, size) {
         let _ = state.on_motion(Point::<f64, Logical>::from((x, y)), time);
     }

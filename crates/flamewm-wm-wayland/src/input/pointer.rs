@@ -1871,8 +1871,7 @@ impl State {
     /// the mirror; a stale entry would keep the implicit grab on one window after the session returns.
     /// Pending wake swallows are forgotten too, for the same reason: their releases never come.
     pub(crate) fn clear_forwarded_buttons() {
-        PRESSED_BUTTONS.with(|held| held.borrow_mut().clear());
-        LAST_PRESS.with(|grant| *grant.borrow_mut() = None);
+        forget_held_press();
         forget_swallowed_buttons();
     }
 
