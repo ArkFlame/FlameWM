@@ -278,18 +278,10 @@ pub fn direct_save_uri(dir: &std::path::Path, name: &str) -> Option<String> {
     if !dir.is_absolute() || !safe_file_name(name) {
         return None;
     }
-    let mut uri = String::from("file://");
-    let joined = dir.join(name);
-    for &byte in joined.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(byte as char);
-        } else {
-            uri.push('%');
-            uri.push(HEX[usize::from(byte >> 4)] as char);
-            uri.push(HEX[usize::from(byte & 0xf)] as char);
-        }
-    }
-    Some(uri)
+    // Same RFC 2483 encoding as `encode_uri_list`; drop its CRLF terminator. The output is ASCII.
+    let mut uri = encode_uri_list(&[dir.join(name)]);
+    uri.truncate(uri.len().saturating_sub(2));
+    String::from_utf8(uri).ok()
 }
 
 /// The action a source requested in `XdndPosition` (its `data[4]` atom). A source that gives no

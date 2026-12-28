@@ -159,9 +159,11 @@ pub(crate) fn capture_drawable_rect(
     // XImage data is owned by the XImage; copy out row by row honoring
     // bytes_per_line, bits_per_pixel, and server byte order.
     let data = unsafe { std::slice::from_raw_parts(head.data as *const u8, data_len) };
+    // Depth 24 is packed 3 bytes per pixel on servers that run a 24-bit framebuffer; 4 bytes only
+    // at 32 bpp. Treating 24 bpp as 4 bytes would shift every pixel after the first.
     let bytes_per_pixel = match bits_per_pixel {
-        24 | 32 => 4usize,
-        16 => 2usize,
+        24 => 3usize,
+        32 => 4usize,
         _ => {
             unsafe { XDestroyImage(image) };
             capture_log(&format!("unsupported-bpp bpp={bits_per_pixel}"));
@@ -222,12 +224,13 @@ pub(crate) fn capture_drawable_rect(
                         u32::from_le_bytes(raw) as u64
                     }
                 }
-                2 => {
-                    let raw = [data[off], data[off + 1]];
+                3 => {
+                    // Packed 24-bit: MSBFirst is b0<<16|b1<<8|b2, LSBFirst is b0|b1<<8|b2<<16.
+                    let raw = [data[off], data[off + 1], data[off + 2]];
                     if byte_order == 1 {
-                        u16::from_be_bytes(raw) as u64
+                        u32::from_be_bytes([0, raw[0], raw[1], raw[2]]) as u64
                     } else {
-                        u16::from_le_bytes(raw) as u64
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], 0]) as u64
                     }
                 }
                 _ => 0,
