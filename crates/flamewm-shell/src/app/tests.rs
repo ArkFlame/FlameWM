@@ -74,7 +74,16 @@ fn usage_is_disabled_at_snapshot_acceptance_before_the_next_tick() {
 #[test]
 fn translucent_surfaces_register_material_only_on_change() {
     let app = include_str!("../app.rs");
-    let dock = include_str!("dock.rs");
+    let dock = [
+        include_str!("dock.rs"),
+        include_str!("dock/placement.rs"),
+        include_str!("dock/preview.rs"),
+        include_str!("dock/sync.rs"),
+        include_str!("dock/drag.rs"),
+        include_str!("dock/hover.rs"),
+        include_str!("dock/menu.rs"),
+    ]
+    .concat();
     let start = include_str!("start_view.rs");
     assert!(
         app.contains("if self.popup_backdrop_percents == Some((surface, percents))"),
