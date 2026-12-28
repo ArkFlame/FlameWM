@@ -550,7 +550,9 @@ impl SourceDigest {
         }
         for &byte in tail {
             a[0] = (a[0] ^ u64::from(byte)).wrapping_mul(PRIME_A);
-            b[0] = (b[0] ^ u64::from(byte)).wrapping_mul(PRIME_B).rotate_left(29);
+            b[0] = (b[0] ^ u64::from(byte))
+                .wrapping_mul(PRIME_B)
+                .rotate_left(29);
         }
         Self {
             len: bytes.len(),
