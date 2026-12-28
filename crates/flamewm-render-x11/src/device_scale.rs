@@ -164,6 +164,11 @@ pub unsafe fn is_scale_event(display: *mut Display, event: &XEvent) -> bool {
     atom != 0 && note.window == root && note.atom == atom
 }
 
+/// Logical viewport of a `width` x `height` device-pixel window at UI `scale`.
+pub fn logical_viewport(width: u32, height: u32, scale: f32) -> (f32, f32) {
+    (width as f32 / scale, height as f32 / scale)
+}
+
 fn scale(value: i32, factor: f64) -> i32 {
     (f64::from(value) * factor).round() as i32
 }
@@ -190,5 +195,13 @@ mod tests {
         assert_eq!(scale(69, 1.0 / 1.25), 55);
         assert_eq!(scale_u(1920, 1.25), 2400);
         assert_eq!(scale_u(2400, 1.0 / 1.25), 1920);
+    }
+
+    #[test]
+    fn logical_viewport_follows_the_scale_the_window_keeps() {
+        // The X window stays 2400x1500 device px; a 1.25 device scale makes it 1920x1200 logical,
+        // and a removed property (1.0) makes it 2400x1500 logical again.
+        assert_eq!(super::logical_viewport(2400, 1500, 1.25), (1920.0, 1200.0));
+        assert_eq!(super::logical_viewport(2400, 1500, 1.0), (2400.0, 1500.0));
     }
 }

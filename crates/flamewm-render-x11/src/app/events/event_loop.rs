@@ -368,6 +368,18 @@ impl X11App {
                 }
                 continue;
             }
+            // The compositor republished the device scale on the root (or removed it): re-read it and
+            // re-lay out. Handled before the window filter, which would put the root event back.
+            if self.follow_device_scale
+                && unsafe { crate::device_scale::is_scale_event(self.display, &event) }
+            {
+                unsafe { self.apply_device_scale_change(document)? };
+                if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
+                    return Ok(());
+                }
+                continue;
+            }
             // Root stacking changes and damage on frames behind a live window backdrop carry no
             // window of ours; handle them before the window filter, which would put them back.
             if self.note_live_backdrop_event(&event) {

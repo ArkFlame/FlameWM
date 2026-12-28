@@ -17,6 +17,10 @@ pub struct X11Config {
     /// With `file_drag`: the window is a hover-only drop target (the taskbar). It reports
     /// drag enter/over/leave with the entry under the pointer, never accepts, never converts.
     pub file_drag_hover_only: bool,
+    /// The document scale tracks the XWayland device scale (`_FLAMEWM_DEVICE_SCALE`): set at start
+    /// and re-applied with a logical relayout whenever the compositor republishes it. Off for the
+    /// desktop, which works in device pixels and keeps scale 1.0.
+    pub follow_device_scale: bool,
 }
 
 /// Reserved action name for a settled window size. The event carries the size in `x` (width)
@@ -415,6 +419,7 @@ impl Default for X11Config {
             backdrop: None,
             file_drag: None,
             file_drag_hover_only: false,
+            follow_device_scale: false,
         }
     }
 }
@@ -432,6 +437,7 @@ impl From<SurfaceConfig> for X11Config {
             backdrop: None,
             file_drag: config.file_drop_hover.then(FileDragSlot::default),
             file_drag_hover_only: config.file_drop_hover,
+            follow_device_scale: false,
         }
     }
 }
