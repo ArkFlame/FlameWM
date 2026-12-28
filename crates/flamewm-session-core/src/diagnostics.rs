@@ -7,6 +7,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use rustix::process::getuid;
+
 use crate::{ChildExit, ProcessPlan, SessionRole};
 
 /// Failure reports, panic boundaries and crash-loop-limited restarts. Re-exported here so other
@@ -306,6 +308,14 @@ pub fn fallback_log_path(uid: u32) -> PathBuf {
     PathBuf::from(format!("/tmp/flamewm-session-{uid}.log"))
 }
 
+/// [`fallback_log_path`] for the user running this process. Binaries that record failures without a
+/// usable state directory all take their fallback from here, so accounts on one machine never share
+/// a log name.
+#[must_use]
+pub fn current_user_fallback_log_path() -> PathBuf {
+    fallback_log_path(getuid().as_raw())
+}
+
 /// Log size at which a session log rotates (the shared cap from `flamewm_api::log_cap`).
 pub const LOG_ROTATE_BYTES: u64 = flamewm_api::log_cap::MAX_LOG_BYTES;
 
@@ -586,6 +596,15 @@ mod tests {
         assert_eq!(
             session_log_path(None, Some(Path::new("home/u")), &fallback),
             fallback
+        );
+    }
+
+    #[test]
+    fn current_user_fallback_is_the_per_uid_name_for_this_process() {
+        let uid = getuid().as_raw();
+        assert_eq!(
+            current_user_fallback_log_path(),
+            PathBuf::from(format!("/tmp/flamewm-session-{uid}.log"))
         );
     }
 
