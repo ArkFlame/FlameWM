@@ -3,7 +3,6 @@
 //! Reads XDG desktop entries from `wayland-sessions` and `xsessions` directories.
 //! Desktop Entry string escapes and `Exec` quoting come from `flamewm-session-core`, the single owner.
 //! The first directory that provides an id wins (XDG override rule).
-//! NOT COMPILED YET.
 
 use std::collections::HashSet;
 use std::fs;
@@ -100,7 +99,7 @@ pub fn parse_desktop_entry(text: &str, id: &str, kind: SessionKind) -> Option<Se
         };
         // Localised keys like Name[de] are ignored: the unlocalised value is the stable one.
         match key {
-            "Name" => name = Some(value.to_owned()),
+            "Name" => name = Some(unescape_string_value(value)),
             "Exec" => exec = Some(value.to_owned()),
             "TryExec" => try_exec = Some(unescape_string_value(value)),
             "Hidden" => hidden = value == "true",
@@ -244,5 +243,12 @@ mod tests {
     fn missing_tryexec_hides_entry() {
         let text = "[Desktop Entry]\nName=D\nExec=d\nTryExec=/nonexistent/flamedm-test-bin\n";
         assert!(parse_desktop_entry(text, "d", SessionKind::Wayland).is_none());
+    }
+
+    #[test]
+    fn name_string_escapes_are_decoded() {
+        let text = "[Desktop Entry]\nName=Plasma\\sWayland\nExec=p\n";
+        let s = parse_desktop_entry(text, "p", SessionKind::Wayland).unwrap();
+        assert_eq!(s.name, "Plasma Wayland");
     }
 }
