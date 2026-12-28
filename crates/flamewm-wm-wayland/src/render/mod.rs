@@ -341,6 +341,13 @@ pub(crate) fn ink_for_material(light: bool) -> flamewm_skin::palette::Palette {
     flamewm_skin::palette::ink_palette_on(flamewm_skin::palette::Rgb(titlebar_material(light)))
 }
 
+/// Whether a window's titlebar element is drawn into a scene. A desktop capture leaves it out: each
+/// bar samples that capture beneath itself, so a copy of its own fill inside the capture is tinted
+/// again on top, which is why the bar read darker than the window body.
+pub(crate) const fn titlebar_joins_scene(capture: bool) -> bool {
+    !capture
+}
+
 /// Material the bar paints right now.
 pub(crate) fn current_titlebar_material() -> u32 {
     titlebar_fill().0
@@ -2034,22 +2041,26 @@ fn scene_elements_with(
                                 _ => None,
                             };
                             let title = state.window_title(id);
-                            if let Some(element) = decorations.element(
-                                renderer,
-                                id,
-                                titlebar,
-                                (
-                                    focused,
-                                    managed.mode == Mode::Maximized,
-                                    managed.mode.rounded_frame(),
-                                ),
-                                Feedback {
-                                    hover: hovered,
-                                    pressed,
-                                },
-                                title,
-                                scale,
-                            ) {
+                            // Left out of a capture: the bar samples that capture beneath itself, so its own
+                            // tint inside the blur would be applied a second time (darker than the body).
+                            if titlebar_joins_scene(capture)
+                                && let Some(element) = decorations.element(
+                                    renderer,
+                                    id,
+                                    titlebar,
+                                    (
+                                        focused,
+                                        managed.mode == Mode::Maximized,
+                                        managed.mode.rounded_frame(),
+                                    ),
+                                    Feedback {
+                                        hover: hovered,
+                                        pressed,
+                                    },
+                                    title,
+                                    scale,
+                                )
+                            {
                                 out.push(element);
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).

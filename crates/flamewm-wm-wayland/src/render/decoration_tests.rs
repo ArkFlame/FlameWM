@@ -42,6 +42,15 @@ fn light_titlebar_paints_light_material_with_light_ink() {
 }
 
 #[test]
+fn titlebar_is_left_out_of_the_desktop_capture_it_samples() {
+    // A bar blurs the capture beneath itself. Its own fill inside that capture would be tinted a
+    // second time (about 13 of 50 in the red channel over a 200 pixel at the default 75% fill), so
+    // the scene keeps the bar and the capture never does.
+    assert!(!titlebar_joins_scene(true));
+    assert!(titlebar_joins_scene(false));
+}
+
+#[test]
 fn chrome_uses_skin_height_and_rounded_alpha() {
     assert_eq!(TITLEBAR_HEIGHT, 31);
     let pixels = chrome_pixels(200, true, Mode::Normal, None, "FlameWM Terminal");
