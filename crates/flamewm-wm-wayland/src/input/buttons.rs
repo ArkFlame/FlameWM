@@ -83,6 +83,63 @@ impl State {
         self.on_button_raw(button, pressed, event.time_msec());
     }
 
+    /// Bounded diagnostic for a press that reaches a surface the user may not be looking at: a pointer
+    /// lock that takes the press while the cursor is outside its window, a released capture owner whose
+    /// hit is suppressed, or a window that is minimised or on another workspace. At most one line per
+    /// second (`DebugSlot`); the line is built only when the slot is due.
+    fn diagnose_press_target(
+        &self,
+        location: Point<f64, Logical>,
+        press_focus: Option<&WlSurface>,
+        managed_hit: Option<Hit>,
+    ) {
+        static PRESS_SWALLOW: crate::cursor::DebugSlot = crate::cursor::DebugSlot::new();
+        if !PRESS_SWALLOW.wants() {
+            return;
+        }
+        // A suppressed capture owner takes no pointer focus, so its window comes from the managed hit.
+        let hit_window = managed_hit.map(|hit| match hit {
+            Hit::Button(id, _) | Hit::Titlebar(id) | Hit::Resize(id) | Hit::Client(id) => id,
+        });
+        let (surface, locked) = match self.locked_focus() {
+            Some(surface) => (Some(surface), true),
+            None => (
+                press_focus
+                    .cloned()
+                    .or_else(|| hit_window.and_then(|id| self.window_wl_surface(id))),
+                false,
+            ),
+        };
+        let Some(surface) = surface else {
+            return;
+        };
+        let window = self.window_for_surface(&surface).or(hit_window);
+        let managed = window.and_then(|id| self.model.get(id));
+        let current = self.model.current_workspace();
+        let inside = managed.is_some_and(|w| {
+            location.x >= f64::from(w.rect.x)
+                && location.x < f64::from(w.rect.x + w.rect.w)
+                && location.y >= f64::from(w.rect.y)
+                && location.y < f64::from(w.rect.y + w.rect.h)
+        });
+        let suppressed = self.pointer_hit_suppressed(&surface);
+        let off_screen = managed.is_some_and(|w| w.workspace != current || w.minimized);
+        if !((locked && !inside) || suppressed || off_screen) {
+            return;
+        }
+        PRESS_SWALLOW.emit(format!(
+            "press swallowed-or-hidden window={window:?} locked={locked} cursor_inside={inside} \
+             suppressed={suppressed} off_screen={off_screen} workspace={:?} current={current} \
+             minimized={:?} cursor=({:.1},{:.1}) switcher={} grab={}",
+            managed.map(|w| w.workspace),
+            managed.map(|w| w.minimized),
+            location.x,
+            location.y,
+            self.switcher_active,
+            self.grab.is_some(),
+        ));
+    }
+
     /// Pointer button core shared by libinput and the virtual pointer. `button` is an evdev code,
     /// `time` is in milliseconds.
     pub(crate) fn on_button_raw(&mut self, button: u32, pressed: bool, time: u32) {
@@ -115,6 +172,9 @@ impl State {
             self.update_pointer_target(location, target, time);
             (managed_hit, scene_hit, press_focus)
         };
+        if pressed {
+            self.diagnose_press_target(location, press_focus.as_ref(), managed_hit);
+        }
         // A release ends the client's hold whether or not it is forwarded (a consumed release or one
         // with no focus). It is cleared only after the target above was chosen, so that target still
         // saw the button held.
