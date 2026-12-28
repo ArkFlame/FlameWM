@@ -1353,7 +1353,11 @@ fn feed_frame_clock(
     };
     let ts_ns = ts_ns.filter(|&ts| ts != 0)?;
     // The DRM vblank sequence is 32-bit and wraps: unwrap it against the last accepted flip.
-    out.frame_clock.on_flip_u32(meta.sequence, ts_ns);
+    // A stale or repeated flip must not move the epoch either: `flip_clock_now_ns` would then map
+    // "now" from the wrong flip and under-estimate the clock by up to one interval.
+    if out.frame_clock.on_flip_u32(meta.sequence, ts_ns) == frame_clock::FlipOutcome::Stale {
+        return None;
+    }
     out.flip_epoch = Some((observed, ts_ns));
     Some(ts_ns)
 }
