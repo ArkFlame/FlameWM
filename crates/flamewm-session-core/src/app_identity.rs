@@ -5,7 +5,7 @@
 //! under Plasma, and it drops those cookies. Applications therefore get the identity a Plasma
 //! session gives them, whichever way `FlameWM` starts them. `FlameWM`'s own processes keep theirs.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
@@ -35,7 +35,7 @@ pub fn desktop_startup_id() -> Option<String> {
 /// already names a desktop, or when the program is part of `FlameWM`. The session type applies to
 /// every application that runs on `XWayland`, whatever the identity.
 pub fn apply_app_identity(command: &mut Command) {
-    apply_xwayland_session_type(command);
+    apply_xwayland_session_type(command, |name| std::env::var_os(name));
     apply(command, identity_variables());
 }
 
@@ -47,25 +47,33 @@ fn is_own_program(command: &Command) -> bool {
         .is_some_and(|name| name.starts_with("flamewm"))
 }
 
-/// Whether the compositor started this command on `XWayland`: it sets `DISPLAY` and removes
-/// `WAYLAND_DISPLAY` for such children.
-fn runs_on_xwayland(command: &Command) -> bool {
-    let mut display = false;
-    let mut wayland_removed = false;
-    for (key, value) in command.get_envs() {
-        if key == "DISPLAY" {
-            display = value.is_some_and(|value| !value.is_empty());
-        } else if key == "WAYLAND_DISPLAY" {
-            wayland_removed = value.is_none();
-        }
-    }
-    display && wayland_removed
+/// Whether this command ends up on `XWayland`: a non-empty `DISPLAY` and no `WAYLAND_DISPLAY`.
+///
+/// The compositor removes `WAYLAND_DISPLAY` on the command itself. A launch from a program that
+/// already runs on `XWayland` (the shell, a terminal) changes neither, so the inherited values
+/// count too, when the inherited session still claims to be `wayland`.
+fn runs_on_xwayland(command: &Command, inherited: impl Fn(&str) -> Option<OsString>) -> bool {
+    let set_here = |name: &str| {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.map(OsStr::to_os_string))
+    };
+    let effective = |name: &str| set_here(name).unwrap_or_else(|| inherited(name));
+    let present = |name: &str| effective(name).is_some_and(|value| !value.is_empty());
+    present("DISPLAY")
+        && !present("WAYLAND_DISPLAY")
+        && (set_here("WAYLAND_DISPLAY").is_some()
+            || inherited("XDG_SESSION_TYPE").is_some_and(|value| value == "wayland"))
 }
 
 /// Sets `XDG_SESSION_TYPE=x11` on an `XWayland` child, unless the launch already names one.
-fn apply_xwayland_session_type(command: &mut Command) {
+fn apply_xwayland_session_type(
+    command: &mut Command,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) {
     if is_own_program(command)
-        || !runs_on_xwayland(command)
+        || !runs_on_xwayland(command, inherited)
         || command.get_envs().any(|(key, _)| key == "XDG_SESSION_TYPE")
     {
         return;
@@ -168,6 +176,21 @@ mod tests {
         apply(&mut walletless, identity_for((false, false)));
         assert!(identity(&walletless).is_empty());
     }
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn a_launch_from_an_xwayland_program_is_told_the_session_is_x11() {
+        let shell_env = |name: &str| match name {
+            "DISPLAY" => Some(OsString::from(":0")),
+            "XDG_SESSION_TYPE" => Some(OsString::from("wayland")),
+            _ => None,
+        };
+        let mut child = Command::new("tuxedo-control-center");
+        apply_xwayland_session_type(&mut child, shell_env);
+        assert!(identity(&child).contains(&("XDG_SESSION_TYPE".to_owned(), "x11".to_owned())));
+    }
 
     fn xwayland_child(program: &str) -> Command {
         let mut command = Command::new(program);
@@ -178,7 +201,7 @@ mod tests {
     #[test]
     fn xwayland_children_are_told_to_use_an_x11_session_type() {
         let mut child = xwayland_child("tuxedo-control-center");
-        apply_xwayland_session_type(&mut child);
+        apply_xwayland_session_type(&mut child, no_env);
         let envs = identity(&child);
         assert!(envs.contains(&("XDG_SESSION_TYPE".to_owned(), "x11".to_owned())));
         assert!(envs.contains(&("DISPLAY".to_owned(), ":0".to_owned())));
@@ -188,7 +211,7 @@ mod tests {
     fn native_wayland_children_keep_the_inherited_session_type() {
         let mut native = Command::new("app");
         native.env("WAYLAND_DISPLAY", "wayland-flame");
-        apply_xwayland_session_type(&mut native);
+        apply_xwayland_session_type(&mut native, no_env);
         assert!(
             identity(&native)
                 .iter()
@@ -200,7 +223,7 @@ mod tests {
     fn a_display_the_compositor_did_not_remove_wayland_for_is_not_xwayland() {
         let mut x11_session = Command::new("app");
         x11_session.env("DISPLAY", ":0");
-        apply_xwayland_session_type(&mut x11_session);
+        apply_xwayland_session_type(&mut x11_session, no_env);
         assert!(
             identity(&x11_session)
                 .iter()
@@ -212,7 +235,7 @@ mod tests {
     fn an_empty_display_is_not_xwayland() {
         let mut child = Command::new("app");
         child.env("DISPLAY", "").env_remove("WAYLAND_DISPLAY");
-        apply_xwayland_session_type(&mut child);
+        apply_xwayland_session_type(&mut child, no_env);
         assert!(
             identity(&child)
                 .iter()
@@ -224,7 +247,7 @@ mod tests {
     fn an_explicit_session_type_from_the_launch_wins() {
         let mut child = xwayland_child("app");
         child.env("XDG_SESSION_TYPE", "wayland");
-        apply_xwayland_session_type(&mut child);
+        apply_xwayland_session_type(&mut child, no_env);
         let envs = identity(&child);
         assert!(envs.contains(&("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned())));
     }
@@ -232,7 +255,7 @@ mod tests {
     #[test]
     fn flamewm_processes_on_xwayland_keep_their_session_type() {
         let mut own = xwayland_child("/usr/bin/flamewm-explorer");
-        apply_xwayland_session_type(&mut own);
+        apply_xwayland_session_type(&mut own, no_env);
         assert!(
             identity(&own)
                 .iter()

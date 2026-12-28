@@ -225,6 +225,26 @@ pub fn take_ready() -> bool {
     READY.swap(false, Ordering::AcqRel)
 }
 
+/// Test-only: makes `path` the loaded title font, exactly as a committed worker search would.
+#[cfg(test)]
+pub(crate) fn install_for_test(path: &Path) -> Result<(), String> {
+    let font = parse_file(path)?;
+    *locked(&FONT) = FontSlot::Loaded(TitleFont {
+        font,
+        cache: HashMap::new(),
+    });
+    Ok(())
+}
+
+/// Test-only: the state of a titlebar font that is absent. Titlebars paint their bitmap glyphs and no
+/// search starts for an hour, so the result does not depend on the machine's installed fonts.
+#[cfg(test)]
+pub(crate) fn absent_for_test() {
+    *locked(&FONT) = FontSlot::Missing {
+        retry_at: Instant::now() + Duration::from_secs(3600),
+    };
+}
+
 fn slot_from_load(loaded: Result<TitleFont, String>) -> FontSlot {
     match loaded {
         Ok(font) => FontSlot::Loaded(font),

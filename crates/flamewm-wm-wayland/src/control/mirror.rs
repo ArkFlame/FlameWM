@@ -607,6 +607,8 @@ impl Service {
         // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
         if crate::font::set_family(font_family(&snapshot).as_deref()) {
             crate::font::warm();
+            // Cached bars were rasterised with the previous family (or the bitmap fallback).
+            state.decorations.borrow_mut().invalidate_bars();
             state.request_redraw();
         }
         // The Fonts page size, bold and shadow are baked into the cached titlebar pixels, so a change drops them.

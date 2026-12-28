@@ -163,41 +163,34 @@ pub fn report_start_placement(placement: StartPlacement) {
     }
 }
 
-/// Retained-device anchor for a raw panel source node id, returned in logical pixels: the node
-/// rect is X device pixels, while the work area and popup size are logical (`fit_popup` and
-/// `SurfaceRuntime::move_resize` both work in logical). Hard `NoSourceAnchor` when no retained
-/// layout exists.
+/// Retained-device anchor for a raw panel source node id. Hard
+/// `NoSourceAnchor` when no retained layout exists.
 pub fn resolve_source_rect(
     runtime: &SurfaceRuntime,
     panel: SurfaceHandle,
     source_id: &str,
 ) -> Result<Rect, PopupError> {
-    let device = flamewm_ui_x11::device_scale() as f32;
     runtime
         .node_device_rect_by_id(panel, source_id)
-        // Reject a zero-area node before conversion: the `max(1.0)` in the helper would turn it
-        // into a 1px anchor instead of refusing it.
+        // Reject a zero-area node before conversion: the `max(1.0)` below would turn it into a
+        // 1px anchor instead of refusing it.
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-        .map(|rect| logical_anchor(rect.x, rect.y, rect.width, rect.height, device))
+        .map(|rect| {
+            // Floor the near edge and ceil the far edge so the integer anchor covers the source.
+            // `as i32` alone truncates toward zero: a negative origin (output left of the primary)
+            // or a fractional one (fractional output scale) lands up to a pixel inside the node.
+            let left = rect.x.floor();
+            let top = rect.y.floor();
+            let right = (rect.x + rect.width).ceil();
+            let bottom = (rect.y + rect.height).ceil();
+            Rect::new(
+                left as i32,
+                top as i32,
+                (right - left).max(1.0) as i32,
+                (bottom - top).max(1.0) as i32,
+            )
+        })
         .ok_or(PopupError::NoSourceAnchor)
-}
-
-/// Converts a device-pixel node rect to an integer logical anchor. The near edge is floored and
-/// the far edge ceiled so the anchor covers the source: `as i32` alone truncates toward zero, so
-/// a negative origin or a fractional one would land up to a pixel inside the node.
-#[must_use]
-pub fn logical_anchor(x: f32, y: f32, width: f32, height: f32, device_scale: f32) -> Rect {
-    let scale = device_scale.max(f32::EPSILON);
-    let left = (x / scale).floor();
-    let top = (y / scale).floor();
-    let right = ((x + width) / scale).ceil();
-    let bottom = ((y + height) / scale).ceil();
-    Rect::new(
-        left as i32,
-        top as i32,
-        (right - left).max(1.0) as i32,
-        (bottom - top).max(1.0) as i32,
-    )
 }
 
 /// Existing `SurfaceRuntime` node measure under a work-area device
@@ -519,28 +512,5 @@ mod tests {
                 placement.rect
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod logical_anchor_tests {
-    use super::logical_anchor;
-    use flamewm_api::Rect;
-
-    #[test]
-    fn device_node_becomes_logical_anchor_at_125_percent() {
-        // Device rect 2000..2100 x 1281..1350 at scale 1.25 is logical 1600..1680 x 1024.8..1080.
-        assert_eq!(
-            logical_anchor(2000.0, 1281.0, 100.0, 69.0, 1.25),
-            Rect::new(1600, 1024, 80, 56)
-        );
-    }
-
-    #[test]
-    fn unit_scale_is_identity() {
-        assert_eq!(
-            logical_anchor(10.0, 20.0, 30.0, 40.0, 1.0),
-            Rect::new(10, 20, 30, 40)
-        );
     }
 }

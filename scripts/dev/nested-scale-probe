@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Sandboxed end-to-end pointer probe: Xvfb -> nested flamewm-wayland (winit) at a given
+# scale -> XWayland -> real desktop + shell. Moves the outer pointer and prints where the
+# inner X server sees it. Usage: nested-scale-probe OUTDIR [SCALE_PERCENT]
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+T=${CARGO_TARGET_DIR:-$ROOT/.target}
+DEVROOT=${FLAMEWM_DEVROOT:-$(dirname "$T")/devroot}
+OUT=$(mkdir -p "$1" && cd "$1" && pwd)
+exec bwrap --die-with-parent --new-session --unshare-net --unshare-pid \
+    --ro-bind / / --dev /dev --dev-bind /dev/dri /dev/dri --tmpfs /sys/kernel/security --proc /proc --tmpfs /tmp --tmpfs /run/user --tmpfs /run/dbus \
+    --tmpfs /run/systemd --perms 0700 --dir /tmp/run --bind "$OUT" "$OUT" \
+    --setenv T "$T" --setenv OUT "$OUT" --setenv PCT "${2:-125}" --setenv DEVROOT "$DEVROOT" \
+    --setenv HOME /tmp/home --setenv XDG_CONFIG_HOME /tmp/home/.config \
+    --setenv XDG_CACHE_HOME /tmp/home/.cache --setenv XDG_DATA_HOME /tmp/home/.local/share \
+    --setenv XDG_RUNTIME_DIR /tmp/run --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY \
+    --unsetenv FLAMEWM_XWAYLAND_SHARP --unsetenv XAUTHORITY --unsetenv DBUS_SESSION_BUS_ADDRESS \
+    dbus-run-session -- bash "$ROOT/scripts/dev/nested-scale-probe.inner"

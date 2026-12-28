@@ -4129,6 +4129,9 @@ mod frame_reaches_output_tests {
 mod outline_tests;
 
 #[cfg(test)]
+mod titlebar_text_tests;
+
+#[cfg(test)]
 mod screencopy_routing_tests {
     use super::{readback_elements, readback_summary, split_for_output};
 

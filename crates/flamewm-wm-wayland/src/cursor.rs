@@ -79,6 +79,16 @@ impl DebugSlot {
     }
 }
 
+/// Scale of the client that owns a cursor surface; 1.0 for a surface without one.
+fn cursor_client_scale(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> f64 {
+    use smithay::reexports::wayland_server::Resource;
+    surface.client().map_or(1.0, |client| {
+        crate::state::State::client_compositor_state(&client).client_scale()
+    })
+}
+
 /// Physical top-left of a cursor image whose hotspot sits at `pointer`. The pointer keeps its
 /// sub-logical fraction and is scaled once, so at a fractional scale (1.25, 1.5) the image lands on
 /// the physical pixel the pointer maps to. Rounding the pointer to whole logical pixels first, as
@@ -482,8 +492,12 @@ impl Cursors {
                         self.size
                     ));
                 }
+                // A scaled client (sharp XWayland) commits its cursor in device pixels and
+                // the hotspot arrives already divided by that scale: divide the image too,
+                // or it is drawn too large and its tip lands below-right of the pointer.
+                let draw_scale = scale / cursor_client_scale(surface);
                 return render_elements_from_surface_tree(
-                    renderer, surface, origin, scale, 1.0, self.kind,
+                    renderer, surface, origin, draw_scale, 1.0, self.kind,
                 )
                 .into_iter()
                 .map(Elem::Surface)

@@ -1,0 +1,35 @@
+# Runs inside nested-scale-probe's sandbox only.
+mkdir -p /tmp/.X11-unix "$HOME/.config/flamewm" /tmp/run && chmod 700 /tmp/run
+export PATH=$DEVROOT/usr/bin:$PATH LD_LIBRARY_PATH=$DEVROOT/usr/lib/x86_64-linux-gnu
+printf 'scale.wayland-0=%s\n' "$PCT" > "$HOME/.config/flamewm/settings.toml"
+Xvfb :50 -screen 0 1920x1080x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
+for _ in $(seq 50); do DISPLAY=:50 xdotool getmouselocation >/dev/null 2>&1 && break; read -rt 0.1 <> <(:); done
+DISPLAY=:50 FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_WIDTH=1920 FLAMEWM_WAYLAND_HEIGHT=1080 \
+    FLAMEWM_WAYLAND_AUTOSTART="$T/debug/flamewm-desktop:$T/debug/flamewm-shell" \
+    "$T/debug/flamewm-wayland" >"$OUT/compositor.log" 2>&1 &
+read -rt 15 <> <(:)
+inner=
+for s in /tmp/.X11-unix/X*; do [ "${s##*X}" != 50 ] && inner=:${s##*X}; done
+echo "inner display: $inner"
+win=$(DISPLAY=:50 xdotool search --name FlameWM | head -1)
+DISPLAY=:50 xdotool getwindowgeometry "$win"
+export INNER=$inner
+DISPLAY=$inner xwininfo -root -tree | grep -i flame
+DISPLAY=$inner xrdb -query 2>/dev/null | grep -i -E 'dpi|cursor'
+probe() {
+    DISPLAY=:50 xdotool mousemove "$1" "$2"; read -rt 0.4 <> <(:)
+    echo "outer $1,$2 -> inner $(DISPLAY=$inner xdotool getmouselocation)"
+}
+probe 100 100; probe 960 540; probe 1800 200; probe 24 1052
+# Click the start button, then report which windows are viewable.
+DISPLAY=:50 xdotool click 1; read -rt 3 <> <(:)
+report() { DISPLAY=$inner xwininfo -root -tree | grep -oE "0x[0-9a-f]+ \"FlameWM[^\"]*\"" | while read -r id name; do i=$(DISPLAY=$inner xwininfo -id "$id"); case "$i" in *IsViewable*) echo "  visible $name $(echo "$i" | grep -E "Absolute|Width|Height" | awk "{print \$NF}" | tr "\n" " ")";; esac; done; }
+echo "after start click:"; report
+DISPLAY=:50 import -window root "$OUT/screen.png" 2>/dev/null || echo "no screenshot tool"
+shot() { DISPLAY=:50 xwd -root -silent >"$OUT/$1.xwd" 2>/dev/null; }
+shot start
+# Escape closes Start, then Super+Space opens the launcher.
+DISPLAY=:50 xdotool windowfocus --sync "$win" 2>/dev/null || DISPLAY=:50 xdotool windowfocus "$win"
+DISPLAY=:50 xdotool key Escape; read -rt 1 <> <(:); DISPLAY=:50 xdotool key super+space; read -rt 2 <> <(:)
+echo "after super+space:"; report; shot launcher
+DISPLAY=:50 xdotool type --delay 60 term; read -rt 1 <> <(:); shot typed

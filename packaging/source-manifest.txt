@@ -163,6 +163,8 @@ ui/
 @exec scripts/flamewm-nested-smoke
 @exec scripts/dev/check.sh
 @exec scripts/dev/env.sh
+@exec scripts/dev/nested-scale-probe
+scripts/dev/nested-scale-probe.inner
 @exec scripts/dev/slowest-tests.sh
 @exec scripts/dev/test-fast.sh
 @exec scripts/perf/app_wakes.sh

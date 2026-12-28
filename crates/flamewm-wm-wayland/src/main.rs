@@ -555,6 +555,9 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     let (font_ping, font_source) = smithay::reexports::calloop::ping::make_ping()?;
     handle.insert_source(font_source, |(), (), state| {
         if font::take_ready() {
+            // Cached bars hold the pixels they were painted with: those without the font hold the
+            // bitmap fallback, so they are dropped and rasterised again with the real glyphs.
+            state.decorations.borrow_mut().invalidate_bars();
             state.request_redraw();
         }
     })?;

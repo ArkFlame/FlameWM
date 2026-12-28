@@ -103,3 +103,9 @@ Columns: behaviour | KWin (file:line) | FlameWM (file:line) | verdict. "Same" is
 - libXcursor's precedence (row 12) was read from a shallow clone of `libxcursor` in the scratchpad, not run.
 - The GTK3 side of rows 11 and 11b was read from Plasma's `kde-gtk-config`; no GTK3 client was run.
 - `flamewm-wm-wayland` test `render::titlebar::hover_repaint_tests::hover_repaint_touches_only_the_button_rect` fails with a pixel mismatch. It is not in the files this change touches and was not investigated.
+
+## Correction: shell output rectangles (0.2.87)
+
+The compositor's output rectangles reach the shell in **logical** pixels and the panel rectangle in
+device pixels. 0.2.86 treated output rectangles as device pixels, which refused every popup at 125%.
+That change is reverted. `scripts/dev/nested-scale-probe OUTDIR PCT` checks it in a nested session.
