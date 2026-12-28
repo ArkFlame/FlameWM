@@ -27,6 +27,7 @@ use flamewm_desktop_core::file_actions::{
     launcher_open_kind, open_terminal, rename_entry_no_replace, shortcut_destination,
     terminal_program, validate_rename_name,
 };
+use flamewm_desktop_core::device_space::device_scale_changed;
 use flamewm_desktop_core::layout::{
     Cell, DragItem, GridConfig, drag_cell_delta, group_drag_transaction, threshold_passed,
 };
@@ -337,6 +338,7 @@ pub fn main() -> Result<(), String> {
             deferred_opens: std::collections::VecDeque::new(),
             menu: None,
             menu_rects: Vec::new(),
+            layout_device_scale: flamewm_ui_x11::device_scale(),
             menu_popup: Some(menu_popup::MenuPopup::new()?),
             wheel_hover: None,
             wheel_highlight: None,
@@ -649,8 +651,18 @@ pub fn main() -> Result<(), String> {
                         flamewm_api::diag_eprintln!("desktop: component readiness: {error}");
                     }
                 }
-                if !widgets::is_obscured(&flush_cell.borrow()) && panels_flag.replace(false) {
+                // A scale-only change of _FLAMEWM_DEVICE_SCALE moves every output rect without a
+                // display signal, so compare the live scale with the one the layout used.
+                let device_now = flamewm_ui_x11::device_scale();
+                let scale_changed = device_scale_changed(
+                    flush_cell.borrow().layout_device_scale,
+                    device_now,
+                );
+                if !widgets::is_obscured(&flush_cell.borrow())
+                    && (panels_flag.replace(false) || scale_changed)
+                {
                     let mut state = flush_cell.borrow_mut();
+                    state.layout_device_scale = device_now;
                     // A RandR change arrives as a coalesced display/panel signal on the reactor.
                     // Read the live root extent once per burst instead of polling: a stale root
                     // leaves the window, wallpaper canvas and grid at the old size.

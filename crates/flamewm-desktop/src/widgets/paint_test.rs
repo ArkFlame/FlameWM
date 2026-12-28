@@ -81,6 +81,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         deferred_opens: std::collections::VecDeque::new(),
         menu: None,
         menu_rects: Vec::new(),
+        layout_device_scale: 1.0,
         menu_popup: None,
         wheel_hover: None,
         wheel_highlight: None,

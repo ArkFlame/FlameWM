@@ -57,6 +57,13 @@ pub fn logical_rect(px: Rect, device: f64) -> Rect {
     )
 }
 
+/// Whether the live device scale differs from the one the output layout was resolved at. Exact
+/// bit comparison: the compositor republishes the same thousandths value when nothing changed.
+#[must_use]
+pub fn device_scale_changed(laid_out: f64, live: f64) -> bool {
+    laid_out.to_bits() != live.to_bits()
+}
+
 /// A device-pixel point in logical units.
 #[must_use]
 pub fn logical_point(px: Point, device: f64) -> Point {
@@ -122,6 +129,14 @@ mod tests {
         assert_eq!(px_rect(second, 1.0), second);
         assert_eq!(px_rect(primary, 1.0).right(), second.x);
         assert_eq!(logical_point(Point::new(1700, 900), 1.0), Point::new(1700, 900));
+    }
+
+    #[test]
+    fn device_scale_change_detector_fires_only_on_a_real_change() {
+        assert!(!device_scale_changed(1.25, 1.25));
+        assert!(device_scale_changed(1.0, 1.25));
+        assert!(device_scale_changed(1.25, 1.0));
+        assert!(!device_scale_changed(1.0, 1.0));
     }
 
     #[test]
