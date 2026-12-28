@@ -218,7 +218,10 @@ pub trait UiDocumentAccess {
         )
     }
     /// Slice-backed twin of `image_rgba8_shared`: keeps an `Arc<[u8]>` without copying it when
-    /// the document supports the slice path. The default copies into a `Vec` and forwards.
+    /// the document supports the slice path. The default copies into a `Vec` and forwards; it is
+    /// only the fallback for implementors that accept owned `Vec`s. Every implementor that keeps
+    /// images overrides this method (`UiDocument`, `UiDocumentView`, and the forwarding wrappers),
+    /// so production uploads share the caller's buffer from the icon cache to the render document.
     fn image_rgba8_shared_slice(
         &mut self,
         id: &str,

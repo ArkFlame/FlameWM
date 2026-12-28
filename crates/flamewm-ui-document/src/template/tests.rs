@@ -195,6 +195,29 @@ fn window_backdrop_is_kept_only_for_translucent_specs() {
     );
 }
 
+#[test]
+fn slice_upload_keeps_the_callers_allocation() {
+    let mut doc = image_node_doc();
+    let pixels: Arc<[u8]> = Arc::from(&[200u8, 30, 10, 128][..]);
+    doc.image_rgba8_shared_slice("icon", "shared".to_string(), 1, 1, Arc::clone(&pixels))
+        .expect("slice upload");
+    let index = doc.document.node_by_id("icon").expect("icon index");
+    let (_, _, _, _, stored) = doc
+        .document
+        .image_for_node(index)
+        .expect("override present");
+    assert_eq!(
+        stored.as_ptr(),
+        pixels.as_ptr(),
+        "the document must read the caller's buffer, not a copy"
+    );
+    assert_eq!(
+        Arc::strong_count(&pixels),
+        2,
+        "one caller handle plus one document handle, no copy"
+    );
+}
+
 fn shared_placeholder_doc() -> UiDocument {
     let asset = ImageAsset {
         source: "shared".to_string().into(),
