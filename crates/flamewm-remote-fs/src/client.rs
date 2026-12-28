@@ -614,6 +614,8 @@ fn list_stream(
     let mut last = Instant::now();
     // Symlink names that point at directories; known once the prefix before the ls rows has arrived.
     let mut links: Option<HashSet<String>> = None;
+    // True only when the marker itself arrived; the bound in `split_link_prefix_bounded_from` sets `links` without it.
+    let mut marker_seen = false;
     // Bytes of `carry` already scanned for the link marker, so each read scans only new bytes.
     let mut link_scan = 0usize;
     let mut start = 0usize;
@@ -630,7 +632,12 @@ fn list_stream(
                 last = Instant::now();
                 carry.extend_from_slice(&d);
                 if links.is_none() {
-                    links = split_link_prefix_bounded_from(&mut carry, &mut link_scan);
+                    if let Some((names, found)) =
+                        split_link_prefix_bounded_from(&mut carry, &mut link_scan)
+                    {
+                        links = Some(names);
+                        marker_seen = found;
+                    }
                     start = 0;
                     newline_scan = 0;
                 }
@@ -695,12 +702,10 @@ fn list_stream(
             ReadEvent::Eof => break,
         }
     }
-    // No marker in the received bytes (and the bound in `split_link_prefix_bounded_from`
-    // never fired, or `links` would be `Some`): the producer emits the marker
-    // unconditionally after `find`, so this is a truncated or non-conforming stream.
-    // Remember that for the gate after the status check; the tail rows below are still
+    // No marker arrived (`marker_seen` is false when the bound gave up without one): the producer
+    // emits the marker unconditionally after `find`, so this is a truncated or non-conforming
+    // stream. Remember that for the gate after the status check; the tail rows below are still
     // parsed first so a nonzero exit keeps its classified error.
-    let marker_seen = links.is_some();
     let known = links.unwrap_or_default();
     // The producer newline-terminates every row, so a non-empty tail without a final
     // newline is a row cut short mid-output: its last segment below must not be
@@ -769,16 +774,19 @@ fn parse_listing_line(line: &str) -> Option<Entry> {
 /// read rescanned it from the start. Resumes the marker search at `scanned` (one byte earlier,
 /// so a marker straddling the previous read is still found) instead of rescanning all of
 /// `carry` on every read: total scanning stays linear in the prefix size.
+///
+/// Returns the names and whether the marker was found. Past the bound without a marker it returns
+/// `(empty, false)`, so the caller can tell a real prefix from a give-up.
 fn split_link_prefix_bounded_from(
     carry: &mut Vec<u8>,
     scanned: &mut usize,
-) -> Option<HashSet<String>> {
+) -> Option<(HashSet<String>, bool)> {
     let from = scanned.saturating_sub(1).min(carry.len());
     if let Some(names) = split_link_prefix_from(carry, from) {
-        return Some(names);
+        return Some((names, true));
     }
     *scanned = carry.len();
-    (carry.len() > MAX_LINK_PREFIX).then(HashSet::new)
+    (carry.len() > MAX_LINK_PREFIX).then(|| (HashSet::new(), false))
 }
 
 /// Retained entry-string bytes of one entry, saturating on overflow; mirrors the cache's
@@ -1353,7 +1361,7 @@ mod tests {
         let mut scanned = 0usize;
         assert_eq!(
             split_link_prefix_bounded_from(&mut huge, &mut scanned),
-            Some(HashSet::new())
+            Some((HashSet::new(), false))
         );
         assert_eq!(
             huge.len(),

@@ -114,17 +114,20 @@ pub fn remove(path: &str, recursive: bool) -> String {
     )
 }
 
-/// Rename `from` to `to` without replacing anything. The name is claimed first with `set -C`
-/// (`O_EXCL`, which also fails on a dangling symlink or a directory), so an entry created in the
-/// gap cannot be clobbered. The claim is our own empty placeholder, which `mv -f` then replaces;
-/// it is removed again if the move fails. `mv` without `-T` is safe here because `to` is already a
-/// regular file we created, and `-T` is GNU-only.
+/// Rename `from` to `to` without replacing anything. The name is claimed first, so an entry created
+/// in the gap cannot be clobbered. A regular file or symlink claims `to` with `set -C` (`O_EXCL`,
+/// which also fails on a dangling symlink) and `mv -f` replaces that empty placeholder; it is removed
+/// again if the move fails. A real directory cannot replace a file (`mv` refuses), so it claims `to`
+/// with `mkdir`, then drops that empty claim with `rmdir` right before `mv`. `mv` without `-T` is
+/// safe in both branches because `to` is either absent or our own empty entry, and `-T` is GNU-only.
 #[must_use]
 pub fn rename(from: &str, to: &str) -> String {
     let (f, t) = (path_arg(from), path_arg(to));
     format!(
-        "(set -C; : > {t}) 2>/dev/null || exit 17; \
-         LC_ALL=C mv -f -- {f} {t} || {{ rm -f -- {t}; exit 1; }}"
+        "if [ -d {f} ] && [ ! -L {f} ]; then mkdir -- {t} 2>/dev/null || exit 17; rmdir -- {t}; \
+         LC_ALL=C mv -- {f} {t}; \
+         else (set -C; : > {t}) 2>/dev/null || exit 17; \
+         LC_ALL=C mv -f -- {f} {t} || {{ rm -f -- {t}; exit 1; }}; fi"
     )
 }
 
@@ -202,7 +205,20 @@ mod tests {
         let claim = cmd.find("(set -C; : > '/srv/b')").expect("claim");
         let mv = cmd.find("mv -f -- '/srv/a' '/srv/b'").expect("move");
         assert!(claim < mv, "{cmd}");
-        assert!(!cmd.contains("[ -e") && !cmd.contains("mv -- "), "{cmd}");
+        assert!(!cmd.contains("[ -e"), "{cmd}");
+    }
+
+    #[test]
+    fn rename_of_a_directory_claims_with_mkdir_not_a_file() {
+        let cmd = rename("/srv/dir", "/srv/new");
+        assert!(
+            cmd.starts_with("if [ -d '/srv/dir' ] && [ ! -L '/srv/dir' ]; then mkdir -- '/srv/new' 2>/dev/null || exit 17; rmdir -- '/srv/new';"),
+            "{cmd}"
+        );
+        // A regular-file placeholder is what `mv` refuses to replace with a directory.
+        let dir_branch = cmd.split_once("; else ").expect("else branch").0;
+        assert!(!dir_branch.contains("set -C"), "{cmd}");
+        assert!(cmd.ends_with("; fi"), "{cmd}");
     }
 
     #[test]
