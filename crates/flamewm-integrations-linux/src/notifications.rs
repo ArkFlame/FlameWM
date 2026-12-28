@@ -474,10 +474,13 @@ impl NotificationProvider {
     /// answers is logged and dropped: the name keeps its current owner, but this provider stops
     /// watching for owner changes until `start` runs again.
     fn check_owner_matches(&mut self, now: Instant) {
+        // Expire before the early return: calls queued by subscriptions already dropped (the
+        // `RemoveMatch` from a failed watch) keep a deadline in the pump, and the wake armed for it
+        // must be able to clear it, or the reactor would re-fire at once.
+        self.pump.poll_match_calls(now);
         if self.owner_matches.is_empty() {
             return;
         }
-        self.pump.poll_match_calls(now);
         let mut failure = None;
         for subscription in &self.owner_matches {
             match subscription.poll(now) {
@@ -533,7 +536,6 @@ impl NotificationProvider {
     /// Handles one bounded reactor turn and sends generated closure signals after dispatch.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         self.expire(Instant::now())?;
-        self.check_owner_matches(Instant::now());
         let mut signals = Vec::new();
         let mut name_freed = false;
         let was_owned = self.state == ProviderState::Owned;
@@ -591,8 +593,11 @@ impl NotificationProvider {
         }
     }
 
-    /// Services provider deadlines and emits `NotificationClosed` for expired entries.
+    /// Services provider deadlines and emits `NotificationClosed` for expired entries. Also settles
+    /// owner-change match acknowledgments that passed their timeout, so the pump deadline in
+    /// [`Self::next_deadline`] is cleared by the wake it arms.
     pub fn expire(&mut self, now: Instant) -> FlameResult<usize> {
+        self.check_owner_matches(now);
         if self.history_deadline.is_some_and(|at| at <= now) {
             self.persist_history();
         }
@@ -662,6 +667,7 @@ impl NotificationProvider {
             .into_iter()
             .chain(self.history_deadline)
             .chain(self.image_deadline)
+            .chain(self.pump.next_match_deadline())
             .min()
     }
 

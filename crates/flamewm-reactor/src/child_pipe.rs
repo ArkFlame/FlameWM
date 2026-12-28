@@ -21,8 +21,8 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::pidfd;
 
@@ -313,7 +313,11 @@ impl ChildPipe {
         attempt_connect(fd, addr, Instant::now() + deadline, CONNECT_BACKOFF_START)
     }
 
-    /// Writes `line` plus a newline to the peer's stdin (or socket). Never blocks.
+    /// Writes `line` plus a newline to the peer's stdin (or socket).
+    ///
+    /// Process stdin never blocks. A socket write that is refused before any byte goes out returns at
+    /// once, but one that stalls after part of the line was accepted waits up to 50 ms for room, so the
+    /// line is never torn. Socket writes therefore stay off the event-loop thread (see `polkit_helper`).
     ///
     /// The process stdin is nonblocking. A line plus its newline must fit `PIPE_BUF` (4096 bytes on
     /// Linux): the kernel then accepts it in one atomic write or refuses it with `WouldBlock`, so no

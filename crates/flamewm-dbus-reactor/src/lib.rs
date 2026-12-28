@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -111,7 +112,14 @@ fn wake_message(unique: &str) -> FlameResult<Message> {
 pub struct BusWatch {
     pub fd: i32,
     pub events: FdEvents,
+    /// Identity of the connection behind `fd`, unique per [`BusPump`] in the process. A closed
+    /// descriptor's number can be reused by a new connection, so `fd` alone does not identify it.
+    /// Zero for a watch that no pump owns.
+    pub generation: u64,
 }
+
+/// Counter behind [`BusPump::generation`]. Starts at 1 so zero stays reserved for watches no pump owns.
+static PUMP_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl From<BusWatch> for flamewm_reactor::BusFdState {
     fn from(watch: BusWatch) -> Self {
@@ -119,6 +127,7 @@ impl From<BusWatch> for flamewm_reactor::BusFdState {
             fd: watch.fd,
             readable: watch.events.contains(FdEvents::READABLE),
             writable: watch.events.contains(FdEvents::WRITABLE),
+            generation: watch.generation,
         }
     }
 }
@@ -143,6 +152,8 @@ pub struct BusPump {
     // call need a wake afterwards (see `rearm_after_call`); an unwatched pump is never driven by fd
     // readiness, so a wake would only pile up unread in its queue.
     watched: Cell<bool>,
+    // Stamped on every watch this pump hands out (see `BusWatch::generation`).
+    generation: u64,
 }
 
 impl BusPump {
@@ -160,6 +171,7 @@ impl BusPump {
             channel: Rc::new(channel),
             calls: Rc::new(MatchCalls::default()),
             watched: Cell::new(false),
+            generation: PUMP_GENERATION.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -183,7 +195,10 @@ impl BusPump {
     #[must_use]
     pub fn watch(&self) -> BusWatch {
         self.watched.set(true);
-        watch_contract(self.channel.watch())
+        BusWatch {
+            generation: self.generation,
+            ..watch_contract(self.channel.watch())
+        }
     }
 
     /// Nonblocking read/write + bounded raw message drain. The raw-visit budget is a hard CPU bound;
@@ -735,6 +750,7 @@ pub fn watch_contract(watch: Watch) -> BusWatch {
     BusWatch {
         fd: watch.fd,
         events,
+        generation: 0,
     }
 }
 
@@ -766,6 +782,7 @@ impl DormantWatch {
             || BusWatch {
                 fd: self.fd.as_raw_fd(),
                 events: FdEvents::READABLE,
+                generation: 0,
             },
             BusPump::watch,
         )

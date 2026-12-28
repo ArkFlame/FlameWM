@@ -14,11 +14,11 @@ use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Mode, PostAction, Readiness, RegistrationToken};
 
+/// Thread-safe wake for the reactor. Re-exported so callers need no direct `calloop` dependency.
+pub use calloop::ping::Ping;
 /// FD interest flag accepted by the registration methods. Re-exported through this facade so
 /// callers need no direct `calloop` dependency (`.vendor/smithay-master/src/reexports.rs:5`).
 pub use calloop::Interest;
-/// Thread-safe wake for the reactor. Re-exported so callers need no direct `calloop` dependency.
-pub use calloop::ping::Ping;
 
 pub mod pidfd;
 
@@ -197,6 +197,9 @@ pub struct BusFdState {
     pub fd: RawFd,
     pub readable: bool,
     pub writable: bool,
+    /// Connection identity behind `fd`. A descriptor number is reused once its connection closes, so a
+    /// new connection can share `fd` and direction with the registration it replaces.
+    pub generation: u64,
 }
 
 /// Interest for a bus descriptor: read when the bus reads, write only while it has queued output.
@@ -1040,8 +1043,8 @@ mod wake_tests {
 mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -1204,7 +1207,7 @@ mod timer_trace_tests {
 
 #[cfg(test)]
 mod bus_fd_tests {
-    use super::{BusFdState, bus_interest};
+    use super::{bus_interest, BusFdState};
 
     #[test]
     fn bus_interest_writes_only_with_queued_output() {
@@ -1230,6 +1233,7 @@ mod bus_fd_tests {
             fd: 7,
             readable: true,
             writable: false,
+            generation: 1,
         };
         assert_eq!(read, BusFdState { ..read });
         assert_ne!(
@@ -1240,5 +1244,13 @@ mod bus_fd_tests {
             }
         );
         assert_ne!(read, BusFdState { fd: 8, ..read });
+        // A reused descriptor number with the same direction is a different connection.
+        assert_ne!(
+            read,
+            BusFdState {
+                generation: 2,
+                ..read
+            }
+        );
     }
 }

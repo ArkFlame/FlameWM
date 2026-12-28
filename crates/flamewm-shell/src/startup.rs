@@ -919,6 +919,11 @@ pub(super) fn execute() -> Result<(), String> {
                             match sync_result {
                                 Ok(()) => {
                                     state.tick_tray(runtime);
+                                    // Settle requests whose timeout passed (the wake armed for them), so
+                                    // the re-arm below does not see a deadline that is already due.
+                                    if let Some(host) = tray_wake_host.as_ref() {
+                                        host.borrow_mut().expire_timeouts();
+                                    }
                                     // Re-arm from the post-tick state: a just-started request gets its wake now,
                                     // an answered or expired one clears it, so nothing pending means no wake.
                                     tray_wake.set(
