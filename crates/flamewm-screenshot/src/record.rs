@@ -120,7 +120,7 @@ impl Drop for PermitGuard {
 /// Sets `pipeline_stop` and `grab_stop` when dropped, including on unwind. The writer
 /// sets `pipeline_stop` explicitly on every normal exit path, but a panic outside the
 /// caught writer loop unwinds this closure-local guard before `thread::scope` joins the
-/// spawned threads, so the scope join of the forwarder is still bounded by its 5ms poll.
+/// spawned threads, so the scope join of the forwarder is still bounded by its poll cap (50 ms).
 /// Setting `grab_stop` here too covers a forwarder that already exited without setting
 /// it (its own panic): the worker's in-flight grab then cancels via this guard instead
 /// of waiting for a flag nobody will set again. The guard must stay closure-local and
@@ -133,10 +133,10 @@ impl Drop for PermitGuard {
 /// join, in whichever order the scope joins. Per spawn-failure point: a
 /// forwarder-spawn failure leaves no thread to join; a worker-spawn failure drops the
 /// unrun worker closure (its sender, `make_source` and return receiver) while the
-/// forwarder exits on `pipeline_stop` within one 5ms poll; a panic in the scope body
+/// forwarder exits on `pipeline_stop` within one poll (at most 50 ms); a panic in the scope body
 /// after both spawns likewise sets both flags up front, so the worker — joined first,
 /// in reverse spawn order — sees them at its loop top, park loop and in-grab poll and
-/// exits, and the forwarder join behind it is bounded by the same 5ms poll. The writer
+/// exits, and the forwarder join behind it is bounded by the same poll cap. The writer
 /// has no spawn point: it runs on the scope thread, with its sink panic caught and
 /// both flags set explicitly before its joins. Declaring the guard in `run` before
 /// `thread::scope` instead would drop it only after those joins complete,
@@ -298,7 +298,7 @@ where
     // until its own timeout. The forwarder below exits when `pipeline_stop`
     // lands, which the writer sets before joining the worker on all paths;
     // `PipelineStopOnDrop` covers a writer panic, and the writer joins the
-    // forwarder explicitly (bound: its 5ms poll) before joining the worker, so
+    // forwarder explicitly (bound: its 50 ms poll cap) before joining the worker, so
     // no recording leaves a detached forwarder behind.
     // A grab already inside an uninterruptible X11 reply wait still runs to
     // that reply; the flag only gates entry and future waits.
@@ -811,19 +811,13 @@ pub fn frames(
     })
 }
 
-/// No `ffmpeg -version` preflight: the real spawn is the availability check. Recording
-/// degrades with a message; screenshots never need it.
-#[allow(dead_code)] // no caller yet; the real spawn is the check (see above)
-pub fn ffmpeg_available() -> bool {
-    true
-}
-
-/// Exact user-facing diagnostic for a missing ffmpeg binary, preserved from the preflight.
+/// Exact user-facing diagnostic for a missing ffmpeg binary.
 pub fn ffmpeg_missing_message() -> &'static str {
     "screen recording needs ffmpeg on PATH (not found); screenshots work without it"
 }
 
-/// Maps a real `ffmpeg` spawn failure to that same diagnostic and fallback.
+/// Maps a real `ffmpeg` spawn failure to the degrade message. There is no `ffmpeg -version`
+/// preflight: the spawn itself is the availability check, and screenshots never need ffmpeg.
 pub fn ffmpeg_spawn_error(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => ffmpeg_missing_message().to_owned(),
@@ -1470,8 +1464,6 @@ mod tests {
             ffmpeg_spawn_error(&missing),
             "screen recording needs ffmpeg on PATH (not found); screenshots work without it"
         );
-        // No preflight process: the real spawn alone decides availability.
-        assert!(ffmpeg_available());
         let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ffmpeg");
         assert!(ffmpeg_spawn_error(&denied).starts_with("ffmpeg unavailable:"));
     }
