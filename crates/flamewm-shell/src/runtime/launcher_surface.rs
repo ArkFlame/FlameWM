@@ -78,6 +78,27 @@ impl ShellSurfaces {
         Ok(rect)
     }
 
+    /// Re-measures the open Launcher so its height follows the number of rows shown.
+    pub fn refit_launcher(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        let Some(output) = self.launcher_output.clone() else {
+            return Ok(());
+        };
+        let panel = self
+            .for_output(&output)
+            .ok_or_else(|| format!("launcher output {output} is unavailable"))?;
+        let work_area = panel.placement.work_area;
+        let node = PopupRole::Launcher.intrinsic_node_id();
+        let size = popup_controller::measure_node(runtime, self.launcher, node, work_area)
+            .map_err(|error| error.to_string())?;
+        let rect = launcher_rect(work_area, size);
+        let width = u32::try_from(rect.width).map_err(|_| "launcher width".to_owned())?;
+        let height = u32::try_from(rect.height).map_err(|_| "launcher height".to_owned())?;
+        runtime
+            .move_resize(self.launcher, rect.x, rect.y, width, height)
+            .map_err(ui_error)?;
+        runtime.mark_full(self.launcher).map_err(ui_error)
+    }
+
     /// Closes the Launcher if it is open. Releases its grab and runs the full close cleanup through `hide`.
     pub fn close_launcher(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         if self.launcher_output.take().is_none() {

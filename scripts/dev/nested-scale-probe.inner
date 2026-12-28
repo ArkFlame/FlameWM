@@ -33,3 +33,9 @@ DISPLAY=:50 xdotool windowfocus --sync "$win" 2>/dev/null || DISPLAY=:50 xdotool
 DISPLAY=:50 xdotool key Escape; read -rt 1 <> <(:); DISPLAY=:50 xdotool key super+space; read -rt 2 <> <(:)
 echo "after super+space:"; report; shot launcher
 DISPLAY=:50 xdotool type --delay 60 term; read -rt 1 <> <(:); shot typed
+# Desktop rubber band: close the launcher, drag on the wallpaper, shoot while the button is held.
+DISPLAY=:50 xdotool key Escape; read -rt 1 <> <(:)
+DISPLAY=:50 xdotool mousemove 500 200; read -rt 0.5 <> <(:)
+DISPLAY=:50 xdotool mousedown 1; read -rt 0.3 <> <(:)
+for p in "800 400" "1100 600" "1400 800"; do DISPLAY=:50 xdotool mousemove $p; read -rt 0.3 <> <(:); done
+shot band; DISPLAY=:50 xdotool mouseup 1

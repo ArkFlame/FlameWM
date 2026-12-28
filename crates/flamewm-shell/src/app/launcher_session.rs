@@ -20,7 +20,7 @@ impl ShellLoop {
         if self.surfaces.is_launcher_open() {
             return self.close_launcher(runtime);
         }
-        let Some(target) = self.select_control_target(requested, interaction) else {
+        let Some(target) = self.select_target_on(requested, interaction, true) else {
             return Ok(());
         };
         // F10: read current context generation; refuse when
@@ -314,6 +314,13 @@ impl ShellLoop {
             document.surface_padding("launcher-popup", padding)?;
             launcher.project_at(document, model, loader, icon_px)
         })?;
+        if output.is_none() {
+            if let Err(error) = self.surfaces.refit_launcher(runtime) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: launcher refit failed (nonfatal): {error}"
+                );
+            }
+        }
         Ok(())
     }
 

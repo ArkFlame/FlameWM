@@ -668,11 +668,16 @@ impl Service {
             }
             let damage = match change {
                 Some(marquee) => {
+                    // The X11 desktop sends device pixels; the band is drawn in logical space.
+                    let factor = state.xwayland_client_scale();
+                    let logical = |px: i32| (f64::from(px) / factor).round() as i32;
+                    let source = marquee.rect;
+                    let (x, y) = (logical(source.x), logical(source.y));
                     let rect = crate::model::Rect {
-                        x: marquee.rect.x,
-                        y: marquee.rect.y,
-                        w: marquee.rect.width,
-                        h: marquee.rect.height,
+                        x,
+                        y,
+                        w: logical(source.x.saturating_add(source.width)) - x,
+                        h: logical(source.y.saturating_add(source.height)) - y,
                     };
                     state.desktop_marquee.show_in(rect, desktop, output)
                 }
