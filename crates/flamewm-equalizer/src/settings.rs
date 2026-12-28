@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::dsp::{BAND_COUNT, GAIN_LIMIT_DB};
 use crate::presets::{self, DEFAULT_PRESET};
 
-/// Longest custom preset name, in bytes.
+/// Longest custom preset name, in characters (the file bounds the bytes at four per character).
 pub const MAX_NAME_LEN: usize = 32;
 /// Most custom presets kept. Bounds the file size and the menu length.
 pub const MAX_CUSTOM_PRESETS: usize = 64;
@@ -203,7 +203,9 @@ impl Settings {
 pub fn normalise_name(name: &str) -> Result<String, PresetError> {
     let trimmed = name.trim();
     let printable = trimmed.chars().all(|c| !c.is_control());
-    if trimmed.is_empty() || trimmed.len() > MAX_NAME_LEN || !printable {
+    // Counted in characters, as the error message says; a name of 32 characters is 32 characters
+    // whatever its UTF-8 length.
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_NAME_LEN || !printable {
         return Err(PresetError::InvalidName);
     }
     Ok(trimmed.to_owned())
@@ -251,7 +253,10 @@ impl Settings {
                 && let Some(custom) = parse_custom(value)
                 && settings.custom.len() < MAX_CUSTOM_PRESETS
                 && !presets::is_builtin_name(&custom.name)
-                && !settings.custom.iter().any(|c| c.name == custom.name)
+                && !settings
+                    .custom
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&custom.name))
             {
                 settings.custom.push(custom);
             }
@@ -324,14 +329,25 @@ fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8], sync: bool) -> io::R
         file.sync_all()?;
     }
     drop(file);
-    fs::rename(tmp, path)
+    fs::rename(tmp, path)?;
+    if sync {
+        // The rename is only durable once the directory entry is flushed too.
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn parse_db(text: &str) -> Option<i8> {
+    // A range check, not `abs()`: `i8::MIN.abs()` overflows (a panic in debug builds, and a value
+    // that slips past the limit in release builds).
     text.trim()
         .parse::<i8>()
         .ok()
-        .filter(|v| v.abs() <= GAIN_LIMIT_DB)
+        .filter(|v| (-GAIN_LIMIT_DB..=GAIN_LIMIT_DB).contains(v))
 }
 
 fn parse_bands(text: &str) -> Option<[i8; BAND_COUNT]> {
@@ -465,6 +481,22 @@ mod tests {
         let loaded = Settings::load(&path);
         assert_eq!(loaded, s);
         assert_eq!(loaded.selected, None);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn out_of_range_values_in_a_file_are_rejected() {
+        // -128 is the one i8 value whose negation overflows; it must not load as a boost.
+        let path = temp_path("min-value");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "flamewm-equalizer 1\npreamp -128\nbands -128 0 0 0 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.preamp, 0);
+        assert_eq!(loaded.bands, [0; BAND_COUNT]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

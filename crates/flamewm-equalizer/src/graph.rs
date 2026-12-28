@@ -131,11 +131,11 @@ fn coefficient_rates(rate: f64) -> Vec<f64> {
 
 impl Graph {
     fn set_input(&mut self, port: &str) {
-        self.input.clone_from(&port.to_owned());
+        port.clone_into(&mut self.input);
     }
 
     fn set_output(&mut self, port: &str) {
-        self.output.clone_from(&port.to_owned());
+        port.clone_into(&mut self.output);
     }
 
     /// A builtin mixer named `name` with one input per `(source, gain)`. `None` source means the
