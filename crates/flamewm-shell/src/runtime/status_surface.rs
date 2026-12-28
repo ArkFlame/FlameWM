@@ -63,7 +63,12 @@ pub fn open_role(
         panel_edge,
         POPUP_GAP,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| {
+        // The caller records the popup as open only on success. Unmap whatever a failed open left
+        // mapped, so the surface and the untouched transient state agree.
+        let _ = runtime.hide_now(popup);
+        error.to_string()
+    })
 }
 
 /// Grab-preserving refit for the open Media surface: anchor ->

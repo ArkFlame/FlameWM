@@ -37,7 +37,12 @@ pub fn open(
         panel_edge,
         POPUP_GAP,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| {
+        // The caller records Start as open only on success. A failure after `show` must not
+        // leave the rail mapped beneath that unrecorded state, so unmap it on every error path.
+        let _ = runtime.hide_now(popup);
+        error.to_string()
+    })
 }
 
 /// Grab-preserving refit for the already-open Start surface:

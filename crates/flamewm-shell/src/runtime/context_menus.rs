@@ -219,13 +219,16 @@ impl ShellRuntime {
         let ContextMenuKind::StatusIndicator { indicator } = &state.kind else {
             return;
         };
-        self.push_context_menu(
-            ContextMenuKind::StatusDisableConfirm {
-                indicator: indicator.clone(),
-            },
-            self.snapshot.panels.revision,
-            state.anchor,
-            state.interaction.clone(),
-        );
+        // Keep the replaced menu's output; the live selection only fills in when it had none.
+        self.controls
+            .push_back(ShellControl::OpenContextMenu(ContextMenuState {
+                kind: ContextMenuKind::StatusDisableConfirm {
+                    indicator: indicator.clone(),
+                },
+                revision: self.snapshot.panels.revision,
+                output: state.output.clone().or_else(|| self.selected_output()),
+                interaction: state.interaction.clone(),
+                anchor: state.anchor,
+            }));
     }
 }
