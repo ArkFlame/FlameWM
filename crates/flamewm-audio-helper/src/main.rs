@@ -407,22 +407,35 @@ fn next_connect_delay(delay: Duration) -> Duration {
 }
 
 /// Retries `attempt` forever with doubling pauses, reporting each failure through `on_failure`.
+/// Returns `None` when `pause` reports the owner is gone, so an orphaned helper stops retrying.
 fn connect_pulse_with_retry<T>(
     mut attempt: impl FnMut() -> FlameResult<T>,
     mut on_failure: impl FnMut(&flamewm_api::FlameError),
-    mut pause: impl FnMut(Duration),
-) -> T {
+    mut pause: impl FnMut(Duration) -> bool,
+) -> Option<T> {
     let mut delay = PULSE_CONNECT_RETRY_FIRST;
     loop {
         match attempt() {
-            Ok(value) => return value,
+            Ok(value) => return Some(value),
             Err(error) => {
                 on_failure(&error);
-                pause(delay);
+                if !pause(delay) {
+                    return None;
+                }
                 delay = next_connect_delay(delay);
             }
         }
     }
+}
+
+/// Sleeps up to `pause` unless stdin closes first. Returns true while the owner is still there.
+fn owner_alive_for(stdin_closed: &(Mutex<bool>, Condvar), pause: Duration) -> bool {
+    let (closed, wake) = stdin_closed;
+    let guard = closed.lock().unwrap_or_else(PoisonError::into_inner);
+    let (guard, _) = wake
+        .wait_timeout_while(guard, pause, |closed| !*closed)
+        .unwrap_or_else(PoisonError::into_inner);
+    !*guard
 }
 
 fn main() -> ExitCode {
@@ -443,6 +456,24 @@ fn main() -> ExitCode {
         Arc::new(move || waker_requests.wake()),
     );
     let callback_equalizer = Arc::clone(&equalizer);
+    // Stdin is read before the connect so an EOF (the WM went away) also stops the connect retries.
+    let stdin_closed = Arc::new((Mutex::new(false), Condvar::new()));
+    let lines = Arc::clone(&requests);
+    let closed_signal = Arc::clone(&stdin_closed);
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if !lines.push(line) {
+                break;
+            }
+        }
+        lines.close(false);
+        let (closed, wake) = &*closed_signal;
+        *closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    });
     // Retried, not fatal: a helper started before PipeWire/Pulse is up (boot race) must recover on
     // its own, because the WM only respawns a helper on demand, so an exit here leaves audio
     // Unavailable until the next request.
@@ -472,8 +503,10 @@ fn main() -> ExitCode {
                 },
             );
         },
-        thread::sleep,
-    );
+        |delay| owner_alive_for(&stdin_closed, delay),
+    ) else {
+        return ExitCode::SUCCESS;
+    };
 
     let adapter = AudioBackend {
         adapter,
@@ -485,19 +518,6 @@ fn main() -> ExitCode {
     {
         eprintln!("flamewm-audio-helper: equalizer settings are not watched: {error}");
     }
-    let lines = Arc::clone(&requests);
-    thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if !lines.push(line) {
-                break;
-            }
-        }
-        lines.close(false);
-    });
-
     serve(
         &adapter,
         &*requests,
@@ -516,6 +536,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pulse_connect_stops_when_the_owner_is_gone() {
+        let mut attempts = 0;
+        let value: Option<u8> = connect_pulse_with_retry(
+            || {
+                attempts += 1;
+                Err(flamewm_api::FlameError::unavailable("no pulse"))
+            },
+            |_| {},
+            |_| false,
+        );
+        assert_eq!(value, None);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn pulse_connect_retries_with_doubling_backoff_until_ready() {
         let mut attempts = 0;
         let mut failures = 0;
@@ -530,9 +565,12 @@ mod tests {
                 }
             },
             |_| failures += 1,
-            |delay| pauses.push(delay),
+            |delay| {
+                pauses.push(delay);
+                true
+            },
         );
-        assert_eq!(value, 7);
+        assert_eq!(value, Some(7));
         assert_eq!(attempts, 4);
         assert_eq!(failures, 3);
         assert_eq!(
