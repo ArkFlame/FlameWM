@@ -126,10 +126,44 @@ pub(super) fn grids_for_outputs(
         .collect()
 }
 
+/// Factor from monitor units to surface pixels. A scaled Wayland session reports monitors in
+/// logical units while this XWayland surface spans device pixels; on X11 both already match.
+fn surface_factor(raw: &[(OutputId, Rect, bool)], surface: Rect) -> f64 {
+    let left = raw.iter().map(|(_, rect, _)| rect.x).min().unwrap_or(0);
+    let top = raw.iter().map(|(_, rect, _)| rect.y).min().unwrap_or(0);
+    let right = raw
+        .iter()
+        .map(|(_, rect, _)| rect.right())
+        .max()
+        .unwrap_or(0);
+    let bottom = raw
+        .iter()
+        .map(|(_, rect, _)| rect.bottom())
+        .max()
+        .unwrap_or(0);
+    let x = f64::from(surface.width) / f64::from(right.saturating_sub(left).max(1));
+    let y = f64::from(surface.height) / f64::from(bottom.saturating_sub(top).max(1));
+    if x > 1.01 && (x - y).abs() < 0.01 {
+        x
+    } else {
+        1.0
+    }
+}
+
 pub(super) fn normalize_outputs(
     raw: &[(OutputId, Rect, bool)],
     surface: Rect,
 ) -> (Vec<(OutputId, Rect)>, i32, i32) {
+    let factor = surface_factor(raw, surface);
+    let px = |value: i32| (f64::from(value) * factor).round() as i32;
+    let raw = raw
+        .iter()
+        .map(|(id, r, primary)| {
+            let (x, y) = (px(r.x), px(r.y));
+            let rect = Rect::new(x, y, px(r.right()) - x, px(r.bottom()) - y);
+            (id.clone(), rect, *primary)
+        })
+        .collect::<Vec<_>>();
     let origin_x = raw.iter().map(|(_, rect, _)| rect.x).min().unwrap_or(0);
     let origin_y = raw.iter().map(|(_, rect, _)| rect.y).min().unwrap_or(0);
     let outputs = raw

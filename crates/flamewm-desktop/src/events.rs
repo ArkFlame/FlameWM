@@ -291,7 +291,7 @@ pub(crate) fn handle_surface(
             state.last_click = None;
             sticky::commit_edit(state);
             let (output, start) = pointer_on_output(state, action.x, action.y);
-            let bounds = grid_for_output(state, &output).work_area;
+            let bounds = monitor_bounds(state, &output);
             state.item_drag = None;
             state.selection_output = Some(output);
             state.selection_start = Some(start);

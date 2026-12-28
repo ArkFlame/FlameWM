@@ -161,13 +161,20 @@ pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
     freeze(entries)
 }
 
+/// The band may cover the whole monitor, taskbar strip included.
+pub(super) fn monitor_bounds(state: &DesktopState, output: &OutputId) -> Rect {
+    state
+        .output_geometries
+        .iter()
+        .find(|(id, _)| id == output)
+        .map_or(state.grid.work_area, |(_, geometry)| *geometry)
+}
+
 pub(super) fn rubber_bounds(state: &DesktopState) -> Rect {
     state
         .selection_output
         .as_ref()
-        .map_or(state.grid.work_area, |output| {
-            grid_for_output(state, output).work_area
-        })
+        .map_or(state.grid.work_area, |output| monitor_bounds(state, output))
 }
 
 /// Deselects ids that no longer have a frozen rubber item (the item was removed mid-gesture).

@@ -151,7 +151,7 @@ use output_layout::{
     subtract_panel_strip,
 };
 use rubber::{
-    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture,
+    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture, monitor_bounds,
     normalized_selection_rect, rubber_bounds, rubber_snapshot, set_selection_overlay,
     sync_selection_visuals, take_due_point,
 };
