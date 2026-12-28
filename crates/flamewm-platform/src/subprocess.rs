@@ -90,7 +90,8 @@ fn boxed_reader<R: Read + Send + 'static>(stream: R) -> Box<dyn Read + Send> {
 /// Reads a stream on a detached thread and sends each chunk as it arrives, so a caller that stops
 /// waiting while the pipe is still open (a daemonizing child) still has everything read so far. Bytes
 /// beyond [`MAX_CAPTURE`] are read and discarded so a chatty child never grows memory or blocks on a
-/// full pipe. A failed read ends the stream; the receiver disconnects at EOF.
+/// full pipe. A read interrupted by a signal is retried, since pipe reads are not restarted by std.
+/// Any other failed read ends the stream; the receiver disconnects at EOF.
 fn drain(stream: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     // If the thread cannot be created the receiver reports `Disconnected` and yields no bytes.
@@ -102,7 +103,9 @@ fn drain(stream: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
             let mut total = 0usize;
             loop {
                 match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => return,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => return,
                     Ok(read) => {
                         let keep = read.min(MAX_CAPTURE.saturating_sub(total));
                         total += read;
@@ -226,6 +229,37 @@ mod tests {
         )
         .expect_err("busctl cannot be found with an empty PATH");
         assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    /// Fails once with `Interrupted`, the way a pipe read broken by a signal does, then yields
+    /// `payload` and EOF.
+    struct InterruptedOnce {
+        interrupted: bool,
+        payload: &'static [u8],
+    }
+
+    impl Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            let count = self.payload.len().min(buf.len());
+            buf[..count].copy_from_slice(&self.payload[..count]);
+            self.payload = &self.payload[count..];
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn drain_keeps_reading_after_an_interrupted_read() {
+        let stream: Box<dyn Read + Send> = Box::new(InterruptedOnce {
+            interrupted: false,
+            payload: b"kept",
+        });
+        let receiver = drain(Some(stream));
+        let bytes = collect(&receiver, Instant::now() + Duration::from_secs(5));
+        assert_eq!(bytes, b"kept".to_vec());
     }
 
     #[test]
