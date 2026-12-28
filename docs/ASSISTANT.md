@@ -8,16 +8,19 @@ The ARK AI window chats with two OpenAI-compatible providers. Both use one clien
 | Provider | Endpoint | Key | Detection |
 |---|---|---|---|
 | ARK AI (default) | `https://ai.arkflame.com/v1` | `assistant.apiKey` in Settings, or the public default key | Always listed. Models from `GET /models`, fallback `lite`, `flash`, `pro` |
-| Hermes | `http://127.0.0.1:8645/v1` | Dummy bearer, the proxy ignores it | Probed at the start of each turn while Hermes is selected. Opening the window or the model menu does not probe |
+| Hermes | `http://127.0.0.1:8645/v1` | Dummy bearer, the proxy ignores it | Probed off the UI thread when the window opens, each time the model menu opens, and at the start of each turn while Hermes is selected |
 
 - The Hermes probe is `GET /health`, then `GET /v1/models`, each limited to 300 ms (`PROBE_LIMIT` in
   `crates/flamewm-assistant-core/src/hermes.rs`). It counts as a
   model proxy only when `status` is `ok`, `platform` is absent, `upstream` is set, and
   `authenticated` is not `false`. HTML, a non-JSON model list or an empty list means not running.
-- The Hermes group appears in the model menu only after a Hermes turn's probe succeeds: the result
-  arrives as `Msg::Proxy` and sets `proxy` in `flamewm-assistant/src/lib.rs`. Until then the menu
-  lists ARK AI only, so a user on ARK cannot reach Hermes from the menu. Known gap: the probe should
-  also run when the window or menu opens.
+- The Hermes group appears in the model menu only while a probe succeeds. The window and each menu
+  open start a probe on their own thread (`probe_proxy_in_background` in
+  `crates/flamewm-assistant/src/host.rs`), so the window never waits for it: the group appears when
+  the reply lands as `Msg::Proxy` and sets `proxy` in `flamewm-assistant/src/lib.rs`. One probe runs
+  at a time; a menu open while one is in flight shows the result of that one. A turn's probe also
+  sets `proxy`. When the list changes with the menu open, the menu pages back to the current
+  selection.
 - Test hooks: `FLAMEWM_ASSISTANT_ARK_BASE` and `FLAMEWM_ASSISTANT_PROXY_URL`. Each accepts only
   `http://127.0.0.1` or `http://localhost`. Other hosts are ignored.
 - Only `https`, or `http` on 127.0.0.1 or localhost, is accepted, so a key never travels in cleartext.
@@ -37,6 +40,31 @@ The ARK AI window chats with two OpenAI-compatible providers. Both use one clien
   gone, the turn uses ARK `flash` and the notice says so.
 - Footer: "Powered by ARK AI" with ARK selected, "Via Hermes proxy · model only" with Hermes.
 - Errors are short and user-facing. Raw HTML or JSON bodies are never shown.
+
+## Saving and refused writes
+
+- A send's user message is appended on a writer thread (`submit` in `flamewm-assistant/src/lib.rs`),
+  so the window thread does not fsync. The turn starts only after the writer reports the message
+  saved (`Msg::Stored`).
+- A reply the store refuses is kept as `unsaved` and shown as the streaming text, with the save
+  error in the notice. The next send retries it on the writer thread before its own message
+  (`Msg::Retried`). A saved retry joins the chat and the send goes on. A refused retry ends the send:
+  the typed text stays in the input, the notice keeps the error, and the reply stays kept.
+- Clearing the chat drops a kept reply. Closing the window joins the send's writer (`close` in
+  `flamewm-assistant/src/lib.rs`), takes back a reply the writer refused, and tries the save once
+  more before the process exits. The window is gone by then, so that fsync holds up nothing on
+  screen. A second refusal is written to stderr.
+- A refused append reopens the store from its folder before the error is reported, since the core
+  requires a reopen after an error. If the reopen fails too, the append error is still the one shown.
+- Model choices go to a saver thread (`spawn_session_saver`) that writes them in order. A burst of
+  choices saves only the last one, and a refused save becomes a notice.
+- Scrolling try-locks the store (`scroll_lines`). While a writer holds the lock through its fsync,
+  the move stays within the messages already loaded (`NoLoad`), and the next wheel step loads more.
+- Known gap: the window thread still locks the store to save a reply, to clear the chat and to read
+  the request history. Each waits for a fsync that runs on the saver or writer thread at that moment.
+- Known gap: a turn still running at close is cancelled and its streamed text is not saved, and a
+  reply that arrived but was not yet read from the window's queue is not saved either. Close does
+  not drain that queue.
 
 ## Verification
 

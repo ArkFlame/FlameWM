@@ -17,8 +17,8 @@ mod voice_setup;
 mod voice_setup_ui;
 
 use host::{
-    Bus, Msg, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir, turn_job,
-    window_backdrop,
+    Bus, Msg, Unsaved, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir,
+    turn_job, window_backdrop,
 };
 use voice_setup::{apply_defaults, default_voice_dir, ready_model};
 
@@ -32,10 +32,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flamewm_api::Rect;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
@@ -56,6 +56,65 @@ use flamewm_ui_x11::{
 
 use model::{History, KeyCmd, MenuRow, SLOTS};
 
+/// Locks the chat store. A poisoned lock still yields the store, so one panicking holder does not
+/// take the chat history down with it.
+fn lock_store(store: &Mutex<ChatStore>) -> MutexGuard<'_, ChatStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Appends one message and makes it durable. A refused append can leave the store needing a reopen
+/// (the core contract), so a refusal reopens it from `dir`. If the reopen fails too, the append
+/// error is still the one returned.
+fn append_message(
+    store: &Mutex<ChatStore>,
+    dir: &Path,
+    role: Role,
+    text: &str,
+    state: MsgState,
+) -> Result<u64, AssistantError> {
+    let mut store = lock_store(store);
+    let appended = store.append(role, text, None, None, state);
+    if appended.is_err()
+        && let Ok(fresh) = ChatStore::open(dir)
+    {
+        *store = fresh;
+    }
+    appended
+}
+
+/// Writes model choices on one thread, in the order they were made. A burst of choices saves only
+/// the last one. A refused save becomes a notice.
+/// The saver ends once every sender is dropped and its queue is written, so the join in `close`
+/// waits for the queued choices.
+fn spawn_session_saver(
+    store: Arc<Mutex<ChatStore>>,
+    bus: Bus,
+) -> (Sender<SessionState>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<SessionState>();
+    let handle = thread::spawn(move || {
+        while let Ok(mut state) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                state = newer;
+            }
+            let saved = lock_store(&store).set_session(state);
+            if let Err(error) = saved {
+                bus.send(Msg::Notice(format!("Could not save the model: {error}")));
+            }
+        }
+    });
+    (tx, handle)
+}
+
+/// The pager used while the store lock is busy: it loads nothing, so a scroll moves only within the
+/// messages already on screen or in memory.
+struct NoLoad;
+
+impl model::Pager for NoLoad {
+    fn page(&mut self, _before: Option<u64>, _limit: usize) -> Result<Vec<Message>, String> {
+        Ok(Vec::new())
+    }
+}
+
 /// Rows in the model picker; longer lists page with prev and next.
 const MODEL_ROWS: usize = 8;
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-assistant.rwr"));
@@ -63,8 +122,6 @@ const WIDTH: u32 = 460;
 const HEIGHT: u32 = 780;
 /// Text lines a wheel notch moves the chat by.
 const WHEEL_LINES: isize = 3;
-/// A UI-thread step at or above this length is logged to stderr.
-const SEND_STALL_LOG: Duration = Duration::from_millis(50);
 /// Working-animation step. The label changes once per step, so this is also the repaint rate.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Settings `accent` default; keep equal to `DEFAULT_ACCENT` in `flamewm-platform/src/settings.rs`.
@@ -82,15 +139,30 @@ struct Assistant {
     speech_out: bool,
     /// ARK AI model ids: the built-in list. Fetched never at open; the server list is not requested.
     models: Vec<String>,
-    /// Model ids of the running Hermes proxy, learned from a turn; `None` until one reports them.
+    /// Model ids of the running Hermes proxy, from a probe at open and at each menu open; `None`
+    /// when it is not running.
     proxy: Option<Vec<String>>,
+    /// Set while a proxy probe thread runs, so menu opens do not stack probes.
+    proxy_probe: Arc<std::sync::atomic::AtomicBool>,
     /// Provider and model the next turn uses.
     selection: Selection,
     model_menu: bool,
     model_page: usize,
     /// Typed filter for the model picker; the keyboard edits it while the menu is open.
     model_query: String,
-    store: ChatStore,
+    /// Shared with the send's writer thread and the model saver. The window thread saves the reply
+    /// and clears the chat itself; a scroll only try-locks it (see `scroll_lines`).
+    store: Arc<Mutex<ChatStore>>,
+    /// Hands model choices to the saver thread, which writes them in order off the window thread.
+    /// Taken on close, which ends the saver once its queue is written.
+    session_saver: Option<Sender<SessionState>>,
+    saver: Option<thread::JoinHandle<()>>,
+    /// The writer thread of the send in flight. On close it is joined, and a reply it refused comes
+    /// back from it so the final save can retry it.
+    writer: Option<thread::JoinHandle<Option<Unsaved>>>,
+    /// A reply the store refused. The next send retries it before its own message; it is cleared
+    /// once a save succeeds, the chat is cleared, or the window closes after one last try.
+    unsaved: Option<Unsaved>,
     history: History,
     input: String,
     working: bool,
@@ -155,6 +227,8 @@ impl Assistant {
             Some(path) => SpeechConfig::load(&path).map_err(|error| error.to_string()),
             None => Ok(SpeechConfig::default()),
         };
+        let store = Arc::new(Mutex::new(store));
+        let (session_saver, saver) = spawn_session_saver(Arc::clone(&store), bus.clone());
         Ok(Self {
             state_dir,
             bus,
@@ -164,11 +238,16 @@ impl Assistant {
             speech_out,
             models: fallback_models(),
             proxy: None,
+            proxy_probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             selection,
             model_menu: false,
             model_page: 0,
             model_query: String::new(),
             store,
+            session_saver: Some(session_saver),
+            saver: Some(saver),
+            writer: None,
+            unsaved: None,
             history,
             input: String::new(),
             working: false,
@@ -196,10 +275,20 @@ impl Assistant {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Tick => self.phase = self.phase.wrapping_add(1),
-            Msg::Proxy(models) => self.proxy = models,
+            Msg::Proxy(models) => {
+                let changed = models != self.proxy;
+                self.proxy = models;
+                // A list that lands while the menu is open can add the selected row to a page
+                // the menu has not shown yet, so the page follows the selection again.
+                if changed && self.model_menu {
+                    self.show_selection_page();
+                }
+            }
             Msg::Notice(text) => self.notice = text,
             Msg::Delta(text) => self.history.append_pending(&text),
             Msg::ResetPending => self.history.set_pending(Some(String::new())),
+            Msg::Stored(text, appended) => self.user_stored(text, appended),
+            Msg::Retried(unsaved, appended) => self.reply_retried(unsaved, appended),
             Msg::TurnDone(result, label) => self.finish_turn(result, label),
             Msg::VoiceProgress(percent, label) => {
                 self.notice = voice_setup_ui::progress_notice(percent, &label);
@@ -233,25 +322,69 @@ impl Assistant {
         if text.is_empty() {
             return;
         }
-        // The store fsyncs twice on this UI thread; a slow disk shows up here as a stall.
-        let started = Instant::now();
-        let saved = self.save(Role::User, &text, MsgState::Complete);
-        let stalled = started.elapsed();
-        if stalled >= SEND_STALL_LOG {
-            eprintln!(
-                "flamewm-assistant: saving the message blocked the UI thread for {stalled:?}"
-            );
-        }
-        if !saved {
-            return;
-        }
-        // The new message is already in the store, so it is the last turn sent.
-        let turns = self.recent_turns(&text);
-        self.input.clear();
-        self.notice.clear();
+        // The window is busy from here until the turn ends or the save fails, so a second send
+        // or a clear waits. The fsync runs on a worker; `user_stored` starts the turn when it ends.
         self.working = true;
         self.phase = 0;
         self.cancel = CancelToken::new();
+        self.notice.clear();
+        let store = Arc::clone(&self.store);
+        let dir = self.state_dir.clone();
+        // The writer owns a refused reply from here on. Its retry result comes back as `Retried`,
+        // and a reply refused again is returned by the thread, so close can still save it.
+        let unsaved = self.unsaved.take();
+        let bus = self.bus.clone();
+        self.writer = Some(thread::spawn(move || {
+            // A refused reply is saved first, so the transcript keeps its order. If it is refused
+            // again, the user's message is not written and the send ends.
+            if let Some(unsaved) = unsaved {
+                let appended =
+                    append_message(&store, &dir, unsaved.role, &unsaved.text, unsaved.state);
+                let saved = appended.is_ok();
+                bus.send(Msg::Retried(unsaved.clone(), appended));
+                if !saved {
+                    return Some(unsaved);
+                }
+            }
+            let appended = append_message(&store, &dir, Role::User, &text, MsgState::Complete);
+            bus.send(Msg::Stored(text, appended));
+            None
+        }));
+    }
+
+    /// The writer retried a refused reply. Saved, it joins the chat and the send goes on. Refused
+    /// again, it stays kept, the save error stays in the notice, and the send ends with the typed
+    /// text still in the input.
+    fn reply_retried(&mut self, unsaved: Unsaved, appended: Result<u64, AssistantError>) {
+        match appended {
+            Ok(seq) => {
+                self.unsaved = None;
+                self.history.set_pending(Some(String::new()));
+                self.record(unsaved.role, &unsaved.text, unsaved.state, Ok(seq));
+            }
+            Err(error) => {
+                self.record(unsaved.role, &unsaved.text, unsaved.state, Err(error));
+                self.unsaved = Some(unsaved);
+                self.working = false;
+                self.stop_ticker();
+            }
+        }
+    }
+
+    /// The writer finished the user message. A refused save ends the send and keeps the text in
+    /// the input for another try. A saved message starts the turn.
+    fn user_stored(&mut self, text: String, appended: Result<u64, AssistantError>) {
+        if !self.record(Role::User, &text, MsgState::Complete, appended) {
+            self.working = false;
+            self.stop_ticker();
+            return;
+        }
+        // Clears only the text that was sent, so anything typed while the save ran stays.
+        if self.input.trim() == text.as_str() {
+            self.input.clear();
+        }
+        // The new message is already in the store, so it is the last turn sent.
+        let turns = self.recent_turns(&text);
         self.start_ticker();
         if std::mem::take(&mut self.voice_turn) {
             self.set_osd(OsdState::Working);
@@ -268,8 +401,8 @@ impl Assistant {
     /// every request carries this window. It comes from the store, not the viewport: a scrolled-up
     /// window would drop the message just sent and cut the window short. If the store cannot be
     /// read, the request still carries the message just sent.
-    fn recent_turns(&mut self, just_sent: &str) -> Vec<Turn> {
-        match self.store.recent(HISTORY_TURNS) {
+    fn recent_turns(&self, just_sent: &str) -> Vec<Turn> {
+        match lock_store(&self.store).recent(HISTORY_TURNS) {
             Ok(messages) => chat_turns(&messages),
             Err(_) => vec![Turn {
                 role: "user",
@@ -319,28 +452,47 @@ impl Assistant {
         }
     }
 
+    /// Keeps a reply the store refused: it shows as the streaming text, and the next send retries
+    /// saving it before its own message.
+    fn keep_unsaved(&mut self, role: Role, text: String, state: MsgState) {
+        self.history.set_pending(Some(text.clone()));
+        self.unsaved = Some(Unsaved { role, text, state });
+    }
+
     fn finish_turn(&mut self, result: Result<String, AssistantError>, label: &str) {
         self.working = false;
         self.stop_ticker();
         let partial = self.history.take_pending().unwrap_or_default();
+        // A refused save keeps the text in view as the streaming reply, and the save error stays
+        // in the notice. Otherwise the reply would vanish with the failed write.
         match result {
             Ok(text) => {
-                self.save(Role::Assistant, &text, MsgState::Complete);
-                if self.tts_on {
-                    self.speak(text);
+                if self.save(Role::Assistant, &text, MsgState::Complete) {
+                    if self.tts_on {
+                        self.speak(text);
+                    }
+                } else {
+                    self.keep_unsaved(Role::Assistant, text, MsgState::Complete);
                 }
             }
             Err(AssistantError::Cancelled) => {
-                if !partial.is_empty() {
-                    self.save(Role::Assistant, &partial, MsgState::Cancelled);
+                let saved =
+                    partial.is_empty() || self.save(Role::Assistant, &partial, MsgState::Cancelled);
+                if saved {
+                    self.notice = "Stopped.".into();
+                } else {
+                    self.keep_unsaved(Role::Assistant, partial, MsgState::Cancelled);
                 }
-                self.notice = "Stopped.".into();
             }
             Err(error) => {
-                if !partial.is_empty() {
-                    self.save(Role::Assistant, &partial, MsgState::Partial);
+                let shown = human_error(&error, label);
+                let saved =
+                    partial.is_empty() || self.save(Role::Assistant, &partial, MsgState::Partial);
+                if saved {
+                    self.notice = shown;
+                } else {
+                    self.keep_unsaved(Role::Assistant, partial, MsgState::Partial);
                 }
-                self.notice = human_error(&error, label);
             }
         }
         if !self.speaking {
@@ -372,6 +524,15 @@ impl Assistant {
     fn toggle_model_menu(&mut self) {
         self.model_menu = !self.model_menu;
         self.model_query.clear();
+        self.show_selection_page();
+        if self.model_menu {
+            // The probe runs off this thread; its reply reaches `on_msg` as `Msg::Proxy`.
+            host::probe_proxy_in_background(&self.bus, &self.proxy_probe);
+        }
+    }
+
+    /// Pages the menu to the row of the current selection, or the first page when it has none.
+    fn show_selection_page(&mut self) {
         let current = self.selection.clone();
         let position = self.menu_rows().iter().position(|row| {
             matches!(row, MenuRow::Model { provider, id } if *provider == current.provider && *id == current.model)
@@ -392,9 +553,18 @@ impl Assistant {
             model: id.clone(),
         };
         self.model_menu = false;
+        self.save_selection();
+    }
+
+    /// Hands the current model choice to the saver thread, so the window never waits for its fsync.
+    fn save_selection(&mut self) {
         let state = self.session_state();
-        if let Err(error) = self.store.set_session(state) {
-            self.notice = format!("Could not save the model: {error}");
+        let sent = self
+            .session_saver
+            .as_ref()
+            .is_some_and(|saver| saver.send(state).is_ok());
+        if !sent {
+            self.notice = "Could not save the model.".into();
         }
     }
 
@@ -419,14 +589,13 @@ impl Assistant {
             self.notice = "Stop the reply before clearing the chat.".into();
             return;
         }
-        let state = self.session_state();
-        let cleared = self
-            .store
-            .clear()
-            .and_then(|()| self.store.set_session(state));
+        let cleared = lock_store(&self.store).clear();
+        // Clearing resets the saved model too, so the current choice is queued to the saver again.
+        self.save_selection();
         match cleared {
             Ok(()) => {
                 self.history.clear();
+                self.unsaved = None;
                 self.notice.clear();
                 self.speech_stop = None;
                 self.stop_transcription();
@@ -482,6 +651,37 @@ impl Assistant {
         self.stop_ticker();
         self.stop_speech();
         self.stop_transcription();
+        // The send's writer may still be saving. Joining it makes its outcome final, and a reply it
+        // refused comes back here for the last attempt below.
+        if let Some(writer) = self.writer.take()
+            && let Ok(Some(kept)) = writer.join()
+        {
+            self.unsaved = Some(kept);
+        }
+        // Dropping the last sender ends the saver after it writes the choices still queued.
+        self.session_saver = None;
+        if let Some(saver) = self.saver.take() {
+            let _ = saver.join();
+        }
+        self.save_unsaved_reply();
+    }
+
+    /// One more attempt to save a refused reply before the process exits. The window is gone by
+    /// then, so the fsync holds up nothing on screen. A second refusal goes to stderr, because the
+    /// notice is no longer shown.
+    fn save_unsaved_reply(&mut self) {
+        let Some(unsaved) = self.unsaved.take() else {
+            return;
+        };
+        if let Err(error) = append_message(
+            &self.store,
+            &self.state_dir,
+            unsaved.role,
+            &unsaved.text,
+            unsaved.state,
+        ) {
+            eprintln!("flamewm-assistant: could not save the reply: {error}");
+        }
     }
 
     /// Mic press: start recording, or stop and transcribe. Downloads the STT model first if absent.
@@ -687,7 +887,19 @@ impl Assistant {
 
     /// Persists a message and adds it to the viewport. Returns false when the store refused it.
     fn save(&mut self, role: Role, text: &str, state: MsgState) -> bool {
-        match self.store.append(role, text, None, None, state) {
+        let appended = append_message(&self.store, &self.state_dir, role, text, state);
+        self.record(role, text, state, appended)
+    }
+
+    /// Adds a message the store appended to the viewport, or sets the notice when it refused it.
+    fn record(
+        &mut self,
+        role: Role,
+        text: &str,
+        state: MsgState,
+        appended: Result<u64, AssistantError>,
+    ) -> bool {
+        match appended {
             Ok(seq) => {
                 self.history.push(Message {
                     seq,
@@ -721,8 +933,18 @@ impl Assistant {
         self.scroll_lines(dir * lines);
     }
 
+    /// Moves the chat by `lines`, loading older or newer messages when the viewport needs them. A
+    /// writer holds the store lock through its fsync, so this never waits for it: while the lock is
+    /// busy, the move stays within the messages already loaded, and the next step loads more.
     fn scroll_lines(&mut self, lines: isize) {
-        if let Err(error) = self.history.scroll(&mut self.store, lines) {
+        let result = match self.store.try_lock() {
+            Ok(mut store) => self.history.scroll(&mut *store, lines),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                self.history.scroll(&mut *poisoned.into_inner(), lines)
+            }
+            Err(TryLockError::WouldBlock) => self.history.scroll(&mut NoLoad, lines),
+        };
+        if let Err(error) = result {
             self.notice = error;
         }
     }
@@ -922,6 +1144,7 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
         wake: Arc::new(wake_writer),
     };
     let mut app = Assistant::new(state_dir, bus, theme, store)?;
+    host::probe_proxy_in_background(&app.bus, &app.proxy_probe);
     let identity = X11WindowIdentity {
         instance: "flamewm-assistant".into(),
         class: "flamewm-assistant".into(),

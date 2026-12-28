@@ -5,6 +5,7 @@
 //! same pattern as `.vendor/smithay-master/src/desktop/wayland/popup/mod.rs`.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bounded backoff for a transient chat failure. A turn waits at most the sum of these delays,
 /// and a cancelled turn waits for none of them. No timer runs while the window is idle.
@@ -19,6 +20,12 @@ pub(crate) enum Msg {
     Notice(String),
     /// One step of the working animation.
     Tick,
+    /// The user's message was appended to the store, or the store refused it. The writer thread
+    /// sends this, so the turn starts only after the message is durable.
+    Stored(String, Result<u64, AssistantError>),
+    /// The writer retried a reply the store had refused, before the send's own message. Sent only
+    /// when a retry ran; a refusal ends the send, so `Stored` does not follow it.
+    Retried(Unsaved, Result<u64, AssistantError>),
     /// One streamed text piece of the running reply.
     Delta(String),
     /// The reply finished with its full text, or ended with the reason it did not.
@@ -38,6 +45,14 @@ pub(crate) enum Msg {
     Spoke(Result<(), AssistantError>),
     /// The user clicked the speaking OSD.
     OsdClick,
+}
+
+/// A reply the store refused. It stays in memory until a save of it succeeds.
+#[derive(Clone)]
+pub(crate) struct Unsaved {
+    pub(crate) role: Role,
+    pub(crate) text: String,
+    pub(crate) state: MsgState,
 }
 
 /// Sends a message to the window and pokes its wake pipe.
@@ -108,8 +123,9 @@ pub(crate) fn window_backdrop(
     }
 }
 
-/// Runs the proxy probe on its own thread, so a stopped turn does not wait for it. Returns `None`
-/// when the probe fails or the turn is cancelled first.
+/// Runs the proxy probe on its own thread. Cancelling `cancel` ends the probe early, so a stopped
+/// turn waits only as long as the probe takes to notice. Returns `None` when the probe fails or the
+/// turn is cancelled first.
 fn probe_proxy_off_thread(cancel: &CancelToken) -> Option<Vec<String>> {
     let (tx, rx) = mpsc::channel();
     let probe_cancel = cancel.clone();
@@ -120,6 +136,20 @@ fn probe_proxy_off_thread(cancel: &CancelToken) -> Option<Vec<String>> {
     // PROBE_LIMIT, so this wait is bounded without a 50 Hz poll.
     let found = rx.recv().ok().flatten();
     if cancel.is_cancelled() { None } else { found }
+}
+
+/// Probes the Hermes proxy on a detached thread and sends the result to the window. The window
+/// never waits for it: the menu gains or loses the Hermes group when the reply lands. `inflight`
+/// keeps one probe running at a time, so repeated menu opens do not stack threads.
+pub(crate) fn probe_proxy_in_background(bus: &Bus, inflight: &Arc<AtomicBool>) {
+    if inflight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (bus, inflight) = (bus.clone(), Arc::clone(inflight));
+    thread::spawn(move || {
+        bus.send(Msg::Proxy(proxy_models(&CancelToken::new())));
+        inflight.store(false, Ordering::Release);
+    });
 }
 
 /// One streamed reply. A selected Hermes proxy is probed first (300 ms limit, cancellable); when it
@@ -225,6 +255,48 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         assert_eq!(probe_proxy_off_thread(&cancel), None);
+    }
+
+    fn test_bus() -> (Bus, mpsc::Receiver<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        let (_reader, writer) = nonblocking_pair().expect("wake pipe");
+        (
+            Bus {
+                tx,
+                wake: Arc::new(writer),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn background_probe_is_skipped_while_one_is_in_flight() {
+        let (bus, rx) = test_bus();
+        let inflight = Arc::new(AtomicBool::new(true));
+        probe_proxy_in_background(&bus, &inflight);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn background_probe_reports_and_clears_its_flag() {
+        let (bus, rx) = test_bus();
+        let inflight = Arc::new(AtomicBool::new(false));
+        probe_proxy_in_background(&bus, &inflight);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Msg::Proxy(_))
+        ));
+        // The flag clears just after the send, so a second probe can start.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while inflight.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(!inflight.load(Ordering::Acquire));
+        probe_proxy_in_background(&bus, &inflight);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Msg::Proxy(_))
+        ));
     }
 
     #[test]
