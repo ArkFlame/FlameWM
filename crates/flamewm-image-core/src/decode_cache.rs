@@ -91,20 +91,6 @@ pub fn decode_file_composed_cached(
     })
 }
 
-/// Reuses the composed cache and stops superseded work between decode stages and output rows.
-pub fn decode_file_composed_cached_until(
-    path: &Path,
-    width: u32,
-    height: u32,
-    fit: WallpaperFit,
-    cancelled: &impl Fn() -> bool,
-) -> Result<RgbaImage, String> {
-    crate::check_size_limits(width, height)?;
-    let meta = fs::metadata(path).ok();
-    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
-    decode_composed_cached_keyed(path, key.as_ref(), width, height, fit, cancelled)
-}
-
 /// Composed decode shared by the public path and the shared-handle path, so one metadata
 /// snapshot both validates the memo key and names the on-disk entry.
 fn decode_composed_cached_keyed(
@@ -285,7 +271,7 @@ fn composed_memo_put(key: ComposedKey, raster: SharedRaster) {
     map.insert(key, raster);
 }
 
-/// Like [`decode_file_composed_cached_until`], but returns a shared handle. Outputs that request the
+/// Like the composed cache read with cancellation, but returns a shared handle. Outputs that request the
 /// same size and fit for an unchanged source borrow one composed raster instead of re-reading it.
 /// The memo and the caller hold the same byte allocation; no pixel copy is made.
 pub fn decode_file_composed_shared_until(
