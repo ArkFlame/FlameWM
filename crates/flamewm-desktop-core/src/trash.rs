@@ -3,8 +3,9 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
+use chrono::{DateTime, Local};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use rustix::io::Errno;
 
@@ -13,11 +14,15 @@ use crate::atomic_file::io_error;
 /// Serializes Trash mutations within this process. A move writes its `.trashinfo` before the item
 /// reaches `files/`, so an empty that runs between those two steps lists `files/` before the item
 /// arrives and `info/` after its record appears: it deletes the record and strands the item in
-/// `files/` with no way to list or restore it. Explorer runs trash moves and empties on separate
-/// worker threads, so both take this lock.
+/// `files/` with no way to list or restore it. Explorer runs trash moves, empties and restores on
+/// separate worker threads, so all of them take this lock.
 static TRASH_ORDER: Mutex<()> = Mutex::new(());
 
-fn lock_trash_order() -> MutexGuard<'static, ()> {
+/// Takes the process-wide Trash order lock. `move_to_trash` and `empty_base` take it internally;
+/// callers outside this module (Explorer's restore) take it around their own Trash mutation. The
+/// guard is not reentrant, so never call a locking function while holding it. Hold it only for
+/// filesystem work, never on a UI turn.
+pub fn lock_trash_order() -> MutexGuard<'static, ()> {
     TRASH_ORDER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -106,7 +111,7 @@ impl Trash {
         let content = format!(
             "[Trash Info]\nPath={}\nDeletionDate={}\n",
             percent_encode_path(&info_path_value),
-            deletion_date_utc(SystemTime::now())
+            deletion_date_local(SystemTime::now())
         );
 
         // `reserve_unique` atomically claims the `.trashinfo` name, so the file is already open.
@@ -361,33 +366,14 @@ pub fn percent_encode_path(path: &Path) -> String {
     flamewm_api::uri::percent_encode_path(path.as_os_str().as_encoded_bytes())
 }
 
+/// `DeletionDate` value: local wall-clock time in `YYYY-MM-DDThh:mm:ss` with no offset suffix. The
+/// freedesktop Trash spec (1.0) defines this key in local time, so file managers and `trash-list`
+/// show the time the user saw when the item was trashed.
 #[must_use]
-pub fn deletion_date_utc(time: SystemTime) -> String {
-    let seconds = time.duration_since(UNIX_EPOCH).map_or(0_i64, |duration| {
-        duration.as_secs().min(i64::MAX as u64) as i64
-    });
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = day_seconds / 3_600;
-    let minute = (day_seconds % 3_600) / 60;
-    let second = day_seconds % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-}
-
-// Howard Hinnant's civil-from-days transformation, with the Unix epoch offset.
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 }.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year, month, day)
+pub fn deletion_date_local(time: SystemTime) -> String {
+    DateTime::<Local>::from(time)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -404,8 +390,16 @@ mod tests {
     }
 
     #[test]
-    fn epoch_has_canonical_trash_info_timestamp_shape() {
-        assert_eq!(deletion_date_utc(UNIX_EPOCH), "1970-01-01T00:00:00");
+    fn deletion_date_is_local_wall_clock_without_offset() {
+        use std::time::UNIX_EPOCH;
+        let stamp = deletion_date_local(UNIX_EPOCH);
+        assert_eq!(stamp.len(), 19, "no offset suffix: {stamp}");
+        assert_eq!(
+            stamp,
+            DateTime::<Local>::from(UNIX_EPOCH)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string()
+        );
     }
 
     #[test]

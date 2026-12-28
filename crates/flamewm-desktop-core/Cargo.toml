@@ -10,6 +10,7 @@ repository.workspace = true
 flamewm-api = { path = "../flamewm-api" }
 flamewm-applications = { path = "../flamewm-applications" }
 flamewm-ui-core = { path = "../flamewm-ui-core" }
+chrono.workspace = true
 rustix = { workspace = true }
 
 [lints]

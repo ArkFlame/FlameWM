@@ -237,14 +237,12 @@ pub fn rename_entry_no_replace(old: &Path, new: &Path) -> FlameResult<()> {
             "rename target already exists",
         ));
     }
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        old,
-        rustix::fs::CWD,
-        &target,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(map_rename_errno)
+    // Shared with the paste path: a filesystem without RENAME_NOREPLACE (NFS, CIFS, some FUSE) gets
+    // the claim-based fallback instead of an unsupported-rename error.
+    crate::paste::rename_no_replace(old, &target).map_err(|error| match error.raw_os_error() {
+        Some(raw) => map_rename_errno(rustix::io::Errno::from_raw_os_error(raw)),
+        None => FlameError::new(ErrorCode::IoFailure, format!("rename entry: {error}")),
+    })
 }
 
 /// How a desktop item opens. `.desktop` entries launch via `DesktopEntry`;
@@ -554,6 +552,23 @@ mod tests {
         assert_eq!(
             shortcut_destination(&root, "app.desktop"),
             root.join("app link (2).desktop")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_moves_folder_and_keeps_its_contents() {
+        let root = unique_test_root("flamewm-rename-folder");
+        let source = root.join("old folder");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("inside.txt"), b"kept").unwrap();
+
+        rename_entry_no_replace(&source, &root.join("new folder")).unwrap();
+
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(root.join("new folder").join("inside.txt")).unwrap(),
+            b"kept"
         );
         fs::remove_dir_all(root).unwrap();
     }

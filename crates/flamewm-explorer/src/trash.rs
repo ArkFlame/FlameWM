@@ -293,6 +293,10 @@ fn refuse_symlinked_parents(top: &Path, original: &Path) -> io::Result<()> {
 /// Restores one entry to its original location (never overwriting) and removes its info file.
 /// Returns the final destination. Cross-device restores fail with an error and leave the trash intact.
 pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
+    // Same order lock as the desktop trash moves and empties: an empty between this rename and the
+    // record removal would otherwise race the record it is deleting. The guard is held only for
+    // filesystem work here and never calls back into Trash, which would deadlock on this mutex.
+    let _order = flamewm_desktop_core::trash::lock_trash_order();
     if !entry.original.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
