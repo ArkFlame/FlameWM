@@ -490,8 +490,9 @@ pub(super) fn still_inactive_after_activation_fails_closed() {
     .err()
     .expect("refused to continue inactive");
     assert_eq!(error.reason(), Some("inactive_after_activate"));
-    assert_eq!(fake.count(&Call::Activate), 1, "{:?}", fake.calls());
-    assert_eq!(fake.count(&Call::SwitchTo(3)), 1, "{:?}", fake.calls());
+    // One request per activation round, each followed by `Seat.SwitchTo` on the session VT.
+    assert_eq!(fake.count(&Call::Activate), ACTIVATE_ROUNDS, "{:?}", fake.calls());
+    assert_eq!(fake.count(&Call::SwitchTo(3)), ACTIVATE_ROUNDS, "{:?}", fake.calls());
     assert_eq!(fake.count(&Call::TakeControl), 1);
     // The guard released control instead of leaving logind holding a session nobody uses.
     assert_eq!(fake.count(&Call::ReleaseControl), 1, "{:?}", fake.calls());

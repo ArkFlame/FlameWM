@@ -27,7 +27,7 @@
 //! backend do: validation reads `Active` once (see [`ActiveWait`]), then
 //! `org.freedesktop.login1.Session.Activate()` is called on our own session path, plus
 //! `org.freedesktop.login1.Seat.SwitchTo(XDG_VTNR)` when the session has a VT, and `Active` is
-//! polled again until it reports true. The wait after activation is bounded at ~2 s. Skipping the activation is what leaves a
+//! polled again until it reports true. Each of the two activation rounds waits up to ~3 s. Skipping the activation is what leaves a
 //! compositor holding DRM master on a VT that still belongs to the greeter: the CRTC is taken and
 //! blanked, nothing is ever presented and our input/VT handling is never live.
 //!
@@ -643,10 +643,11 @@ impl ActiveWait {
         interval: Duration::ZERO,
     };
 
-    /// The budget after `Session.Activate` + `Seat.SwitchTo`: 100 × 20 ms, about 2 s. The first read
-    /// happens without a pause, and the poll stops at the first read that reports `Active`.
+    /// The budget of one activation round, after `Session.Activate` + `Seat.SwitchTo`: 150 × 20 ms,
+    /// about 3 s. The first read happens without a pause, and the poll stops at the first read that
+    /// reports `Active`, so a healthy login never spends the whole budget.
     const AFTER_ACTIVATE: Self = Self {
-        attempts: 100,
+        attempts: 150,
         interval: Duration::from_millis(20),
     };
 
@@ -693,6 +694,11 @@ fn parse_vt(value: Option<&str>) -> Option<u32> {
         .filter(|vt| *vt > 0)
 }
 
+/// Activation rounds. logind may refuse a request made before the session is fully set up, and the
+/// old validation poll (3 s) sent the only request late enough for that. A second round, sent after
+/// the first round's wait, keeps that chance without making a healthy login wait for it.
+const ACTIVATE_ROUNDS: usize = 2;
+
 /// Asks logind to make this session the active one on its seat, then waits for `Active`.
 ///
 /// `TakeControl` does not activate the session. libseat (cosmic-comp) and wlroots' logind backend
@@ -700,8 +706,9 @@ fn parse_vt(value: Option<&str>) -> Option<u32> {
 /// A compositor that skips this takes DRM master on a VT that still belongs to the greeter: the CRTC
 /// is taken and blanked, no frame is ever presented and input/VT handling is not live.
 ///
-/// Returns whether the session reported `Active` within `wait`. Both calls are best effort at this
-/// level (a failure is logged); the caller fails the open when the answer is still `false`.
+/// Each round sends the requests and then waits up to `wait` for `Active`; the rounds stop at the
+/// first `Active`. Returns whether the session reported `Active`; the caller fails the open on
+/// `false`. The requests are best effort at this level (a failure is logged).
 fn activate(
     bus: &dyn Bus,
     session_path: &str,
@@ -709,6 +716,23 @@ fn activate(
     vt: Option<u32>,
     wait: ActiveWait,
 ) -> bool {
+    for round in 1..=ACTIVATE_ROUNDS {
+        request_activation(bus, session_path, seat_path, vt);
+        if wait_for_active(bus, session_path, wait) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: logind session {session_path} detail=activated round={round}"
+            );
+            return true;
+        }
+    }
+    flamewm_api::diag_eprintln!(
+        "flamewm-wayland: logind session {session_path} detail=still_inactive"
+    );
+    false
+}
+
+/// One `Session.Activate`, and `Seat.SwitchTo` when the session has a VT. Both are logged on failure.
+fn request_activation(bus: &dyn Bus, session_path: &str, seat_path: &str, vt: Option<u32>) {
     match bus.activate_session(session_path) {
         Ok(()) => {
             flamewm_api::diag_eprintln!(
@@ -730,17 +754,6 @@ fn activate(
                 );
             }
         }
-    }
-    if wait_for_active(bus, session_path, wait) {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: logind session {session_path} detail=activated"
-        );
-        true
-    } else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: logind session {session_path} detail=still_inactive"
-        );
-        false
     }
 }
 
@@ -800,7 +813,7 @@ fn validate_session(
             format!("session {session_path} has class {class}, not a user session"),
         ));
     }
-    // The seat is checked before the activation wait: a foreign seat must not cost three seconds.
+    // The seat is checked before any activation: a foreign seat must not be activated or waited for.
     let (seat_name, seat_path) = bus.session_seat(session_path)?;
     if let Some(expected) = expected_seat.map(str::trim).filter(|seat| !seat.is_empty())
         && expected != seat_name
