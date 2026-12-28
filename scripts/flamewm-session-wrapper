@@ -260,10 +260,12 @@ chain_cleanup() { # grace-seconds
     (( ${#pids[@]} > 0 )) || return 0
     t0="$(chain_now_ms)"
     for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null && n=$(( n + 1 )); done
-    for (( i = 0; i < grace * 10; i++ )); do
+    # Check liveness at least once and after every pause, so a zero grace still
+    # SIGKILLs survivors and the final list is never stale.
+    for (( i = 0; ; i++ )); do
         alive=()
         for pid in "${pids[@]}"; do kill -s 0 "$pid" 2>/dev/null && alive+=("$pid"); done
-        (( ${#alive[@]} == 0 )) && break
+        (( ${#alive[@]} == 0 || i >= grace * 10 )) && break
         chain_pause 0.1
     done
     for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done

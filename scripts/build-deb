@@ -164,6 +164,8 @@ on_exit() {
         fi
         rm -rf "${DEB_LANE_ARTIFACTS[@]}"
     fi
+    # The XWayland smoke extract is removed on failure too: fail() exits without reaching its rm.
+    [[ -z "${SMOKE_DIR:-}" ]] || rm -rf -- "$SMOKE_DIR"
     exit "$status"
 }
 trap 'on_error "$LINENO"' ERR
@@ -276,7 +278,8 @@ SMOKE_DIR="$(mktemp -d)"
 dpkg-deb -x "$DEB" "$SMOKE_DIR"
 "$ROOT/scripts/check-xwayland-startup" "$SMOKE_DIR/usr/bin/flamewm-wayland" \
     || fail "XWayland startup check failed; do not ship $DEB"
-rm -rf "$SMOKE_DIR"
+rm -rf -- "$SMOKE_DIR"
+SMOKE_DIR=
 
 printf '\nFLAMEWM-DEB-READY: %s\n' "$DEB"
 printf 'FLAMEWM-DEB-READY: Architecture=%s, checksums=verified, X11 session=present, terminal=present\n' "$ARCH"
