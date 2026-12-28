@@ -28,7 +28,7 @@ geometry on a reachable path; Low = invariant panic or no reachable path found.
 | `crates/flamewm-wm-wayland/src/session_lock.rs:66` | `expect` on session-lock global, created at startup | Low | Invariant; no action |
 | `crates/flamewm-wm-x11/src/event_pump.rs:42` | `expect("infallible fetch cannot fail")` | Low | Invariant; no action |
 | `crates/flamewm-wm-x11/src/wm/manage.rs:421,458-461` | `as i16`/`as u16` on computed placement (`max(1)` applied) | Low | Not changed; values are output-bounded |
-| `crates/flamewm-wm-x11/src/runtime.rs:158` | `sync_channel(32)` for audio | Low | Already bounded; no action |
+| `crates/flamewm-wm-x11/src/runtime.rs:158` | `sync_channel(32)` for audio dropped the newest snapshot when full (stale slider) | Medium | Fixed: bounded queue that drops the oldest snapshot, as on Wayland (`runtime/mod.rs`, `AUDIO_QUEUE_CAP`) |
 | `crates/flamewm-reactor/src` | All `unwrap`/`expect` sit in `#[cfg(test)]` | None | No action |
 
 ## Struts and output changes (R4, R5)

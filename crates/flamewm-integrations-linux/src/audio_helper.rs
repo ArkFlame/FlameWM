@@ -91,6 +91,10 @@ struct Process {
 /// A value request (volume or mute) replaces the pending value for the same target instead of
 /// queueing another line, so a burst of slider ticks keeps one entry per target and the newest
 /// value is never dropped. Ordered requests (snapshot, default output) stay FIFO and exactly once.
+///
+/// Both kinds leave in submission order: the writer always takes the oldest entry, so a snapshot
+/// `get` sent after a volume write is answered after that write, never before it. A coalesced value
+/// takes the place of its newest submission.
 #[derive(Default)]
 struct RequestQueue {
     state: Mutex<QueueState>,
@@ -99,12 +103,15 @@ struct RequestQueue {
 
 #[derive(Default)]
 struct QueueState {
-    ordered: VecDeque<AudioRequest>,
+    /// Ordered requests with their submission sequence, oldest first.
+    ordered: VecDeque<(u64, AudioRequest)>,
     latest: BTreeMap<RequestKey, VersionedRequest>,
-    next_version: u64,
-    /// A `get` is queued and has not been taken by the writer yet. A later `get` adds nothing: the
-    /// snapshot the writer requests when it takes the queued one is at least as new.
-    get_pending: bool,
+    /// Sequence of the newest submission. Ordered and value requests draw from one counter.
+    next_seq: u64,
+    /// Sequence of a `get` that is queued and not taken by the writer yet. A `get` submitted when
+    /// nothing was submitted after that one adds nothing: its snapshot would be taken at the same
+    /// point in the order.
+    pending_get: Option<u64>,
     closed: bool,
 }
 
@@ -114,12 +121,13 @@ struct VersionedRequest {
     request: AudioRequest,
 }
 
-/// One request taken from the queue; `value` identifies the slot so a failed delivery can put the
-/// final value back without overwriting a newer one.
+/// One request taken from the queue. `seq` is its submission sequence, so a failed delivery goes
+/// back to its place; `key` names the value slot of a coalesced request, None for an ordered one.
 #[derive(Clone, Copy)]
 struct Dequeued {
     request: AudioRequest,
-    value: Option<(RequestKey, u64)>,
+    seq: u64,
+    key: Option<RequestKey>,
 }
 
 enum Pop {
@@ -137,6 +145,10 @@ impl RequestQueue {
         if state.closed {
             return Err(WRITER_STOPPED);
         }
+        let is_get = request == AudioRequest::Get;
+        if is_get && state.pending_get == Some(state.next_seq) {
+            return Ok(());
+        }
         if let Some(key) = request.coalesce_key() {
             state = self
                 .wait_for_room(state, deadline, |queue| {
@@ -146,24 +158,24 @@ impl RequestQueue {
             if state.closed {
                 return Err(WRITER_STOPPED);
             }
-            state.next_version = state.next_version.wrapping_add(1);
-            let version = state.next_version;
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let version = state.next_seq;
             state
                 .latest
                 .insert(key, VersionedRequest { version, request });
         } else {
-            let is_get = request == AudioRequest::Get;
-            if is_get && state.get_pending {
-                return Ok(());
-            }
             state = self
                 .wait_for_room(state, deadline, |queue| queue.ordered.len() < ORDERED_CAP)
                 .ok_or(QUEUE_FULL)?;
             if state.closed {
                 return Err(WRITER_STOPPED);
             }
-            state.get_pending |= is_get;
-            state.ordered.push_back(request);
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let seq = state.next_seq;
+            if is_get {
+                state.pending_get = Some(seq);
+            }
+            state.ordered.push_back((seq, request));
         }
         self.wake.notify_all();
         Ok(())
@@ -235,25 +247,26 @@ impl RequestQueue {
         if state.closed {
             return;
         }
-        if let Some((key, version)) = item.value {
+        if let Some(key) = item.key {
             let superseded = state
                 .latest
                 .get(&key)
-                .is_some_and(|entry| entry.version > version);
+                .is_some_and(|entry| entry.version > item.seq);
             if !superseded {
                 state.latest.insert(
                     key,
                     VersionedRequest {
-                        version,
+                        version: item.seq,
                         request: item.request,
                     },
                 );
             }
         } else {
-            if item.request == AudioRequest::Get {
-                state.get_pending = true;
+            // The taken request was the oldest entry, so it goes back to the front.
+            if item.request == AudioRequest::Get && state.pending_get.is_none() {
+                state.pending_get = Some(item.seq);
             }
-            state.ordered.push_front(item.request);
+            state.ordered.push_front((item.seq, item.request));
         }
         self.wake.notify_all();
     }
@@ -269,23 +282,38 @@ impl QueueState {
         self.ordered.is_empty() && self.latest.is_empty()
     }
 
+    /// Takes the oldest submission: the front ordered request, or the oldest pending value when it
+    /// was submitted before that request. `latest` holds at most `PENDING_VALUES_CAP` entries, so
+    /// the scan is bounded.
     fn pop_next(&mut self) -> Option<Dequeued> {
-        if let Some(request) = self.ordered.pop_front() {
-            if request == AudioRequest::Get {
-                self.get_pending = false;
+        let oldest_value = self
+            .latest
+            .iter()
+            .min_by_key(|(_, entry)| entry.version)
+            .map(|(&key, &entry)| (key, entry));
+        let ordered_first = match (self.ordered.front(), oldest_value) {
+            (Some(&(seq, _)), Some((_, value))) => seq < value.version,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if ordered_first {
+            let (seq, request) = self.ordered.pop_front()?;
+            if request == AudioRequest::Get && self.pending_get == Some(seq) {
+                self.pending_get = None;
             }
             return Some(Dequeued {
                 request,
-                value: None,
+                seq,
+                key: None,
             });
         }
-        let (&key, entry) = self.latest.iter().next()?;
-        let item = Dequeued {
-            request: entry.request,
-            value: Some((key, entry.version)),
-        };
+        let (key, entry) = oldest_value?;
         self.latest.remove(&key);
-        Some(item)
+        Some(Dequeued {
+            request: entry.request,
+            seq: entry.version,
+            key: Some(key),
+        })
     }
 }
 
@@ -1125,5 +1153,80 @@ mod tests {
             "a clean exit must not arm backoff"
         );
         assert!(process.session.is_none());
+    }
+
+    fn take(queue: &RequestQueue) -> Dequeued {
+        match queue.pop(None) {
+            Pop::Request(item) => item,
+            Pop::Timeout | Pop::Closed => panic!("expected a queued request"),
+        }
+    }
+
+    // REGRESSION: queued requests leave in submission order. A snapshot `get` must not be answered
+    // before a volume write submitted ahead of it, and a value must not wait behind an ordered
+    // request submitted after it. A `get` with nothing submitted after it is not queued twice.
+    #[test]
+    fn queue_delivers_in_submission_order() {
+        let queue = RequestQueue::default();
+        let volume = volume_action();
+        let mute = AudioMuteAction {
+            target: volume.target,
+            muted: true,
+            generation: 1,
+            server_generation: 1,
+        };
+        queue
+            .push(AudioRequest::Volume(volume))
+            .expect("volume queued");
+        queue.push(AudioRequest::Get).expect("get queued");
+        queue
+            .push(AudioRequest::Get)
+            .expect("duplicate get skipped");
+        queue.push(AudioRequest::Mute(mute)).expect("mute queued");
+        assert_eq!(take(&queue).request, AudioRequest::Volume(volume));
+        assert_eq!(take(&queue).request, AudioRequest::Get);
+        assert_eq!(take(&queue).request, AudioRequest::Mute(mute));
+        assert!(lock(&queue.state).is_empty(), "duplicate get was queued");
+
+        queue.push(AudioRequest::Get).expect("get queued");
+        queue
+            .push(AudioRequest::Volume(volume))
+            .expect("volume queued");
+        queue
+            .push(AudioRequest::Get)
+            .expect("get after volume queued");
+        assert_eq!(take(&queue).request, AudioRequest::Get);
+        assert_eq!(take(&queue).request, AudioRequest::Volume(volume));
+        assert_eq!(take(&queue).request, AudioRequest::Get);
+        assert!(lock(&queue.state).is_empty());
+    }
+
+    // REGRESSION: a failed delivery goes back to its place. A requeued ordered request is retried
+    // first, and a requeued value that a newer submission superseded is dropped.
+    #[test]
+    fn requeue_restores_submission_position() {
+        let queue = RequestQueue::default();
+        let volume = volume_action();
+        let mut louder = volume;
+        louder.percent = 70;
+        queue.push(AudioRequest::Get).expect("get queued");
+        queue
+            .push(AudioRequest::Volume(volume))
+            .expect("volume queued");
+        let first = take(&queue);
+        queue.requeue(first);
+        assert_eq!(take(&queue).request, AudioRequest::Get);
+        assert_eq!(take(&queue).request, AudioRequest::Volume(volume));
+
+        queue
+            .push(AudioRequest::Volume(volume))
+            .expect("volume queued");
+        let stale = take(&queue);
+        queue
+            .push(AudioRequest::Volume(louder))
+            .expect("newer volume queued");
+        queue.requeue(stale);
+        assert_eq!(take(&queue).request, AudioRequest::Volume(louder));
+        assert!(lock(&queue.state).is_empty());
     }
 }

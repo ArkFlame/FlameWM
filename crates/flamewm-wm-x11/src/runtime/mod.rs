@@ -1,10 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use calloop::{Interest, RegistrationToken};
@@ -29,6 +30,10 @@ use crate::atoms::AnyError;
 use crate::idle;
 use crate::resource_emit::ResourceEmitter;
 use crate::wm::{WmChangeSet, WmConfig, run_with_hook};
+
+/// Snapshots the audio helper may queue between reactor wakes. Each one is complete, so the oldest
+/// is dropped when the queue is full; the newest state is the one the shell must show.
+const AUDIO_QUEUE_CAP: usize = 32;
 
 struct WmBuilderFields {
     discover_counter: &'static flamewm_profiler::CounterPoint,
@@ -242,7 +247,9 @@ fn run_session(
         Err(_) => None,
     };
     crate::startup_failure::mark_startup_stage("integrations");
-    let (audio_sender, audio_receiver) = mpsc::sync_channel::<AudioSnapshot>(32);
+    // Snapshots from the helper, drained on each reactor wake.
+    let audio_queue = Arc::new(Mutex::new(VecDeque::<AudioSnapshot>::new()));
+    let audio_queue_for_helper = Arc::clone(&audio_queue);
     let (audio_reader, mut audio_writer) = UnixStream::pair()
         .map_err(|error| crate::startup_failure::startup_stage("audio-wake", error))
         .and_then(|(reader, writer)| {
@@ -253,9 +260,17 @@ fn run_session(
         .inspect_err(|_| stop_integrations(&integrations))?;
     let pulse = Rc::new(
         AudioHelper::connect(move |snapshot| {
-            if audio_sender.try_send(snapshot).is_ok() {
-                let _ = audio_writer.write(&[1]);
+            {
+                let mut queue = audio_queue_for_helper
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.len() >= AUDIO_QUEUE_CAP {
+                    queue.pop_front();
+                }
+                queue.push_back(snapshot);
             }
+            // A full wake socket already holds a pending wake, so a failed write loses nothing.
+            let _ = audio_writer.write(&[1]);
         })
         .inspect_err(|_| stop_integrations(&integrations))?,
     );
@@ -281,9 +296,10 @@ fn run_session(
                 }
             }
             let mut updates = audio_updates_for_callback.borrow_mut();
-            while let Ok(snapshot) = audio_receiver.try_recv() {
-                updates.push(snapshot);
-            }
+            let mut queue = audio_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            updates.extend(queue.drain(..));
             FdAction::Continue
         },
     ) {
