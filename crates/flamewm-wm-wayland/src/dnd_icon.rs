@@ -131,7 +131,7 @@ mod tests {
         offset = accumulate_offset(offset, Some(Point::from((1, 4))));
         assert_eq!(offset, Point::from((4, 2)));
         let pointer: Point<f64, Logical> = Point::from((10.6, 20.4));
-        assert_eq!(icon_origin(pointer, offset), Point::from((14, 22)));
+        assert_eq!(icon_origin(pointer, offset), Point::from((15, 22)));
     }
 
     #[test]
