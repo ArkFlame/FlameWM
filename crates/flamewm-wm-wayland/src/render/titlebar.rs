@@ -1355,7 +1355,8 @@ pub(super) fn chrome_pixels_into(
     if drawn.is_none() {
         // Bitmap fallback: one device pixel per glyph bit, advances scaled with the bar.
         let adv = device_px(6, scale);
-        let visible_title = chrome::elide_title_path(title, available, |_| adv);
+        // The bitmap table has no U+2026 (an unknown character draws as a box), so the marker is ASCII here.
+        let visible_title = chrome::elide_title_path_with(title, available, "...", |_| adv);
         let chars: Vec<char> = visible_title.chars().collect();
         let text_width = chars.len() as i32 * adv;
         let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);

@@ -212,6 +212,19 @@ pub fn elide_title(
 pub fn elide_title_path(
     title: &str,
     available_width: i32,
+    advance: impl FnMut(char) -> i32,
+) -> String {
+    elide_title_path_with(title, available_width, "…", advance)
+}
+
+/// [`elide_title_path`] with the marker supplied by the caller. A backend whose glyph table has no U+2026
+/// (the bitmap fallback draws an unknown character as a box) passes `"..."`, and the marker is measured with
+/// the same advances as the rest of the title.
+#[must_use]
+pub fn elide_title_path_with(
+    title: &str,
+    available_width: i32,
+    ellipsis: &str,
     mut advance: impl FnMut(char) -> i32,
 ) -> String {
     let capacity = available_width.max(0);
@@ -224,16 +237,16 @@ pub fn elide_title_path(
         None => (title, ""),
     };
     let suffix_width = text_width(suffix, &mut advance);
-    let ellipsis_width = text_width("…", &mut advance);
-    let budget = capacity - suffix_width;
+    let ellipsis_width = text_width(ellipsis, &mut advance);
+    let budget = capacity.saturating_sub(suffix_width);
     if !is_path || suffix_width > capacity || ellipsis_width > budget {
         return elide_title(title, available_width, advance);
     }
-    // Whole leading parts first: the longest `/tail` whose `…` form fits the budget.
+    // Whole leading parts first: the longest `/tail` whose marked form fits the budget.
     for (at, _) in path.match_indices('/') {
         let tail = &path[at..];
         if ellipsis_width + text_width(tail, &mut advance) <= budget {
-            return format!("…{tail}{suffix}");
+            return format!("{ellipsis}{tail}{suffix}");
         }
     }
     // Not even the last part fits: keep as many trailing characters as the budget allows.
@@ -247,7 +260,7 @@ pub fn elide_title_path(
         kept += next;
         start = at;
     }
-    format!("…{}{suffix}", &path[start..])
+    format!("{ellipsis}{}{suffix}", &path[start..])
 }
 
 /// Measured width of `text`, one backend advance per character.
@@ -399,6 +412,15 @@ mod tests {
         assert_eq!(
             elide_title_path(PATH, 60, |_| 6),
             elide_title(PATH, 60, |_| 6)
+        );
+    }
+
+    #[test]
+    fn ascii_marker_is_measured_when_the_backend_has_no_ellipsis_glyph() {
+        // Budget 210 - 114 = 96; `...` is 18 units, so `/projects/notes` (90) no longer fits beside it.
+        assert_eq!(
+            elide_title_path_with(PATH, 210, "...", |_| 6),
+            ".../notes — FlameWM Explorer"
         );
     }
 

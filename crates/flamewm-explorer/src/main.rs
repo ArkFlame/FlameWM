@@ -1359,6 +1359,12 @@ fn run() -> Result<(), String> {
     // Folder last shown in the window title, shared by the event and wake paths; the title is rebuilt only on a change.
     let event_shown_folder = Rc::new(RefCell::new(PathBuf::new()));
     let wake_shown_folder = Rc::clone(&event_shown_folder);
+    // The window maps with its folder title, not the app name, so the first frame is already correct.
+    let initial_title = {
+        let app = app.borrow();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        flamewm_explorer::window_title::window_title(app.model.tab().path(), home.as_deref())
+    };
     let tick_clear = Arc::clone(&search_tick_pending);
     // Ends here: the event loop (window open, first paint) runs inside the call below and is not a startup step.
     drop(span);
@@ -1370,7 +1376,7 @@ fn run() -> Result<(), String> {
             height: window_h,
             x: 80,
             y: window_y,
-            title: "FlameWM Explorer".into(),
+            title: initial_title,
             identity: Some(flamewm_ui_x11::X11WindowIdentity {
                 // Matches flamewm-explorer.desktop (StartupWMClass) so the taskbar resolves the app icon.
                 instance: "flamewm-explorer".to_owned(),
