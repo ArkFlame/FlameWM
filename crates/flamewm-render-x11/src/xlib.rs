@@ -490,6 +490,8 @@ pub const NOTIFY_UNGRAB: c_int = 2;
 pub const NOTIFY_WHILE_GRABBED: c_int = 3;
 /// XFocusChangeEvent.detail value for focus moving into a child window (X.h NotifyInferior).
 pub const NOTIFY_INFERIOR: c_int = 2;
+/// XFocusChangeEvent.detail value for focus that moves because the pointer crossed windows (X.h NotifyPointer).
+pub const NOTIFY_POINTER: c_int = 5;
 pub const FOCUS_IN: c_int = 9;
 pub const FOCUS_OUT: c_int = 10;
 pub const EXPOSE: c_int = 12;

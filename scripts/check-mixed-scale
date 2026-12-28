@@ -291,6 +291,9 @@ if [[ "${1:-}" == --inside ]]; then
     # the pointer); `aim X Y` then prints the outer coordinates for the inner point X,Y.
     outer_now="$(DISPLAY="$D" xwininfo -root -tree | sed -n "s/.*${PHYSICAL_W}x${PHYSICAL_H}+\(-\?[0-9]*\)+\(-\?[0-9]*\).*/\1 \2/p" | head -1)"
     read -r cfx cfy <<<"${outer_now:-0 0}"
+    # The outer window (the nested screen) takes X input focus: keys reach the nested compositor only
+    # through the focused window, and the bare Xvfb has no window manager to focus it.
+    outer_win="$(DISPLAY="$D" xwininfo -root -tree | sed -n "s/^ *\(0x[0-9a-f]*\) .*${PHYSICAL_W}x${PHYSICAL_H}+.*/\1/p" | head -1)"
     readback() { "$XINJECT" --display "$D" move "$1" "$2" >/dev/null; settle 0.3; "$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p' | tr ',' ' '; }
     read -r C1X C1Y <<<"$(readback $((cfx + 400)) $((cfy + 300)))"
     read -r C2X C2Y <<<"$(readback $((cfx + 800)) $((cfy + 600)))"
@@ -326,6 +329,10 @@ if [[ "${1:-}" == --inside ]]; then
         base="$OUT/sel-$SC-$name-before.png"; cap="$OUT/sel-$SC-$name-held.png"
         read -r ax ay <<<"$(aim "$sx" "$sy")"
         read -r bx by <<<"$(aim "$ex" "$ey")"
+        # Park the pointer on the drag start first: the root capture draws the sprite, and a sprite left at
+        # the previous spot would show up in the difference as a stray blob.
+        "$XINJECT" --display "$D" move "$ax" "$ay" >/dev/null
+        settle 0.3
         xwd -root -display "$D" | convert xwd:- -crop "${PHYSICAL_W}x${PHYSICAL_H}+${cfx}+${cfy}" +repage "$base"
         # Steady motion like a real drag: the desktop only re-sends a band that failed to start on the
         # next pointer move, so a few instant jumps can end before the control bus is up.
@@ -357,9 +364,13 @@ if [[ "${1:-}" == --inside ]]; then
         ty=$(( sy < ey ? sy : ey )); by2=$(( sy > ey ? sy : ey ))
         wantl=$(( lx * kscale / 100 )); wantr=$(( rx * kscale / 100 ))
         wantt=$(( ty * kscale / 100 )); wantb=$(( by2 * kscale / 100 ))
-        local mask=(-fill black -draw "rectangle $((wantr - 6)),$((wantb - 1)) $((wantr + 22)),$((wantb + 34))")
+        local startx=$(( sx * kscale / 100 )) starty=$(( sy * kscale / 100 ))
+        local mask=(-fill black -draw "rectangle $((wantr - 6)),$((wantb - 1)) $((wantr + 22)),$((wantb + 34))" \
+            -draw "rectangle $((startx - 1)),$((starty - 1)) $((startx + 22)),$((starty + 34))")
         convert "$base" "${mask[@]}" "$base.m.png"; convert "$cap" "${mask[@]}" "$cap.m.png"
-        bbox="$(convert "$base.m.png" "$cap.m.png" -alpha off -compose difference -composite -colorspace gray -threshold 0 -format '%@' info:)"
+        bbox="$(convert "$base.m.png" "$cap.m.png" -alpha off -compose difference -composite -colorspace gray -threshold 20% -format '%@' info:)"
+        # 20%: the stroke is a solid colour change; faint anti-aliased halo pixels at the rounded corners
+        # would otherwise widen the box by 2-4 px and read as a border offset.
         # bbox is WxH+X+Y of the changed pixels (the rubber band border); corners must match the drag points.
         local w h x y
         IFS='x+' read -r w h x y <<<"$bbox"
@@ -369,14 +380,6 @@ if [[ "${1:-}" == --inside ]]; then
               && top - wantt <= tol && wantt - top <= tol && bottom - wantb <= tol && wantb - bottom <= tol )); then okc=0; fi
         check "selection-rect-$name" "$okc" "pointer=$pointer (asked $sx,$sy -> $ex,$ey); band bbox left=$left top=$top right=$right bottom=$bottom vs expected $wantl,$wantt,$wantr,$wantb (tol $tol); image $cap"
     }
-    # Warm-up drag, not checked: the first press of a session delivers only one motion step to the desktop
-    # (measured in run21: primary and uniform first drags truncated, the next drag whole). It absorbs that.
-    if [[ -n "$outer_now" ]]; then
-        read -r wax way <<<"$(aim 120 90)"; read -r wbx wby <<<"$(aim 260 200)"
-        "$XINJECT" --display "$D" move "$wax" "$way" down 1 \
-            move "$(( (wax + wbx) / 2 ))" "$(( (way + wby) / 2 ))" sleep 60 move "$wbx" "$wby" sleep 300 up 1 >/dev/null
-        settle 1
-    fi
     if [[ -n "$outer_now" ]]; then
         select_case primary 200 150 700 520
         select_case virtual $((virt_origin + 150)) 150 $((virt_origin + 600)) 520
@@ -413,6 +416,21 @@ if [[ "${1:-}" == --inside ]]; then
         fi
         xwd -root -display "$INNER" | convert xwd:- "$OUT/taskbar-menu-$SC-$name.png"
         check "taskbar-menu-$name" "$okm" "$why; pointer=$pointer (asked $aim_x,$aim_y); menu=${menu:-none} ${mw:-0}x${mh:-0}+${mx:-0}+${my:-0} on output x=$ox..$((ox + ow)) y=0..$oh; panel top=$py bottom=$((py + ph)); image $OUT/taskbar-menu-$SC-$name.png"
+        # Escape closes the open menu. The key goes to the focused surface, which is the outer window under
+        # the pointer. Then reopen it so the outside press below still has an open menu to dismiss.
+        if [[ -n "$menu" ]]; then
+            "$XINJECT" --display "$D" focus "$outer_win" key down Escape key up Escape >/dev/null
+            settle 1
+            local estate
+            estate="$(DISPLAY="$INNER" xwininfo -id "${menu%% *}" 2>/dev/null | sed -n 's/.*Map State: *//p')"
+            if [[ "$estate" == IsViewable ]]; then
+                check "taskbar-menu-escape-$name" 1 "menu ${menu%% *} still mapped (${estate}) after Escape on the $name taskbar"
+            else
+                check "taskbar-menu-escape-$name" 0 "menu ${menu%% *} unmapped (${estate:-gone}) after Escape on the $name taskbar"
+            fi
+            "$XINJECT" --display "$D" move "$aim_x" "$aim_y" click 3 >/dev/null
+            settle 1.5
+        fi
         # Dismiss with an outside press on the same output's desktop, away from the menu and the taskbar.
         "$XINJECT" --display "$D" move "$(aim $((ox + 300)) 300 | cut -d' ' -f1)" "$(aim $((ox + 300)) 300 | cut -d' ' -f2)" click 1 >/dev/null
         settle 1
@@ -482,8 +500,8 @@ if [[ "${1:-}" == --inside ]]; then
         else
             check menu-at-pointer 1 "no new window after right-click; pointer root=$px,$py"
         fi
-        # Dismiss the menu with Escape on the outer display only.
-        "$XINJECT" --display "$D" key down Escape key up Escape >/dev/null
+        # Dismiss the menu with Escape on the outer display only, after focusing the outer window.
+        "$XINJECT" --display "$D" focus "$outer_win" key down Escape key up Escape >/dev/null
         settle 0.5
     else
         check menu-at-pointer 1 "outer winit window not found"

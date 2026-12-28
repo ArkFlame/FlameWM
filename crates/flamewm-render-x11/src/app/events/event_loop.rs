@@ -491,8 +491,12 @@ impl X11App {
                     if focus_out_is_focus_loss(focus.mode, focus.detail) {
                         self.pending_focus = Some(false);
                         // A press in progress can lose its release to focus loss: end it now as a
-                        // lost release at the last known pointer position.
-                        if let Some(button) = self.pointer_button {
+                        // lost release at the last known pointer position. A pointer crossing is not
+                        // that loss: the held press still gets its real release (see `focus_out_ends_press`).
+                        if let Some(button) = self
+                            .pointer_button
+                            .filter(|_| focus_out_ends_press(focus.mode, focus.detail))
+                        {
                             let (x, y) = self.pointer_pos.unwrap_or((0, 0));
                             self.end_primary_press(
                                 document,
@@ -1429,6 +1433,15 @@ pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
 }
 
+/// Whether a focus loss ends a press in progress as a lost release. Under pointer-driven focus the
+/// X server reports `NotifyPointer` when the pointer crosses out of the focused window mid-press (a
+/// drag that steps onto a non-X surface). That is not the window losing its keyboard focus, and the
+/// press's real ButtonRelease still follows; synthesising a release here ended the desktop's first
+/// drag after one motion step.
+pub(crate) fn focus_out_ends_press(mode: c_int, detail: c_int) -> bool {
+    focus_out_is_focus_loss(mode, detail) && detail != NOTIFY_POINTER
+}
+
 /// Whether a FocusIn is a real focus gain: grabs and child-window focus are excluded, exactly
 /// like `focus_out_is_focus_loss` (the same filter, mirrored on the gaining side).
 pub(crate) fn focus_in_is_focus_gain(mode: c_int, detail: c_int) -> bool {
@@ -1511,6 +1524,14 @@ mod crossing_hover_tests {
         assert!(!focus_out_is_focus_loss(NOTIFY_GRAB, 0));
         assert!(!focus_out_is_focus_loss(NOTIFY_WHILE_GRABBED, 0));
         assert!(!focus_out_is_focus_loss(0, NOTIFY_INFERIOR));
+    }
+
+    #[test]
+    fn pointer_crossing_focus_out_does_not_end_a_held_press() {
+        assert!(focus_out_ends_press(0, 0)); // real keyboard focus loss ends the press
+        assert!(focus_out_ends_press(0, 3)); // NotifyNonlinear: focus moved to another window
+        assert!(!focus_out_ends_press(0, NOTIFY_POINTER)); // pointer crossed mid-press: keep it
+        assert!(!focus_out_ends_press(NOTIFY_GRAB, 0));
     }
 
     #[test]

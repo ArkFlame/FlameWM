@@ -195,6 +195,18 @@ static int run_one(Display *d, int argc, char **argv, int *i) {
         int rc = press_keysym(d, argv[*i + 2], down);
         *i += 3;
         if (rc) return rc;
+    } else if (!strcmp(cmd, "focus")) {
+        /* focus WINDOW: give the window X input focus, as a window manager does for the user's window.
+         * Keys go to the focused window, and the bare Xvfb has no window manager to focus anything. */
+        NEED(1);
+        XSetInputFocus(d, (Window)strtoul(argv[*i + 1], NULL, 0), RevertToPointerRoot, CurrentTime);
+        XSync(d, False);
+        *i += 2;
+    } else if (!strcmp(cmd, "focus-get")) {
+        Window w; int revert;
+        XGetInputFocus(d, &w, &revert);
+        printf("focus 0x%lx\n", (unsigned long)w);
+        *i += 1;
     } else if (!strcmp(cmd, "chord")) {
         NEED(2);
         /* "alt+Tab": the last part is tapped, the others are held around it for HOLD_MS. */
