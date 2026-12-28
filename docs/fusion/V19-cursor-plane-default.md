@@ -3,11 +3,13 @@
 Scope: source reading only. No build, test or cargo run. Nothing is flipped. The default stays
 exactly as it is today: `FLAMEWM_CURSOR_PLANE_MOVE` is off unless set to `1`.
 
-> **Superseded (bugs65t):** the default is now ON. `FLAMEWM_CURSOR_PLANE_MOVE=0` (or `off`,
-> `false`) disables it. Gates P1 to P5 below are implemented as `PlaneMoveGates` in
-> `drm/cursor_plane.rs`, plus `!paused`. A failed commit sets `OutputSurface::plane_move_failed`
-> and logs once. Unit tests pass in `flamewm-deb-baseline:jammy` (2063 bin tests with `--features drm`).
-> No tty or KMS run was done, so R1 to R6 are still open. See "Applied in bugs65t" at the end.
+> **Status on `night/self-improve` (checked against source, 2026-12-27): default is still OFF.**
+> `plane_move_enabled()` (`drm/cursor_plane.rs:298`) reads `FLAMEWM_CURSOR_PLANE_MOVE` and only
+> `1`/`on`/`true` enable it; the unit test `plane_move_is_opt_in` pins that. The "bugs65t" section
+> below describes a default-on change that is not in this branch's source. The gates it lists
+> (`PlaneMoveGates`, `plane_move_failed`, `!paused`) are present, but the flip is not. Treat the
+> "Applied in bugs65t" section as a proposal until that change lands with its tests. No tty or KMS
+> run was done, so R1 to R6 are still open.
 
 ## Answer
 
