@@ -75,7 +75,7 @@ pub(super) struct Running {
 /// true when the child still has to pass `settle_optional`.
 pub(super) fn launch_optional(plan: &ProcessPlan) -> Result<(Running, bool), String> {
     let label = role_label(plan.role);
-    if session_diagnostics::is_runnable(&plan.program) {
+    if flamewm_api::paths::is_executable_file(&plan.program) {
         match spawn(plan.clone()) {
             Ok(running) => return Ok((running, true)),
             Err(error) => session_diagnostics::log(label, &error),
@@ -712,7 +712,7 @@ fn check_components(children: &[Running], plans: &[ProcessPlan]) -> Result<(), S
         return Err("the session does not own both desktop and shell".into());
     }
     for plan in &plans[1..] {
-        if !session_diagnostics::is_runnable(&plan.program) {
+        if !flamewm_api::paths::is_executable_file(&plan.program) {
             return Err(format!("{} is not executable", plan.program.display()));
         }
     }

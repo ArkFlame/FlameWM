@@ -363,6 +363,22 @@ fn ink_for_uncached(key: InkKey) -> Option<Palette> {
     Some(ink_palette_on(effective_backdrop(tint, alpha, backdrop)))
 }
 
+/// `(opacity_percent, blur_percent)` that a window's surfaces request from `surfaceOpacity` and
+/// `surfaceBlurPercent`, before the `reduceTransparency` gate of [`window_backdrop_material`].
+/// Missing or non-percent values take the packaged defaults: opacity 75, blur 80.
+#[must_use]
+pub fn surface_opacity_blur(snapshot: &SettingsSnapshot) -> (u8, u8) {
+    let blur = match snapshot.values.get("surfaceBlurPercent") {
+        Some(SettingValue::Percent(value)) => (*value).min(100),
+        _ => 80,
+    };
+    let opacity = match snapshot.values.get("surfaceOpacity") {
+        Some(SettingValue::Percent(value)) => (*value).min(100),
+        _ => flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
+    };
+    (opacity, blur)
+}
+
 /// Window backdrop `(opacity_percent, blur_percent)` for an app whose surfaces follow
 /// `surfaceOpacity` / `surfaceBlurPercent`. Flat (`reduceTransparency` on) is opaque with no blur, so
 /// the wallpaper capture is never requested for it. The default is translucent (`reduceTransparency` off).

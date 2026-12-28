@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
 use flamewm_ui_x11::{
     UiControllerEvent, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity,
@@ -286,14 +286,7 @@ const SETTINGS_REPOLL_INTERVAL: Duration = Duration::from_secs(5);
 const SETTINGS_BUDGET: Duration = Duration::from_millis(500);
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let blur = match snapshot.values.get("surfaceBlurPercent") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => 80,
-    };
-    let opacity = match snapshot.values.get("surfaceOpacity") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
-    };
+    let (opacity, blur) = flamewm_ui_core::glass::surface_opacity_blur(snapshot);
     let (opacity_percent, blur_percent) =
         flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur);
     flamewm_ui_x11::backdrop::WindowBackdrop {

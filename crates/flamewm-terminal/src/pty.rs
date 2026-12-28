@@ -1,6 +1,7 @@
 //! PTY ownership: master/slave pair (rustix, safe API), child spawn on the slave, a writer thread so key input never
 //! blocks the UI, and TIOCSWINSZ on resize. The child acquires the slave as its controlling terminal through
 //! util-linux `setsid -c`, so Ctrl+C and job control work without raw FFI in this crate.
+use flamewm_api::paths::is_executable_file;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -187,13 +188,6 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<std::path::PathBuf>,
-}
-
-/// A regular file with an execute bit (following symlinks, as `exec` does).
-fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether `$SHELL` can start: a bare name must be found on `PATH`, a path must be an executable

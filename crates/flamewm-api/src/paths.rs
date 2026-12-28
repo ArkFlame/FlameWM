@@ -33,6 +33,15 @@ fn find_in_path_from(name: &str, paths: &OsStr) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Whether `path` resolves to a regular file with at least one execute permission bit set.
+/// Symlinks count as their target. Only the mode bits are checked, not the caller's own access.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 /// `$var` when set to an absolute path, else `$HOME/<home_relative>`. `None` when neither resolves.
 /// A relative `$var` is ignored, as the XDG specification requires, matching [`XdgDirs`].
 #[must_use]

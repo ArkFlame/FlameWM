@@ -5,6 +5,7 @@
 //! then the Debian/common fallbacks. Fallbacks are used only when `FlameWM` Terminal
 //! is missing.
 
+use flamewm_api::paths::is_executable_file;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -106,12 +107,6 @@ fn program_path(
             .map(|dir| dir.join(program))
             .find(|path| is_executable_file(path))
     })
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// A candidate's own metadata: directory stamps alone cannot see `chmod +x/-x` or an

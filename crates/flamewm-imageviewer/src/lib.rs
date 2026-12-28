@@ -560,21 +560,14 @@ fn quit() -> ! {
 }
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let blur = match snapshot.values.get("surfaceBlurPercent") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => 80,
-    };
-    let opacity = match snapshot.values.get("surfaceOpacity") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
-    };
+    let (opacity_percent, blur_percent) = flamewm_ui_core::glass::surface_opacity_blur(snapshot);
     flamewm_ui_x11::backdrop::WindowBackdrop {
         wallpaper: flamewm_ui_x11::backdrop::desktop_source(
             snapshot,
             &flamewm_api::paths::workspace_packaged_root(),
         ),
-        opacity_percent: opacity,
-        blur_percent: blur,
+        opacity_percent,
+        blur_percent,
     }
 }
 

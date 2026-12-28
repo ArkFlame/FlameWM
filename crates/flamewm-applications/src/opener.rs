@@ -26,12 +26,7 @@ fn path_has_executable(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| {
-        dir.join(name).metadata().is_ok_and(|meta| {
-            use std::os::unix::fs::PermissionsExt;
-            meta.is_file() && meta.permissions().mode() & 0o111 != 0
-        })
-    })
+    std::env::split_paths(&path).any(|dir| flamewm_api::paths::is_executable_file(&dir.join(name)))
 }
 
 /// The opener is chosen from `PATH` once per session: the binaries do not appear mid-session,

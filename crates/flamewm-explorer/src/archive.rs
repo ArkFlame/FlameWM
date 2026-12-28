@@ -1,6 +1,5 @@
 //! Archive actions delegated to the `ark` CLI. Actions are offered only when `ark` is executable on PATH.
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +13,7 @@ pub fn find_ark_in(path_var: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("ark"))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| flamewm_api::paths::is_executable_file(candidate))
 }
 
 #[must_use]

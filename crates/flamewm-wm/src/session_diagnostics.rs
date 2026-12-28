@@ -6,7 +6,6 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -141,11 +140,6 @@ pub fn log_location() -> Option<(PathBuf, bool)> {
         .map(|log| (log.path.clone(), log.fallback))
 }
 
-/// An executable regular file.
-pub fn is_runnable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 /// Connects to the X server and asks for every required extension, all inside one worker thread
 /// so the caller can enforce `X_PROBE_LIMIT`. Returns presence in `X_EXTENSIONS` order.
 fn probe_x_extensions() -> Result<Vec<bool>, String> {
@@ -217,7 +211,7 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
     findings.push(component_finding(
         "window manager",
         &wm,
-        is_runnable(&wm),
+        flamewm_api::paths::is_executable_file(&wm),
         Severity::Fatal,
         "the session cannot start",
     ));
@@ -225,7 +219,7 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
     findings.push(component_finding(
         "desktop",
         &desktop,
-        is_runnable(&desktop),
+        flamewm_api::paths::is_executable_file(&desktop),
         Severity::Degraded,
         "a plain background and a notice are shown instead",
     ));
@@ -233,7 +227,7 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
     findings.push(component_finding(
         "shell",
         &shell,
-        is_runnable(&shell),
+        flamewm_api::paths::is_executable_file(&shell),
         Severity::Degraded,
         "a plain background replaces the panel and launcher",
     ));

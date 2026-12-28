@@ -14,9 +14,7 @@ use std::process::Command;
 use std::time::Duration;
 
 fn installed(executable: &Path) -> bool {
-    executable
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    flamewm_api::paths::is_executable_file(executable)
 }
 
 /// Mode every owned file is written with (`OpenOptions::mode` below). An identical file must carry
@@ -611,8 +609,14 @@ mod tests {
         let (v, g) = (versioned.as_os_str(), generic.as_os_str());
         assert_eq!(pam_kwallet_socket(Some(v), Some(g)), Some(v));
         assert_eq!(pam_kwallet_socket(None, Some(g)), Some(g));
-        assert_eq!(pam_kwallet_socket(Some(stale.as_os_str()), Some(g)), Some(g));
-        assert_eq!(pam_kwallet_socket(Some(missing.as_os_str()), Some(g)), Some(g));
+        assert_eq!(
+            pam_kwallet_socket(Some(stale.as_os_str()), Some(g)),
+            Some(g)
+        );
+        assert_eq!(
+            pam_kwallet_socket(Some(missing.as_os_str()), Some(g)),
+            Some(g)
+        );
         assert_eq!(pam_kwallet_socket(Some(missing.as_os_str()), None), None);
         assert_eq!(pam_kwallet_socket(None, None), None);
         let _ = std::fs::remove_dir_all(&root);
@@ -738,7 +742,6 @@ mod tests {
         fs::remove_file(&root).expect("remove disposable socket");
     }
 
-
     #[test]
     fn oversized_kde_mime_file_is_not_parsed() {
         let root =
@@ -756,7 +759,8 @@ mod tests {
 
     #[test]
     fn only_overlays_flamewm_generated_are_removed() {
-        let root = std::env::temp_dir().join(format!("flamewm-owned-overlay-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("flamewm-owned-overlay-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create fixture directory");
         let generated = root.join("generated.desktop");
@@ -766,11 +770,17 @@ mod tests {
         )
         .expect("generated fixture");
         let legacy = root.join("legacy.desktop");
-        fs::write(&legacy, "[Desktop Entry]\nExec=env XDG_CURRENT_DESKTOP=KDE brave %U\n")
-            .expect("legacy fixture");
+        fs::write(
+            &legacy,
+            "[Desktop Entry]\nExec=env XDG_CURRENT_DESKTOP=KDE brave %U\n",
+        )
+        .expect("legacy fixture");
         let user = root.join("user.desktop");
-        fs::write(&user, "[Desktop Entry]\nExec=brave --password-store=kwallet6 %U\n")
-            .expect("user fixture");
+        fs::write(
+            &user,
+            "[Desktop Entry]\nExec=brave --password-store=kwallet6 %U\n",
+        )
+        .expect("user fixture");
         let link = root.join("link.desktop");
         std::os::unix::fs::symlink(&user, &link).expect("symlink fixture");
 
@@ -803,10 +813,19 @@ mod tests {
         let user_launcher = data_home.join("applications/brave-browser.desktop");
         fs::write(&user_launcher, "[Desktop Entry]\nExec=brave %U\n").expect("user launcher");
         let environment = BTreeMap::from([
-            ("XDG_CONFIG_HOME".to_owned(), config_home.display().to_string()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                config_home.display().to_string(),
+            ),
             ("XDG_DATA_HOME".to_owned(), data_home.display().to_string()),
-            ("XDG_DATA_DIRS".to_owned(), root.join("system-share").display().to_string()),
-            ("XDG_CONFIG_DIRS".to_owned(), root.join("system-config").display().to_string()),
+            (
+                "XDG_DATA_DIRS".to_owned(),
+                root.join("system-share").display().to_string(),
+            ),
+            (
+                "XDG_CONFIG_DIRS".to_owned(),
+                root.join("system-config").display().to_string(),
+            ),
         ]);
         let mut processes = [flamewm_session_core::ProcessPlan {
             role: flamewm_session_core::SessionRole::WindowManager,

@@ -46,11 +46,8 @@ pub fn component_command(program: &OsStr) -> Command {
 }
 
 fn is_executable_path(program: &OsStr) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let path = std::path::Path::new(program);
-    path.is_absolute()
-        && std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    path.is_absolute() && flamewm_api::paths::is_executable_file(path)
 }
 
 /// Builds the wrapped command, or the plain one when `usable` is false. Arguments added to the

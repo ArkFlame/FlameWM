@@ -2,7 +2,6 @@
 //! other autostart applications never participate in a component reload.
 
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -37,10 +36,7 @@ fn role(program: &str) -> Option<&'static str> {
 }
 
 fn runnable(program: &str) -> bool {
-    let executable = |path: &Path| {
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
+    let executable = flamewm_api::paths::is_executable_file;
     if program.contains('/') {
         return executable(Path::new(program));
     }
