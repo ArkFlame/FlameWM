@@ -30,8 +30,11 @@ const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
 /// Most MPRIS players tracked at once; further bus names are ignored.
 const MAX_TRACKED_PLAYERS: usize = 32;
-/// A Properties request unanswered this long is abandoned and its player slot freed.
-const PENDING_PLAYER_TIMEOUT: Duration = Duration::from_secs(10);
+/// A Properties request unanswered this long is abandoned and its player slot freed. A reply that
+/// arrives after the slot is freed is discarded (no slot to fill), so the bound must exceed a busy
+/// player's normal reply time: at 10 s, a valid GetAll answered after 10 s left the player hidden
+/// until its next PropertiesChanged. It still caps slots held by a player that never answers.
+const PENDING_PLAYER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most MPRIS bus-name owners remembered at once, tracked or not. Set above the player cap so a
 /// burst of hostile names cannot starve a real player out of the owner map.
 const MAX_TRACKED_OWNERS: usize = 256;
