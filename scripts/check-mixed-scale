@@ -194,6 +194,16 @@ if [[ "${1:-}" == --inside ]]; then
         DISPLAY="$INNER" "$FSGRID" --mode ewmh-fs-premap --log "$OUT/fsgrid-$SC.log" >/dev/null 2>&1 &
         FS_PID=$!
         settle 4 # fsgrid does not set _NET_WM_PID reliably, so wait by its window name instead
+        # A fullscreen game yields its dock only while it is the active fullscreen, which needs keyboard
+        # focus: click the game on the outer display (inside the primary output) to give it focus.
+        fs_origin="$(DISPLAY="$D" xwininfo -root -tree | sed -n "s/.*${PHYSICAL_W}x${PHYSICAL_H}+\(-\?[0-9]*\)+\(-\?[0-9]*\).*/\1 \2/p" | head -1)"
+        if [[ -n "$fs_origin" ]]; then
+            read -r fox foy <<<"$fs_origin"
+            "$XINJECT" --display "$D" move $((fox + 400)) $((foy + 300)) click 1 >/dev/null
+            settle 1
+        fi
+        active="$(DISPLAY="$INNER" xprop -root _NET_ACTIVE_WINDOW 2>/dev/null || true)"
+        printf 'active-window %s\n' "$active" >>"$OUT/fullscreen-$SC.focus"
         DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-fullscreen.txt"
         if grep -q 'FSGRID' "$OUT/tree-$SC-fullscreen.txt"; then
             inner_windows >"$OUT/windows-$SC-fullscreen.txt"
