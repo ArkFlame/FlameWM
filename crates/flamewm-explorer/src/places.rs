@@ -807,16 +807,15 @@ pub fn set_remembered(device: &str, remember: bool) {
     else {
         return;
     };
-    let path = removable_mounts::state_path();
-    let mut known = removable_mounts::Memory::load(&path);
-    let changed = if remember {
-        known.remember(&uuid)
-    } else {
-        known.forget(&uuid)
-    };
-    if changed {
-        let _ = removable_mounts::save(&path, &known.known);
-    }
+    // The session's remount worker writes the same file, so the edit runs under the state lock.
+    let _ = removable_mounts::update(&removable_mounts::state_path(), |known| {
+        let changed = if remember {
+            known.remember(&uuid)
+        } else {
+            known.forget(&uuid)
+        };
+        (changed, ())
+    });
 }
 
 #[cfg(test)]

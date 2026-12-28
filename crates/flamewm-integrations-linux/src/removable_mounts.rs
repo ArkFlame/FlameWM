@@ -8,7 +8,7 @@
 //! - unmounted, remembered, and seen mounted at the previous pass: the user unmounted it, so forget it.
 //!
 //! An explicit user eject or unmount forgets the UUID before the action runs.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::background;
 use crate::device_watch::DeviceWatch;
@@ -107,6 +107,36 @@ pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Exclusive `flock` on `<state>.lock`, held until the handle drops. None when the lock file cannot be
+/// created or locked (for example, an unwritable state directory).
+fn open_lock(path: &Path) -> Option<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// One read-modify-write of the state file. `edit` sees the file as it is now, under the exclusive
+/// lock, so the explorer and the session worker cannot drop each other's change. The file is saved
+/// when `edit` reports a change. Without a lock (an unwritable state directory) the edit still runs,
+/// as it did before the lock existed, and the save reports any error.
+pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> (bool, T)) -> io::Result<T> {
+    let _lock = open_lock(path);
+    let mut memory = Memory::load(path);
+    let (changed, value) = edit(&mut memory);
+    if changed {
+        save(path, &memory.known)?;
+    }
+    Ok(value)
 }
 
 impl Memory {
@@ -362,48 +392,154 @@ pub fn removable_devices(
         .collect()
 }
 
-/// One remount pass: reloads the state file (the explorer may have forgotten a UUID since the last
-/// pass), applies the plan, saves when it changed, and asks udisks2 to mount what the plan lists.
+/// Auto-mount backoff: the wait after the first failure, doubled per further failure, capped.
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Wait after the `count`-th consecutive failure of one UUID: 5 s, 10 s, 20 s, ... capped at 10 min.
+#[must_use]
+pub fn backoff(count: u32) -> Duration {
+    // 5 s << 7 already exceeds the cap; clamping the shift keeps the multiply far from overflow.
+    let shift = count.saturating_sub(1).min(16);
+    BACKOFF_FIRST
+        .saturating_mul(1_u32 << shift)
+        .min(BACKOFF_MAX)
+}
+
+#[derive(Debug)]
+struct Failure {
+    count: u32,
+    next_try: Instant,
+    message: String,
+}
+
+/// Session-only auto-mount failure state, one entry per UUID that failed to mount. Never persisted:
+/// a restart retries every remembered device once.
+#[derive(Debug, Default)]
+pub struct Retries {
+    failed: HashMap<String, Failure>,
+}
+
+impl Retries {
+    /// True when `uuid` may be mounted at `now`: it has not failed, or its backoff window has passed.
+    #[must_use]
+    pub fn due(&self, uuid: &str, now: Instant) -> bool {
+        self.failed
+            .get(uuid)
+            .is_none_or(|failure| now >= failure.next_try)
+    }
+
+    /// Records a failed mount of `uuid` and schedules the next attempt. Returns true when the message
+    /// differs from the last one for this UUID, so the caller logs the first failure and each change.
+    pub fn record_failure(&mut self, uuid: &str, error: &str, now: Instant) -> bool {
+        let failure = self
+            .failed
+            .entry(uuid.to_owned())
+            .or_insert_with(|| Failure {
+                count: 0,
+                next_try: now,
+                message: String::new(),
+            });
+        failure.count = failure.count.saturating_add(1);
+        failure.next_try = now + backoff(failure.count);
+        if failure.message == error {
+            return false;
+        }
+        failure.message = error.to_owned();
+        true
+    }
+
+    /// A successful mount ends the backoff for `uuid`.
+    pub fn clear(&mut self, uuid: &str) {
+        self.failed.remove(uuid);
+    }
+
+    /// Drops the backoff of every UUID that is no longer present, so a re-plugged device starts fresh.
+    pub fn retain_present(&mut self, devices: &[Device]) {
+        self.failed
+            .retain(|uuid, _| devices.iter().any(|device| &device.uuid == uuid));
+    }
+}
+
+/// What the remount worker keeps between passes. Session-only: nothing here is persisted.
+#[derive(Debug, Default)]
+pub struct Session {
+    pub memory: Memory,
+    pub retries: Retries,
+}
+
+/// One remount pass. Under the state lock it reloads the file (the explorer may have forgotten or
+/// remembered a UUID since the last pass), applies the plan and saves when it changed. Then it asks
+/// udisks2 to mount what the plan lists, skipping UUIDs still inside their failure backoff.
 /// Blocks on udisks2, so it runs on a background thread only.
-pub fn remount_pass(memory: &Mutex<Memory>) {
-    let Ok(mut memory) = memory.lock() else {
+pub fn remount_pass(state: &Mutex<Session>) {
+    let Ok(mut session) = state.lock() else {
         return;
     };
     let path = state_path();
-    memory.known = load(&path);
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let devices = removable_devices(
         &uuid_blocks(&by_uuid_dir()),
         &mounted_block_devices(&mountinfo),
         is_removable,
     );
-    let plan = plan(&memory, &devices);
-    if memory.apply(&plan, &devices)
-        && let Err(error) = save(&path, &memory.known)
-    {
+    let now = Instant::now();
+    let mut settled = Plan::default();
+    let saved = {
+        let session = &mut *session;
+        update(&path, |disk| {
+            disk.seen_mounted.clone_from(&session.memory.seen_mounted);
+            settled = plan(disk, &devices);
+            let changed = disk.apply(&settled, &devices);
+            session.memory.known.clone_from(&disk.known);
+            session.memory.seen_mounted.clone_from(&disk.seen_mounted);
+            (changed, ())
+        })
+    };
+    if let Err(error) = saved {
         eprintln!(
             "removable-mounts: saving {} failed: {error}",
             path.display()
         );
     }
+    session.retries.retain_present(&devices);
+    let due: Vec<(String, String)> = settled
+        .mount
+        .iter()
+        .filter_map(|block| {
+            let uuid = devices.iter().find(|d| &d.block == block)?.uuid.clone();
+            session
+                .retries
+                .due(&uuid, now)
+                .then(|| (uuid, block.clone()))
+        })
+        .collect();
     // The udisks calls below can each block for up to `UDISKS_TIMEOUT`; the state is settled, so
     // release the lock first and let a device event queue behind a flush instead of behind all mounts.
-    drop(memory);
-    for block in &plan.mount {
+    drop(session);
+    for (uuid, block) in due {
         let result = udisks_action("mount", &format!("/dev/{block}"));
-        if let Some(line) = mount_failure_line(block, &result) {
-            eprintln!("{line}");
+        let Ok(mut session) = state.lock() else {
+            return;
+        };
+        match result {
+            Ok(_) => session.retries.clear(&uuid),
+            Err(error) => {
+                // A failed mount never sets `seen_mounted`, so a later pass retries it once the backoff ends.
+                if session
+                    .retries
+                    .record_failure(&uuid, &error, Instant::now())
+                {
+                    eprintln!("{}", mount_failure_line(&block, &error));
+                }
+            }
         }
     }
 }
 
-/// The log line for a failed auto-mount, or None when it succeeded. A failed mount never sets
-/// `seen_mounted`, so the next pass retries it.
-fn mount_failure_line(block: &str, result: &Result<String, String>) -> Option<String> {
-    result
-        .as_ref()
-        .err()
-        .map(|error| format!("removable-mounts: mount /dev/{block} failed: {error}"))
+/// The log line for a failed auto-mount.
+fn mount_failure_line(block: &str, error: &str) -> String {
+    format!("removable-mounts: mount /dev/{block} failed: {error}")
 }
 
 /// The session's removable-media worker. It runs one remount pass at start, then one per settled
@@ -415,8 +551,8 @@ pub struct RemovableMountWorker {
 impl RemovableMountWorker {
     #[must_use]
     pub fn start() -> Self {
-        let memory = Arc::new(Mutex::new(Memory::load(&state_path())));
-        let initial = Arc::clone(&memory);
+        let session = Arc::new(Mutex::new(Session::default()));
+        let initial = Arc::clone(&session);
         if let Err(error) = thread::Builder::new()
             .name("removable-mounts".into())
             .spawn(move || {
@@ -429,7 +565,7 @@ impl RemovableMountWorker {
         // The notify closure runs on the device-watch thread; lowering is idempotent and rare.
         let watch = match DeviceWatch::spawn(move || {
             background::lower_current_thread();
-            remount_pass(&memory);
+            remount_pass(&session);
         }) {
             Ok(watch) => Some(watch),
             Err(error) => {
@@ -446,7 +582,6 @@ impl RemovableMountWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn device(uuid: &str, block: &str, removable: bool, mounted: bool) -> Device {
         Device {
@@ -557,12 +692,108 @@ mod tests {
     }
 
     #[test]
-    fn failed_auto_mount_is_reported_and_successful_one_is_not() {
+    fn failed_auto_mount_line_names_the_block_and_the_error() {
         assert_eq!(
-            mount_failure_line("sdb1", &Err("udisksctl unavailable".into())),
-            Some("removable-mounts: mount /dev/sdb1 failed: udisksctl unavailable".to_owned())
+            mount_failure_line("sdb1", "udisksctl unavailable"),
+            "removable-mounts: mount /dev/sdb1 failed: udisksctl unavailable"
         );
-        assert_eq!(mount_failure_line("sdb1", &Ok("Mounted".into())), None);
+    }
+
+    #[test]
+    fn backoff_doubles_from_five_seconds_and_caps_at_ten_minutes() {
+        let secs = |count| backoff(count).as_secs();
+        assert_eq!(secs(0), 5);
+        assert_eq!(secs(1), 5);
+        assert_eq!(secs(2), 10);
+        assert_eq!(secs(3), 20);
+        assert_eq!(secs(7), 320);
+        assert_eq!(secs(8), 600);
+        assert_eq!(secs(30), 600);
+        assert_eq!(secs(u32::MAX), 600);
+    }
+
+    #[test]
+    fn failing_uuid_is_attempted_once_per_window_over_twenty_passes() {
+        let mut retries = Retries::default();
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        for pass in 0..20_u32 {
+            let now = start + Duration::from_secs(u64::from(pass));
+            if retries.due("abc", now) {
+                attempts.push(pass);
+                retries.record_failure("abc", "no key", now);
+            }
+        }
+        // Attempts at 0 s, then 5 s after the first failure, then 10 s after the second.
+        assert_eq!(attempts, vec![0, 5, 15]);
+    }
+
+    #[test]
+    fn success_clears_the_backoff_and_failure_log_repeats_only_on_change() {
+        let mut retries = Retries::default();
+        let start = Instant::now();
+        assert!(retries.record_failure("abc", "no key", start));
+        assert!(!retries.record_failure("abc", "no key", start));
+        assert!(retries.record_failure("abc", "dead filesystem", start));
+        assert!(!retries.due("abc", start + Duration::from_secs(1)));
+        retries.clear("abc");
+        assert!(retries.due("abc", start));
+        assert!(retries.record_failure("abc", "no key", start));
+    }
+
+    #[test]
+    fn vanished_device_loses_its_backoff() {
+        let mut retries = Retries::default();
+        let start = Instant::now();
+        retries.record_failure("abc", "no key", start);
+        retries.retain_present(&[device("other", "sdc1", true, false)]);
+        assert!(retries.due("abc", start));
+        retries.retain_present(&[device("abc", "sdb1", true, false)]);
+        assert!(retries.due("abc", start));
+    }
+
+    #[test]
+    fn concurrent_updates_match_a_serial_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-removable-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("removable-mounts");
+        // Each edit runs under the state lock, so recording it inside the edit gives the lock order.
+        let applied: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
+        let path_ref = path.as_path();
+        let applied_ref = &applied;
+        thread::scope(|scope| {
+            for remember in [true, false] {
+                scope.spawn(move || {
+                    for step in 0..200 {
+                        let uuid = format!("uuid-{}", step % 4);
+                        update(path_ref, |memory| {
+                            let changed = if remember {
+                                memory.remember(&uuid)
+                            } else {
+                                memory.forget(&uuid)
+                            };
+                            applied_ref
+                                .lock()
+                                .expect("record lock")
+                                .push((remember, uuid.clone()));
+                            (changed, ())
+                        })
+                        .expect("update saves");
+                    }
+                });
+            }
+        });
+        let mut expected = Memory::default();
+        for (remember, uuid) in applied.into_inner().expect("record lock") {
+            if remember {
+                expected.remember(&uuid);
+            } else {
+                expected.forget(&uuid);
+            }
+        }
+        assert_eq!(load(&path), expected.known);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
