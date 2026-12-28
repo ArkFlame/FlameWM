@@ -244,18 +244,24 @@ impl LinuxIntegrationRuntime {
 
     /// Time until the next deadline the integrations need a turn for: a lazy reconnect (MPRIS,
     /// `NetworkManager`, `UPower`, `PowerProfiles`), or the timeout of a request whose reply may
-    /// never come. `None` when nothing is armed. The WM arms this as a reactor wake so an idle
-    /// session picks up a bus that appears later, and expires a lost reply, with no polling.
+    /// never come (`NetworkManager`, the Bluetooth object list). `None` when nothing is armed. The
+    /// WM arms this as a reactor wake so an idle session picks up a bus that appears later, and
+    /// expires a lost reply, with no polling.
     #[must_use]
     pub fn next_retry_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         let network_deadline = self
             .network_manager
             .next_deadline(now)
             .map(|at| at.saturating_duration_since(now));
+        let bluetooth_deadline = self
+            .bluetooth
+            .next_objects_deadline()
+            .map(|at| at.saturating_duration_since(now));
         [
             self.mpris.next_retry_in(now),
             self.network_manager.next_retry_in(now),
             network_deadline,
+            bluetooth_deadline,
             self.power.next_deadline_in(now),
             self.power_profiles.next_deadline_in(now),
         ]
@@ -279,6 +285,7 @@ impl LinuxIntegrationRuntime {
         // A dropped system-bus connection is retried here, and a lost reply is expired here: the
         // dormant fd never wakes the loop, and the deadline wake lands on a turn with no fd event.
         let now = std::time::Instant::now();
+        self.bluetooth.expire_objects(now);
         let profiles_recovered = self.power_profiles.tick(now);
         let power_recovered = self.power.tick(now);
         Ok(network_changed
@@ -416,6 +423,13 @@ impl LinuxIntegrationRuntime {
     #[must_use]
     pub fn brightness_bus_connected(&self) -> bool {
         self.brightness.bus_fd().is_some()
+    }
+
+    /// True while a queued `SetBrightness` write is unanswered: the device still reports the level
+    /// from before it, so a backlight read must wait for the write to complete.
+    #[must_use]
+    pub fn brightness_write_pending(&self) -> bool {
+        self.brightness.has_pending()
     }
 
     /// Deadline of the oldest queued brightness write, when no deadline timer is armed yet. Claims

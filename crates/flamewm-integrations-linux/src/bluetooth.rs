@@ -1127,6 +1127,31 @@ impl BluetoothDeviceControl {
         link.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
+    /// The instant the in-flight `GetManagedObjects` expires, or `None` when none is in flight. A lost
+    /// reply sends no bus event, so the loop wakes at this instant and calls `expire_objects` there.
+    #[must_use]
+    pub fn next_objects_deadline(&self) -> Option<Instant> {
+        self.state
+            .borrow()
+            .pending
+            .map(|(_, sent)| sent + PENDING_TIMEOUT)
+    }
+
+    /// Expires an overdue object list and asks for it again, so a lost reply is recovered without
+    /// waiting for unrelated bus traffic. A request that fails on a live connection means that
+    /// connection is unusable: it is dropped, and the bounded reconnect re-subscribes (which asks again).
+    pub fn expire_objects(&self, now: Instant) {
+        let stale = {
+            let mut state = self.state.borrow_mut();
+            state.expire_pending(now);
+            state.objects_stale
+        };
+        if stale && let Err(error) = self.request_objects() {
+            eprintln!("flamewm-integrations-linux: bluetooth object list request failed: {error}");
+            self.lose_bus();
+        }
+    }
+
     /// Adds the signal rules and requests the object list. The replies arrive through `on_ready`.
     fn subscribe(&self) -> FlameResult<()> {
         let link = self.link.borrow();
@@ -2141,6 +2166,35 @@ mod tests {
         assert!(
             control.link.borrow().pump.is_none(),
             "no connect before the deadline"
+        );
+    }
+
+    // REGRESSION: a lost `GetManagedObjects` reply sends no bus event, so the object list used to be
+    // re-requested only when unrelated traffic woke the loop. The deadline is now the send time plus
+    // the timeout, and an overdue list is flagged and cleared exactly then.
+    // MUTATION: returning `None` from `next_objects_deadline`, or flagging before the deadline, fails.
+    #[test]
+    fn overdue_object_list_is_flagged_at_its_deadline_without_traffic() {
+        let control = absent_control_armed(Duration::ZERO);
+        assert_eq!(control.next_objects_deadline(), None, "nothing in flight");
+        let sent = Instant::now();
+        control.state.borrow_mut().pending = Some((9, sent));
+        assert_eq!(
+            control.next_objects_deadline(),
+            Some(sent + PENDING_TIMEOUT)
+        );
+        control.expire_objects(sent + PENDING_TIMEOUT - Duration::from_millis(1));
+        assert!(control.state.borrow().pending.is_some(), "not overdue yet");
+        assert!(!control.state.borrow().objects_stale);
+        control.expire_objects(sent + PENDING_TIMEOUT);
+        assert_eq!(
+            control.next_objects_deadline(),
+            None,
+            "expired, no deadline left"
+        );
+        assert!(
+            control.state.borrow().objects_stale,
+            "flagged so the next request is not skipped"
         );
     }
 

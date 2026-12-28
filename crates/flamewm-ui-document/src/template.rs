@@ -86,9 +86,10 @@ impl<'a> UiDocumentView<'a> {
 impl UiDocumentView<'_> {
     /// Replaces the window's document with `next` (for example a larger pool). The caller must rewrite every
     /// node it owns afterwards. Window-level state survives the swap: the pending backdrop, close and title
-    /// requests, the output scale, text shadow, UI font family, last layout extent and the colour variables the
-    /// window overrode. Keyboard focus restarts (the node indices belong to the old tree). `next`'s window flags
-    /// are ignored: they were consumed when the window was created from the first document.
+    /// requests, the output scale, text scale, global font size offset and bold, text shadow, UI font
+    /// family, last layout extent and the colour variables the window overrode. Keyboard focus restarts
+    /// (the node indices belong to the old tree). `next`'s window flags are ignored: they were consumed
+    /// when the window was created from the first document.
     pub fn replace_document(&mut self, next: UiDocument) {
         let carried = CarriedWindowState::capture(self.document);
         self.document
@@ -188,8 +189,9 @@ pub trait UiDocumentAccess {
     fn focused_action(&self) -> Option<&str> {
         None
     }
-    /// Gives the node `id` the keyboard focus ring (`None` clears it). Windows that route Tab themselves
-    /// (no keyboard-focus owner) use this to paint the focused control's `:focus-visible` style.
+    /// Gives the node `id` the keyboard focus ring (`None` clears it, and so does a node that cannot take
+    /// focus). Windows that route Tab themselves (no keyboard-focus owner) use this to paint the focused
+    /// control's `:focus-visible` style.
     fn set_focus_node(&mut self, _id: Option<&str>) -> Result<(), String> {
         Ok(())
     }
@@ -738,7 +740,8 @@ impl UiDocumentAccess for UiDocument {
 }
 
 /// Puts keyboard focus on node `id` (`None` clears it) for either document owner. The id must name a
-/// node of the document; focusability is not checked, matching the trait's contract.
+/// node of the document. A node that cannot take focus clears it instead, the same rule as
+/// `FocusOwner::set`, so the ring never sits on a node Enter cannot activate.
 fn set_focus_in(document: &mut RuntimeDocument, id: Option<&str>) -> Result<(), String> {
     let node = id
         .map(|id| {
@@ -746,7 +749,14 @@ fn set_focus_in(document: &mut RuntimeDocument, id: Option<&str>) -> Result<(), 
                 .node_by_id(id)
                 .ok_or_else(|| format!("no node `{id}` to focus"))
         })
-        .transpose()?;
+        .transpose()?
+        .filter(|&index| {
+            document
+                .compiled()
+                .nodes
+                .get(index as usize)
+                .is_some_and(crate::focus::is_focusable)
+        });
     document.set_focus(node);
     Ok(())
 }
@@ -781,6 +791,9 @@ struct CarriedWindowState {
     title: Option<String>,
     live_viewport: Option<(f32, f32)>,
     scale: f32,
+    text_scale: f32,
+    font_size_offset: f32,
+    font_bold: bool,
     text_shadow: bool,
     font_family: String,
     /// Colour variables whose value differs from the replaced document's default: the window's overrides.
@@ -804,6 +817,9 @@ impl CarriedWindowState {
             title: document.take_window_title(),
             live_viewport: document.live_viewport(),
             scale: document.ui_scale(),
+            text_scale: document.ui_text_scale(),
+            font_size_offset: document.ui_font_size_offset(),
+            font_bold: document.ui_font_bold(),
             text_shadow: document.ui_text_shadow(),
             font_family: document.ui_font_family().to_owned(),
             colors,
@@ -830,6 +846,10 @@ impl CarriedWindowState {
             document.set_live_viewport(extent);
         }
         document.set_ui_scale(self.scale).ok();
+        document.set_ui_text_scale(self.text_scale).ok();
+        document
+            .set_ui_font_defaults(self.font_size_offset, self.font_bold)
+            .ok();
         document.set_ui_text_shadow(self.text_shadow);
         if document.ui_font_family() != self.font_family {
             document.set_ui_font_family(self.font_family).ok();

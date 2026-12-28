@@ -522,6 +522,18 @@ impl RuntimeDocument {
         Ok(())
     }
 
+    /// The global text size offset last set by [`Self::set_ui_font_defaults`] (0.0 when unset).
+    #[must_use]
+    pub fn ui_font_size_offset(&self) -> f32 {
+        self.ui_font_size_offset
+    }
+
+    /// The global minimum-weight flag last set by [`Self::set_ui_font_defaults`] (false when unset).
+    #[must_use]
+    pub fn ui_font_bold(&self) -> bool {
+        self.ui_font_bold
+    }
+
     /// Scales every computed font size by `scale` (1.0 = unchanged), before the global offset.
     pub fn set_ui_text_scale(&mut self, scale: f32) -> Result<(), String> {
         if !scale.is_finite() || scale <= 0.0 {
@@ -533,6 +545,12 @@ impl RuntimeDocument {
             self.touch();
         }
         Ok(())
+    }
+
+    /// The text scale last set by [`Self::set_ui_text_scale`] (1.0 when unset).
+    #[must_use]
+    pub fn ui_text_scale(&self) -> f32 {
+        self.ui_text_scale
     }
 
     /// Global on/off for the shared text shadow token; off paints every text run without it.

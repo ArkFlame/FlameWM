@@ -72,7 +72,9 @@ pub fn next_focusable_where(
                     return Some(index as u32);
                 }
             }
-            None
+            // Traversal wraps, so with no other taker the current node keeps focus (a lone button
+            // stays focused on Tab). A current node that is not focusable or not visible gives None.
+            focusable(current).then_some(current as u32)
         }
     }
 }
@@ -138,10 +140,7 @@ impl FocusOrder {
         };
         let position = self.rank.get(index as usize).copied().unwrap_or(0);
         if position != 0 {
-            // The uncached scan never revisits `current`, so a lone node has no successor.
-            if count == 1 {
-                return None;
-            }
+            // A lone node wraps onto itself, matching the scan's fallback to `current`.
             let position = position as usize - 1;
             let next = if reverse {
                 if position == 0 {
@@ -372,6 +371,55 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_focusable_node_keeps_focus_on_tab() {
+        let doc = CompiledDocument {
+            nodes: vec![node(NodeKind::Element, ""), node(NodeKind::Element, "only")],
+            ..document()
+        };
+        assert_eq!(next_focusable(&doc, Some(1), false), Some(1));
+        assert_eq!(next_focusable(&doc, Some(1), true), Some(1));
+        let order = FocusOrder::build(&doc, |_| true);
+        assert_eq!(order.next(Some(1), false), Some(1));
+        assert_eq!(order.next(Some(1), true), Some(1));
+
+        let mut owner = FocusOwner::default();
+        assert!(owner.set(&doc, Some(1)));
+        assert_eq!(owner.handle_key(&doc, "Tab", false), FocusKey::Ignored);
+        assert_eq!(owner.handle_key(&doc, "Tab", true), FocusKey::Ignored);
+        assert_eq!(
+            owner.handle_key_in_order("Tab", false, &order),
+            FocusKey::Ignored
+        );
+        assert_eq!(owner.focus(), Some(1));
+        assert_eq!(
+            owner.handle_key(&doc, "space", false),
+            FocusKey::Activate(1)
+        );
+    }
+
+    #[test]
+    fn a_hidden_lone_focus_is_cleared_by_tab() {
+        let doc = CompiledDocument {
+            nodes: vec![node(NodeKind::Element, ""), node(NodeKind::Element, "only")],
+            ..document()
+        };
+        let none_visible = |_: u32| false;
+        assert_eq!(
+            next_focusable_where(&doc, Some(1), false, none_visible),
+            None
+        );
+        let mut owner = FocusOwner::default();
+        assert!(owner.set(&doc, Some(1)));
+        assert_eq!(
+            owner.handle_key_where(&doc, "Tab", false, none_visible),
+            FocusKey::Moved
+        );
+        assert_eq!(owner.focus(), None);
+        let empty = FocusOrder::build(&doc, none_visible);
+        assert_eq!(empty.next(Some(1), false), None);
+    }
+
+    #[test]
     fn document_without_focusables_has_no_focus() {
         let doc = CompiledDocument {
             nodes: vec![node(NodeKind::Element, "")],
@@ -472,7 +520,11 @@ mod tests {
                 owner.handle_key_in_order("Return", false, &FocusOrder::build(&doc, |_| true)),
                 FocusKey::Ignored
             );
-            assert_eq!(owner.focus(), Some(stale), "an inert key keeps the focus value");
+            assert_eq!(
+                owner.focus(),
+                Some(stale),
+                "an inert key keeps the focus value"
+            );
         }
     }
 }

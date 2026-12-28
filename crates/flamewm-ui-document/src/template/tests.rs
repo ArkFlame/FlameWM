@@ -848,13 +848,28 @@ fn owned_document_keeps_focus_request_for_its_window() {
         action: std::borrow::Cow::Borrowed("open"),
         ..node("open-button", NodeKind::Element)
     };
-    let mut doc = make_doc(Vec::new(), Vec::new(), vec![button]);
+    let mut doc = make_doc(
+        Vec::new(),
+        Vec::new(),
+        vec![button, node("plain", NodeKind::Element)],
+    );
     UiDocumentAccess::set_focus_node(&mut doc, Some("open-button"))
         .expect("owned document focuses its node");
     assert_eq!(UiDocumentAccess::focused_action(&doc), Some("open"));
     assert!(UiDocumentAccess::set_focus_node(&mut doc, Some("missing")).is_err());
+    UiDocumentAccess::set_focus_node(&mut doc, Some("plain"))
+        .expect("a node without an action is not an error");
+    assert_eq!(
+        UiDocumentAccess::focused_action(&doc),
+        None,
+        "a node that cannot take focus clears the ring instead of taking it"
+    );
     let (runtime, ..) = doc.into_parts();
-    assert_eq!(runtime.focus(), Some(0), "focus survives into_parts");
+    assert_eq!(
+        runtime.focus(),
+        None,
+        "focus is cleared, not parked on node 1"
+    );
 }
 
 #[test]
@@ -870,9 +885,15 @@ fn replace_document_keeps_window_state_and_pending_requests() {
     )
     .into_parts();
     runtime.set_ui_scale(2.0).expect("scale");
+    runtime.set_ui_text_scale(1.5).expect("text scale");
+    runtime
+        .set_ui_font_defaults(2.0, true)
+        .expect("font defaults");
     runtime.set_ui_text_shadow(false);
     runtime.set_live_viewport((640.0, 480.0));
-    runtime.set_color_variable("--accent", Color::rgb(9, 8, 7)).expect("variable");
+    runtime
+        .set_color_variable("--accent", Color::rgb(9, 8, 7))
+        .expect("variable");
     runtime.request_close();
     runtime.request_window_title("Terminal");
     runtime.request_window_backdrop(None);
@@ -887,6 +908,9 @@ fn replace_document_keeps_window_state_and_pending_requests() {
     assert!(runtime.node_by_id("new").is_some());
     assert!(runtime.node_by_id("old").is_none());
     assert_eq!(runtime.ui_scale(), 2.0);
+    assert_eq!(runtime.ui_text_scale(), 1.5);
+    assert_eq!(runtime.ui_font_size_offset(), 2.0);
+    assert!(runtime.ui_font_bold());
     assert!(!runtime.ui_text_shadow());
     assert_eq!(runtime.live_viewport(), Some((640.0, 480.0)));
     assert_eq!(runtime.variable_values[0], Color::rgb(9, 8, 7));
