@@ -10,6 +10,35 @@ pub(super) fn lock_ui_scale() -> f32 {
     *UI_SCALE.get_or_init(crate::session::output_ui_scale)
 }
 
+/// The UI scale a lock surface at `rect` lays out at: the saved scale of the output whose
+/// geometry holds the rect's origin, so a 100% and a 125% monitor each show the lock at their own
+/// scale. The output table is read once per lock. A rect outside every output (display service
+/// down, or a full-root fallback) uses [`lock_ui_scale`].
+pub(super) fn lock_ui_scale_at(rect: Rect) -> f32 {
+    static OUTPUT_UI_SCALES: std::sync::OnceLock<Vec<(Rect, f32)>> = std::sync::OnceLock::new();
+    let outputs = OUTPUT_UI_SCALES.get_or_init(|| {
+        crate::session::within(crate::session::SERVICE_BUDGET, crate::session::fetch_displays)
+            .map(|displays| {
+                displays
+                    .outputs
+                    .iter()
+                    .filter(|output| output.connected && output.geometry.is_valid())
+                    .map(|output| {
+                        let ui = f32::from(output.shell_scale_percent) / 100.0;
+                        let ui = if (0.5..=4.0).contains(&ui) { ui } else { 1.0 };
+                        (output.geometry, ui)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let origin = flamewm_api::Point::new(rect.x, rect.y);
+    outputs
+        .iter()
+        .find(|(geometry, _)| geometry.contains(origin))
+        .map_or_else(lock_ui_scale, |(_, ui)| *ui)
+}
+
 /// The css size a logical rect lays out at under `ui`.
 pub(super) fn document_size(rect: Rect, ui: f32) -> (u32, u32) {
     let width = (rect.width.max(1) as f32 / ui).round().max(1.0) as u32;
@@ -162,7 +191,7 @@ pub(super) fn create_lock_surface_cheap(
             ),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
-    let ui = lock_ui_scale();
+    let ui = lock_ui_scale_at(rect);
     runtime
         .apply_output_scale(handle, ui)
         .map_err(|error| format!("scale {title} surface: {error:?}"))?;
@@ -200,7 +229,7 @@ pub(super) fn create_lock_surface(
             ),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
-    let ui = lock_ui_scale();
+    let ui = lock_ui_scale_at(rect);
     runtime
         .apply_output_scale(handle, ui)
         .map_err(|error| format!("scale {title} surface: {error:?}"))?;
