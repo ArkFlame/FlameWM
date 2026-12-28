@@ -4,7 +4,7 @@
 //! (`wham/usage` payload: `rate_limit.primary_window` / `secondary_window`, each with
 //! `used_percent`, `reset_at` (unix seconds) and `limit_window_seconds`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -28,13 +28,18 @@ pub struct ProviderSnapshot {
     pub updated_at: Option<i64>,
 }
 
+/// The override directory when it is set and non-empty, else `<home>/<default>`.
+fn resolve_config_dir(home: &Path, override_dir: Option<&str>, default: &str) -> PathBuf {
+    override_dir
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(default), PathBuf::from)
+}
+
 /// Access token for Claude from `$CLAUDE_CONFIG_DIR/.credentials.json`, else `<home>/.claude/.credentials.json`.
 /// Reads only that file; returns `None` when it is missing or unreadable.
 #[must_use]
 pub fn claude_token(home: &Path, config_dir: Option<&str>) -> Option<String> {
-    let dir = config_dir
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| home.join(".claude"), Into::into);
+    let dir = resolve_config_dir(home, config_dir, ".claude");
     let body = flamewm_api::safe_config::read_text(&dir.join(".credentials.json")).ok()?;
     parse_claude_credentials(&body)
 }
@@ -56,9 +61,7 @@ pub fn codex_credentials(
     home: &Path,
     codex_home: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let dir = codex_home
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| home.join(".codex"), Into::into);
+    let dir = resolve_config_dir(home, codex_home, ".codex");
     let text = flamewm_api::safe_config::read_text(&dir.join("auth.json")).ok()?;
     let root: Value = serde_json::from_str(&text).ok()?;
     let tokens = root.get("tokens")?;
@@ -267,9 +270,7 @@ pub fn claude_credential_state(
     config_dir: Option<&str>,
     now_ms: i64,
 ) -> CredentialState {
-    let dir = config_dir
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| home.join(".claude"), Into::into);
+    let dir = resolve_config_dir(home, config_dir, ".claude");
     flamewm_api::safe_config::read_text(&dir.join(".credentials.json"))
         .map_or(CredentialState::Missing, |body| {
             parse_claude_credential_state(&body, now_ms)
