@@ -14,6 +14,10 @@ pub const XSETTINGS_SELECTION: &str = "_XSETTINGS_S0";
 /// `Xft/DPI` unit: dots per inch scaled by 1024, so 96 DPI is `BASE_DPI_X1024`.
 pub const BASE_DPI_X1024: u32 = 96 * 1024;
 
+/// Lowest `Xft/DPI` published, in 1/1024 dpi. Zero or tiny values make GTK and Xft
+/// text unusable; 72 dpi is the floor for a scale-derived value.
+const MIN_XFT_DPI_X1024: u32 = 72 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XSettingsValue {
     Integer(i32),
@@ -201,7 +205,10 @@ pub fn build_settings(input: &XSettingsInput) -> XSettingsSnapshot {
     );
     settings.insert(
         "Xft/DPI".to_owned(),
-        XSettingsValue::Integer(i32::try_from(input.dpi_x1024).unwrap_or(i32::MAX)),
+        // Floored first; the wire type is signed, so values above `i32::MAX` saturate.
+        XSettingsValue::Integer(
+            i32::try_from(input.dpi_x1024.max(MIN_XFT_DPI_X1024)).unwrap_or(i32::MAX),
+        ),
     );
     settings.insert(
         "Gtk/PreferDarkTheme".to_owned(),
@@ -426,6 +433,21 @@ mod tests {
             published_settings(&input).get("Xft/DPI"),
             Some(&XSettingsValue::Integer(192 * 1024))
         );
+    }
+
+    #[test]
+    fn xft_dpi_is_floored_and_saturates_at_the_signed_wire_maximum() {
+        let dpi = |dpi_x1024| {
+            let input = XSettingsInput {
+                dpi_x1024,
+                ..XSettingsInput::default()
+            };
+            published_settings(&input).get("Xft/DPI").cloned()
+        };
+        assert_eq!(dpi(0), Some(XSettingsValue::Integer(72 * 1024)));
+        assert_eq!(dpi(24 * 1024), Some(XSettingsValue::Integer(72 * 1024)));
+        assert_eq!(dpi(120 * 1024), Some(XSettingsValue::Integer(120 * 1024)));
+        assert_eq!(dpi(u32::MAX), Some(XSettingsValue::Integer(i32::MAX)));
     }
 
     #[test]

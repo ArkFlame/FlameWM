@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
 x11rb.workspace = true
+rustix = { workspace = true, features = ["event"] }
 
 [lints]
 workspace = true

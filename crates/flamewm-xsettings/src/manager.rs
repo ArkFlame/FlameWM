@@ -178,6 +178,10 @@ impl<P: ManagerPort> XSettingsManager<P> {
         let blob = encode_blob(&next)?;
         self.port.write_settings(self.window, &blob)?;
         self.state = next;
+        // `write_settings` waits for the server's reply, and events that arrive during
+        // that wait are queued inside the connection. The socket will not become
+        // readable again for them, so the reactor would never wake: drain them now.
+        self.drain_events()?;
         Ok(true)
     }
 
@@ -283,6 +287,8 @@ mod tests {
         rival_after_set: bool,
         calls: Vec<Call>,
         pending_clears: Vec<SelectionClear>,
+        /// Simulates a `SelectionClear` the server sends while `write_settings` waits for its reply.
+        clear_during_write: Option<SelectionClear>,
         /// Windows passed to `destroy_manager_window`, shared so a test can read them after the port moves.
         destroyed: Rc<RefCell<Vec<u32>>>,
     }
@@ -354,6 +360,9 @@ mod tests {
                 window,
                 len: blob.len(),
             });
+            if let Some(clear) = self.clear_during_write.take() {
+                self.pending_clears.push(clear);
+            }
             Ok(())
         }
         fn next_selection_clear(&mut self) -> FlameResult<Option<SelectionClear>> {
@@ -617,6 +626,16 @@ mod tests {
         let calls_before = manager.port().calls.len();
         assert!(!manager.republish(&light_input()).expect("republish"));
         assert_eq!(manager.port().calls.len(), calls_before);
+    }
+
+    #[test]
+    fn selection_clear_arriving_during_settings_write_is_seen_before_publish_returns() {
+        let mut manager = claimed();
+        manager.port.clear_during_write = Some(clear(WINDOW, XSETTINGS_SELECTION));
+        let changed = published_settings(&light_input());
+        assert!(manager.publish(&changed).expect("publish"));
+        assert_eq!(manager.ownership(), ManagerOwnership::Lost);
+        assert!(!manager.publish(&changed).expect("publish after loss"));
     }
 
     #[test]

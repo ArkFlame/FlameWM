@@ -4,8 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, RawFd};
+use std::time::{Duration, Instant};
 
 use flamewm_api::{FlameError, FlameResult};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -22,6 +25,9 @@ use crate::{XSETTINGS_SELECTION, XSettingsValue};
 
 const TIMESTAMP_ATOM: &str = "_FLAMEWM_XSETTINGS_TIMESTAMP";
 const MAX_TIMESTAMP_EVENTS: usize = 64;
+/// Upper bound on waiting for the server's `PropertyNotify`. A healthy server answers
+/// in microseconds; without a bound a stalled server would hang the window manager.
+const TIMESTAMP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Manager type returned by [`claim_x11_manager`].
 pub type X11XSettingsManager = XSettingsManager<X11ManagerPort>;
@@ -90,6 +96,28 @@ impl X11ManagerPort {
                 .atom)
         })
     }
+
+    /// Blocks until the connection socket is readable or `deadline` passes. Events
+    /// already queued inside the connection are not waited for: callers poll those first.
+    fn wait_readable_until(&self, deadline: Instant) -> FlameResult<()> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timestamp_missing());
+            }
+            let timeout = Timespec::try_from(remaining).map_err(x11_error)?;
+            let mut fds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(Errno::INTR) => {}
+                Ok(_) => return Ok(()),
+                Err(error) => return Err(x11_error(error)),
+            }
+        }
+    }
+}
+
+fn timestamp_missing() -> FlameError {
+    FlameError::unavailable("X11 server did not report a timestamp for the XSettings window")
 }
 
 impl ManagerPort for X11ManagerPort {
@@ -145,15 +173,18 @@ impl ManagerPort for X11ManagerPort {
             .map_err(x11_error)?
             .check()
             .map_err(x11_error)?;
-        for _ in 0..MAX_TIMESTAMP_EVENTS {
-            match self.conn.wait_for_event().map_err(x11_error)? {
-                Event::PropertyNotify(event) if event.window == window => return Ok(event.time),
-                _ => {}
+        let deadline = Instant::now() + TIMESTAMP_TIMEOUT;
+        let mut unrelated = 0;
+        while unrelated < MAX_TIMESTAMP_EVENTS {
+            match self.conn.poll_for_event().map_err(x11_error)? {
+                Some(Event::PropertyNotify(event)) if event.window == window => {
+                    return Ok(event.time);
+                }
+                Some(_) => unrelated += 1,
+                None => self.wait_readable_until(deadline)?,
             }
         }
-        Err(FlameError::unavailable(
-            "X11 server did not report a timestamp for the XSettings window",
-        ))
+        Err(timestamp_missing())
     }
 
     fn set_selection_owner(
