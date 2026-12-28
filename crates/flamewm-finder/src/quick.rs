@@ -652,6 +652,39 @@ fn write_if_newer(
     Ok(true)
 }
 
+/// Subtracted from a match outside the name, so every name match ranks above it.
+const FIELD_PENALTY: i64 = 20_000;
+
+/// Score of one app for `needle` (lowercase, trimmed) split into `words`. The whole needle on the name
+/// keeps the name ranking. Otherwise every word must match the name or another field, and the weakest
+/// word sets the score. Generic name, comment, keywords and categories match the same way as the
+/// start menu's search.
+fn app_score(
+    scratch: &mut FuzzyScratch,
+    app: &DesktopApplication,
+    needle: &str,
+    words: &[&str],
+) -> Option<i64> {
+    if let Some(score) = fuzzy_with(scratch, &app.name, needle) {
+        return Some(score);
+    }
+    let mut weakest = i64::MAX;
+    for &word in words {
+        let mut best = fuzzy_with(scratch, &app.name, word);
+        let fields = std::iter::once(&app.generic_name)
+            .chain(std::iter::once(&app.comment))
+            .chain(&app.keywords)
+            .chain(&app.categories);
+        for field in fields {
+            if let Some(score) = fuzzy_with(scratch, field, word) {
+                best = best.max(Some(score - FIELD_PENALTY));
+            }
+        }
+        weakest = weakest.min(best?);
+    }
+    Some(weakest)
+}
+
 /// Indices into `apps` of the best matches for `query`, best first, at most `APP_SLOTS`.
 #[must_use]
 pub fn rank_apps(
@@ -664,12 +697,13 @@ pub fn rank_apps(
     if needle.is_empty() {
         return Vec::new();
     }
+    let words: Vec<&str> = needle.split_whitespace().collect();
     let mut scratch = FuzzyScratch::default();
     let mut scored: Vec<(i64, usize)> = apps
         .iter()
         .enumerate()
         .filter_map(|(index, app)| {
-            let base = fuzzy_with(&mut scratch, &app.name, &needle)?;
+            let base = app_score(&mut scratch, app, &needle, &words)?;
             Some((base + frecency.bonus(app.id.as_str(), now), index))
         })
         .collect();
@@ -894,6 +928,22 @@ mod tests {
             "recently used app moves up among equal matches"
         );
         assert_eq!(rank_apps(&apps, "", &frecency, 0).len(), 0);
+    }
+
+    #[test]
+    fn app_query_words_match_in_any_order_and_other_fields_rank_below_names() {
+        let mut browser = app("web.desktop", "Firefox");
+        browser.generic_name = "Web Browser".into();
+        let apps = vec![
+            app("edit.desktop", "Text Editor"),
+            browser,
+            app("tools.desktop", "Browser Tools"),
+        ];
+        let frecency = Frecency::default();
+        assert_eq!(rank_apps(&apps, "editor text", &frecency, 0), vec![0]);
+        assert_eq!(rank_apps(&apps, "text editor", &frecency, 0), vec![0]);
+        assert_eq!(rank_apps(&apps, "browser", &frecency, 0), vec![2, 1]);
+        assert!(rank_apps(&apps, "editor browser", &frecency, 0).is_empty());
     }
 
     #[test]

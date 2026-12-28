@@ -6,3 +6,4 @@ license = "LGPL-2.0-only"
 description = "Wayland/X11 session discovery for the FlameDM greeter (std only)"
 
 [dependencies]
+flamewm-session-core = { path = "../flamewm-session-core" }

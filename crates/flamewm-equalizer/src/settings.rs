@@ -269,8 +269,18 @@ impl Settings {
         settings
     }
 
-    /// Writes the settings to `path` atomically (temporary file, then rename).
+    /// Writes the settings to `path` atomically (temporary file, then rename), durable on return.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.write(path, true)
+    }
+
+    /// Like [`Settings::save`] but skips the fsync. Still atomic: a reader sees the old or the new
+    /// file. Use it for intermediate drag writes; the final value must go through `save`.
+    pub fn save_unsynced(&self, path: &Path) -> io::Result<()> {
+        self.write(path, false)
+    }
+
+    fn write(&self, path: &Path, sync: bool) -> io::Result<()> {
         let mut text = String::new();
         text.push_str(FORMAT_HEADER);
         text.push('\n');
@@ -297,13 +307,24 @@ impl Settings {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("conf.tmp");
-        {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
+        let result = write_then_rename(&tmp, path, text.as_bytes(), sync);
+        if result.is_err() {
+            // A failed write or rename must not leave the temp file behind.
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)
+        result
     }
+}
+
+/// Writes `bytes` to `tmp`, optionally fsyncs it, then renames it over `path`.
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let mut file = fs::File::create(tmp)?;
+    file.write_all(bytes)?;
+    if sync {
+        file.sync_all()?;
+    }
+    drop(file);
+    fs::rename(tmp, path)
 }
 
 fn parse_db(text: &str) -> Option<i8> {
@@ -353,6 +374,16 @@ mod tests {
             std::env::temp_dir().join(format!("flamewm-eq-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("equalizer.conf")
+    }
+
+    #[test]
+    fn failed_save_leaves_no_temp_file() {
+        let path = temp_path("save-failure");
+        // A directory at the target makes the final rename fail after the temp file was written.
+        fs::create_dir_all(&path).unwrap();
+        assert!(Settings::default().save(&path).is_err());
+        assert!(!path.with_extension("conf.tmp").exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

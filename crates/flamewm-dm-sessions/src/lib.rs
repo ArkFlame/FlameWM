@@ -1,12 +1,15 @@
 //! Session discovery for the FlameDM greeter.
 //!
 //! Reads XDG desktop entries from `wayland-sessions` and `xsessions` directories.
-//! Std-only. The first directory that provides an id wins (XDG override rule).
+//! Desktop Entry string escapes and `Exec` quoting come from `flamewm-session-core`, the single owner.
+//! The first directory that provides an id wins (XDG override rule).
 //! NOT COMPILED YET.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use flamewm_session_core::{tokenize_exec, unescape_string_value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionKind {
@@ -99,7 +102,7 @@ pub fn parse_desktop_entry(text: &str, id: &str, kind: SessionKind) -> Option<Se
         match key {
             "Name" => name = Some(value.to_owned()),
             "Exec" => exec = Some(value.to_owned()),
-            "TryExec" => try_exec = Some(value.to_owned()),
+            "TryExec" => try_exec = Some(unescape_string_value(value)),
             "Hidden" => hidden = value == "true",
             "NoDisplay" => no_display = value == "true",
             "Type" => entry_type = Some(value.to_owned()),
@@ -118,10 +121,7 @@ pub fn parse_desktop_entry(text: &str, id: &str, kind: SessionKind) -> Option<Se
             return None;
         }
     }
-    let exec = parse_exec(&exec?);
-    if exec.is_empty() {
-        return None;
-    }
+    let exec = parse_exec(&exec?)?;
     Some(Session {
         id: id.to_owned(),
         name: name?,
@@ -131,51 +131,31 @@ pub fn parse_desktop_entry(text: &str, id: &str, kind: SessionKind) -> Option<Se
     })
 }
 
-/// Splits an Exec value into argv: double-quoted words with `\` escapes, then drops field codes.
-/// `%%` becomes a literal `%`. Field codes alone as an argument are removed.
-pub fn parse_exec(value: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let (mut in_word, mut in_quotes) = (false, false);
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if !in_quotes => {
-                in_quotes = true;
-                in_word = true;
-            }
-            '"' => in_quotes = false,
-            '\\' if in_quotes => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if in_word {
-                    args.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            '%' => match chars.next() {
-                Some('%') => {
-                    cur.push('%');
-                    in_word = true;
-                }
-                // Field codes (%f %F %u %U %d %D %n %N %i %c %k %v %m) are dropped.
-                Some(_) => in_word = true,
-                None => {}
-            },
-            c => {
-                cur.push(c);
-                in_word = true;
-            }
+/// Splits an Exec value into argv. String escapes are decoded first, then the shared Exec
+/// quoting is applied. `%%` becomes a literal `%`; field codes (`%f`, `%U`, ...) are dropped.
+/// Returns `None` when the value is malformed or leaves no arguments.
+fn parse_exec(raw: &str) -> Option<Vec<String>> {
+    let argv = tokenize_exec(&unescape_string_value(raw)).ok()?;
+    let args: Vec<String> = argv
+        .iter()
+        .map(|arg| strip_field_codes(arg))
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+/// Expands `%%` to `%` and removes every other `%` sequence, which is a field code.
+fn strip_field_codes(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+        } else if let Some('%') = chars.next() {
+            out.push('%');
         }
     }
-    if in_word {
-        args.push(cur);
-    }
-    args.retain(|a| !a.is_empty());
-    args
+    out
 }
 
 /// True when `bin` is an absolute executable file, or a name found on `PATH`.
@@ -201,7 +181,11 @@ mod tests {
     fn strips_field_codes_and_keeps_percent_literal() {
         assert_eq!(
             parse_exec("startplasma-wayland %u --title \"100%% done\""),
-            vec!["startplasma-wayland", "--title", "100% done"]
+            Some(vec![
+                "startplasma-wayland".to_owned(),
+                "--title".to_owned(),
+                "100% done".to_owned(),
+            ])
         );
     }
 
@@ -209,8 +193,40 @@ mod tests {
     fn quoted_words_keep_spaces() {
         assert_eq!(
             parse_exec(r#""/opt/my app/run" --x"#),
-            vec!["/opt/my app/run", "--x"]
+            Some(vec!["/opt/my app/run".to_owned(), "--x".to_owned()])
         );
+    }
+
+    #[test]
+    fn string_escapes_are_decoded_before_exec_quoting() {
+        // `\\` decodes to one backslash, `\"` survives the string step and is unescaped by the quoting.
+        let argv = parse_exec(r#"app "C:\\tmp\\x" "say \"hi\"" 100%% %U"#);
+        assert_eq!(
+            argv,
+            Some(vec![
+                "app".to_owned(),
+                r"C:\tmp\x".to_owned(),
+                r#"say "hi""#.to_owned(),
+                "100%".to_owned(),
+            ])
+        );
+        let via_helpers = tokenize_exec(&unescape_string_value(r#"app "C:\\tmp\\x""#)).unwrap();
+        assert_eq!(via_helpers, vec!["app".to_owned(), r"C:\tmp\x".to_owned()]);
+    }
+
+    #[test]
+    fn exec_with_only_field_codes_is_rejected() {
+        assert_eq!(parse_exec("%u %F"), None);
+    }
+
+    #[test]
+    fn existing_try_exec_path_resolves() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let text = format!(
+            "[Desktop Entry]\nName=F\nExec=f\nTryExec={}\n",
+            exe.display()
+        );
+        assert!(parse_desktop_entry(&text, "f", SessionKind::Wayland).is_some());
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub struct DesktopEntry {
     pub(super) terminal: bool,
     /// `NoDisplay=true`: a menu-hidden helper, unless it declares `StartupNotify`.
     pub(super) no_display: bool,
+    /// The unqualified `Name` when `application.name` is a localized translation, so catalog search
+    /// still matches the English name. `None` when no translation was chosen.
+    pub(super) base_name: Option<String>,
 }
 
 /// Display label for a desktop launcher. Unlike catalog eligibility, the visible
@@ -154,6 +157,24 @@ pub(crate) fn select_localized(
         .map(|candidate| format!("{key}[{candidate}]"))
         .find_map(|name| labels.get(&name).cloned())
         .or_else(|| labels.get(key).cloned())
+}
+
+/// Like [`select_localized`] over the raw `[Desktop Entry]` map, but a blank localized value is
+/// skipped, so `Name[de]=` does not hide the unqualified `Name`. Returns the stored (escaped) text.
+pub(super) fn localized_nonblank<'a>(
+    values: &'a BTreeMap<String, String>,
+    key: &str,
+    locales: &[String],
+) -> Option<&'a String> {
+    locales
+        .iter()
+        .flat_map(|locale| localized_key_candidates(locale))
+        .find_map(|candidate| {
+            values
+                .get(&format!("{key}[{candidate}]"))
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| values.get(key))
 }
 
 impl DesktopEntry {
@@ -612,10 +633,11 @@ pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> Des
             let section = sections.get(&format!("Desktop Action {id}"));
             DesktopActionDetails {
                 name: section
-                    .and_then(|s| s.get("Name").cloned())
+                    .and_then(|s| select_localized(s, "Name", locales))
                     .unwrap_or_else(|| id.clone()),
                 exec: section
-                    .and_then(|s| s.get("Exec").cloned())
+                    .and_then(|s| s.get("Exec"))
+                    .map(|value| unescape_string_value(value))
                     .unwrap_or_default(),
                 id,
             }
@@ -625,8 +647,8 @@ pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> Des
         name: localized("Name"),
         comment: localized("Comment"),
         exec: unescape_string_value(&get("Exec")),
-        try_exec: get("TryExec"),
-        icon: get("Icon"),
+        try_exec: unescape_string_value(&get("TryExec")),
+        icon: unescape_string_value(&get("Icon")),
         terminal: is_true(entry.get("Terminal")),
         categories: list_value(entry.get("Categories")),
         working_dir: get("Path"),
@@ -788,7 +810,9 @@ pub(super) fn parse_parsed_desktop_entry(
         .filter_map(|key| values.remove_entry(key))
         .collect();
     let no_display = is_true(visibility.get("NoDisplay"));
-    let entry = build_desktop_entry(path, id, values, no_display);
+    let env = |name: &str| std::env::var(name).ok();
+    let locales = locale_preference_from_env(&env);
+    let entry = build_desktop_entry(path, id, values, no_display, &locales);
     Ok(Some(ParsedDesktopEntry {
         visibility,
         entry,
@@ -796,11 +820,14 @@ pub(super) fn parse_parsed_desktop_entry(
     }))
 }
 
+/// `locales` is the process locale preference (see [`locale_preference_from_env`]). The localized
+/// `Name`, `GenericName`, `Comment` and `Keywords` win over the unqualified keys.
 fn build_desktop_entry(
     path: &Path,
     id: DesktopAppId,
     mut values: BTreeMap<String, String>,
     no_display: bool,
+    locales: &[String],
 ) -> FlameResult<Option<DesktopEntry>> {
     // Move the parsed values into the entry instead of cloning them. `values` is
     // dropped at the end of this function, so a clone would keep two heap copies
@@ -809,18 +836,29 @@ fn build_desktop_entry(
     // Spec order: string escapes (\s \n \t \r \\) are decoded first, then the Exec quoting applies.
     let argv = tokenize_exec(&unescape_string_value(&exec))?;
     // The emptiness check runs after unescaping, so `Name=\s` (a single space) is treated as empty.
-    let name = unescape_string_value(&values.remove("Name").unwrap_or_default());
+    let unqualified_name = unescape_string_value(values.get("Name").map_or("", String::as_str));
+    let (name, base_name) = match localized_nonblank(&values, "Name", locales) {
+        Some(localized) => (
+            unescape_string_value(localized),
+            (!unqualified_name.trim().is_empty()).then_some(unqualified_name),
+        ),
+        None => (unqualified_name, None),
+    };
     if name.trim().is_empty() {
         return Ok(None);
     }
     let app = DesktopApplication {
         id: id.clone(),
         name,
-        generic_name: unescape_string_value(&values.remove("GenericName").unwrap_or_default()),
-        comment: unescape_string_value(&values.remove("Comment").unwrap_or_default()),
+        generic_name: unescape_string_value(
+            localized_nonblank(&values, "GenericName", locales).map_or("", String::as_str),
+        ),
+        comment: unescape_string_value(
+            localized_nonblank(&values, "Comment", locales).map_or("", String::as_str),
+        ),
         startup_wm_class: values.remove("StartupWMClass").unwrap_or_default(),
         argv,
-        keywords: list_value(values.get("Keywords")),
+        keywords: list_value(localized_nonblank(&values, "Keywords", locales)),
         icon_name: values.remove("Icon").unwrap_or_default(),
         categories: list_value(values.get("Categories")),
     };
@@ -838,6 +876,7 @@ fn build_desktop_entry(
             .get("StartupNotify")
             .map(|value| is_true(Some(value))),
         no_display,
+        base_name,
     }))
 }
 
@@ -863,13 +902,47 @@ pub(super) fn list_value(value: Option<&String>) -> Vec<String> {
     // would otherwise stay on the heap for the life of the catalog entry.
     let mut items: Vec<String> = value
         .map(|v| {
-            v.split(';')
+            split_list_items(v)
+                .into_iter()
                 .filter(|item| !item.is_empty())
-                .map(str::to_owned)
+                // Each item is a string value, so its escapes decode too. Text without a
+                // backslash is already final and keeps its allocation.
+                .map(|item| {
+                    if item.contains('\\') {
+                        unescape_string_value(&item)
+                    } else {
+                        item
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
     items.shrink_to_fit();
+    items
+}
+
+/// Splits a `;`-separated list value. `\;` is a literal semicolon inside an item. Other backslash
+/// pairs stay as written for [`unescape_string_value`], so `\\;` is an escaped backslash followed by
+/// a separator. Empty items are returned too; the caller drops them.
+fn split_list_items(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ';' => items.push(std::mem::take(&mut current)),
+            '\\' => match chars.next() {
+                Some(';') => current.push(';'),
+                Some(next) => {
+                    current.push('\\');
+                    current.push(next);
+                }
+                None => current.push('\\'),
+            },
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
     items
 }
 
@@ -1285,6 +1358,59 @@ mod bom_tests {
         let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text).unwrap();
         assert!(entry.is_none());
     }
+
+    #[test]
+    fn list_values_honor_escaped_semicolons_and_decode_escapes() {
+        let keywords = "a\\;b;c;".to_owned();
+        assert_eq!(list_value(Some(&keywords)), vec!["a;b", "c"]);
+        let escaped_backslash = "x\\\\;y".to_owned();
+        assert_eq!(list_value(Some(&escaped_backslash)), vec!["x\\", "y"]);
+        let mime = "text/plain;image/png;".to_owned();
+        assert_eq!(list_value(Some(&mime)), vec!["text/plain", "image/png"]);
+    }
+
+    fn group_values(text: &str) -> BTreeMap<String, String> {
+        desktop_entry_group(text)
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn catalog_name_uses_the_localized_key_for_the_locale_and_keeps_the_english_base() {
+        let values = group_values(
+            "[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Einstellungen\nExec=edit\n",
+        );
+        let locales = vec!["de_DE.UTF-8".to_owned()];
+        let entry = build_desktop_entry(
+            Path::new("/x.desktop"),
+            DesktopAppId::new("x.desktop"),
+            values,
+            false,
+            &locales,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(entry.name(), "Einstellungen");
+        assert_eq!(entry.base_name.as_deref(), Some("Text Editor"));
+    }
+
+    #[test]
+    fn catalog_name_falls_back_to_the_unqualified_key_without_a_translation() {
+        let values = group_values("[Desktop Entry]\nType=Application\nName=Text Editor\nExec=edit\n");
+        let locales = vec!["de_DE.UTF-8".to_owned()];
+        let entry = build_desktop_entry(
+            Path::new("/x.desktop"),
+            DesktopAppId::new("x.desktop"),
+            values,
+            false,
+            &locales,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(entry.name(), "Text Editor");
+        assert_eq!(entry.base_name, None);
+    }
 }
 
 #[cfg(test)]
@@ -1340,6 +1466,15 @@ mod details_tests {
                 exec: String::new()
             }
         );
+    }
+
+    #[test]
+    fn action_exec_icon_and_try_exec_decode_string_escapes() {
+        let text = "[Desktop Entry]\nName=E\nIcon=a\\sb\nTryExec=/x\\\\y\nActions=Run\n\n[Desktop Action Run]\nName=Run\nExec=demo\\\\x\n";
+        let d = parse_desktop_details(text);
+        assert_eq!(d.icon, "a b");
+        assert_eq!(d.try_exec, "/x\\y");
+        assert_eq!(d.actions[0].exec, "demo\\x");
     }
 
     #[test]

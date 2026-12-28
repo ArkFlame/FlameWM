@@ -173,14 +173,22 @@ fn recency_bonus(modified: i64, now: i64) -> i64 {
     }
 }
 
+/// Whether the lowercase basename `name` ends with the `.`-separated suffix `ext`, which may hold
+/// several extensions (`tar.gz`). The dot must follow a non-empty stem, so `.gz` has no extension.
+fn name_has_extension(name: &str, ext: &str) -> bool {
+    name.len() > ext.len() + 1
+        && name.ends_with(ext)
+        && name.as_bytes()[name.len() - ext.len() - 1] == b'.'
+}
+
 fn passes_filters(entry: &Entry, query: &Query) -> bool {
     if !query.types.is_empty() {
         if entry.is_dir {
             return false;
         }
-        match entry.extension() {
-            Some(ext) if query.types.iter().any(|wanted| wanted == ext) => {}
-            _ => return false,
+        let name = &entry.lower[entry.name_at..];
+        if !query.types.iter().any(|wanted| name_has_extension(name, wanted)) {
+            return false;
         }
     }
     if let Some(scope) = &query.scope_lower {
@@ -848,6 +856,25 @@ mod tests {
         let hits = rank(&idx, &Query::parse("type:pdf", "/h"), NOW);
         assert_eq!(hits.total, 1);
         assert_eq!(idx.entries[hits.indices[0]].name(), "a.pdf");
+    }
+
+    #[test]
+    fn type_filter_matches_compound_extensions_at_a_dot_boundary() {
+        let idx = index(vec![
+            entry("/h/backup.tar.gz", false, 0),
+            entry("/h/.gz", false, 0),
+            entry("/h/dir.tar.gz", true, 0),
+        ]);
+        let hits = rank(&idx, &Query::parse("type:tar.gz", "/h"), NOW);
+        assert_eq!(hits.total, 1);
+        assert_eq!(idx.entries[hits.indices[0]].name(), "backup.tar.gz");
+        let hits = rank(&idx, &Query::parse("type:.TAR.GZ", "/h"), NOW);
+        assert_eq!(hits.total, 1);
+        let hits = rank(&idx, &Query::parse("type:gz", "/h"), NOW);
+        assert_eq!(hits.total, 1);
+        assert_eq!(idx.entries[hits.indices[0]].name(), "backup.tar.gz");
+        let hits = rank(&idx, &Query::parse("type:tar", "/h"), NOW);
+        assert_eq!(hits.total, 0);
     }
 
     #[test]

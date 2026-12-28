@@ -178,9 +178,11 @@ impl ApplicationCatalog {
             .iter()
             .map(|entry| {
                 let app = &entry.application;
-                let mut fields = Vec::with_capacity(4 + app.keywords.len() + app.categories.len());
+                let mut fields = Vec::with_capacity(5 + app.keywords.len() + app.categories.len());
                 fields.push(app.id.as_str().to_lowercase());
                 fields.push(app.name.to_lowercase());
+                // The English name stays searchable when the display name is a translation.
+                fields.extend(entry.base_name.iter().map(|value| value.to_lowercase()));
                 fields.push(app.generic_name.to_lowercase());
                 fields.push(app.comment.to_lowercase());
                 fields.extend(app.keywords.iter().map(|value| value.to_lowercase()));
@@ -277,12 +279,19 @@ impl ApplicationCatalog {
     pub fn search(&self, query: &str) -> Vec<DesktopApplication> {
         let needle = query.trim().to_lowercase();
         // Same fields as before (id, name, generic name, comment, keywords, categories), but the
-        // lowercased copies come from `search_fields`, so a query allocates only its result.
+        // lowercased copies come from `search_fields`, so a query allocates only its result. A
+        // multi-word query also matches when every word is in some field, in any order.
+        let words: Vec<&str> = needle.split_whitespace().collect();
         self.applications
             .iter()
             .zip(self.search_fields.iter())
             .filter(|(_, fields)| {
-                needle.is_empty() || fields.iter().any(|field| field.contains(&needle))
+                needle.is_empty()
+                    || fields.iter().any(|field| field.contains(&needle))
+                    || (words.len() > 1
+                        && words
+                            .iter()
+                            .all(|word| fields.iter().any(|field| field.contains(*word))))
             })
             .map(|(entry, _)| entry.application.clone())
             .collect()
@@ -1814,27 +1823,21 @@ mod discovery_cache_tests {
         expire_file_windows();
         let with_new_dir = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "new nested dir changes its parent stamp");
-        assert!(
-            with_new_dir
-                .find(&DesktopAppId::new("later-new.desktop"))
-                .is_ok()
-        );
+        assert!(with_new_dir
+            .find(&DesktopAppId::new("later-new.desktop"))
+            .is_ok());
 
         std::fs::rename(nested.join("one.desktop"), nested.join("renamed.desktop"))
             .expect("temp rename");
         expire_file_windows();
         let renamed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 3, "rename changes the recorded directory stamp");
-        assert!(
-            renamed
-                .find(&DesktopAppId::new("nested-renamed.desktop"))
-                .is_ok()
-        );
-        assert!(
-            renamed
-                .find(&DesktopAppId::new("nested-one.desktop"))
-                .is_err()
-        );
+        assert!(renamed
+            .find(&DesktopAppId::new("nested-renamed.desktop"))
+            .is_ok());
+        assert!(renamed
+            .find(&DesktopAppId::new("nested-one.desktop"))
+            .is_err());
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1925,15 +1928,13 @@ mod discovery_cache_tests {
         })
         .expect("built-in Settings remains launchable");
         assert_eq!(argv, vec!["flamewm-settings".to_owned()]);
-        assert!(
-            with_application_entry_in(
-                &shared,
-                &dirs,
-                &DesktopAppId::new("missing.desktop"),
-                |_| Ok(())
-            )
-            .is_err()
-        );
+        assert!(with_application_entry_in(
+            &shared,
+            &dirs,
+            &DesktopAppId::new("missing.desktop"),
+            |_| Ok(())
+        )
+        .is_err());
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1953,12 +1954,10 @@ mod discovery_cache_tests {
         let dirs = vec![root.clone()];
         let shared = SharedApplicationCatalog::new(ApplicationCatalog::from_dirs(&dirs).unwrap());
         shared.rescan_from_dirs(&dirs).expect("initial rescan");
-        assert!(
-            shared
-                .current()
-                .find(&DesktopAppId::new("nested-fresh.desktop"))
-                .is_err()
-        );
+        assert!(shared
+            .current()
+            .find(&DesktopAppId::new("nested-fresh.desktop"))
+            .is_err());
 
         std::fs::write(nested.join("fresh.desktop"), desktop_entry_bytes("Fresh"))
             .expect("install nested entry");
@@ -1966,12 +1965,10 @@ mod discovery_cache_tests {
             .refresh_if_dirs_changed(&dirs)
             .expect("nested stamp refresh");
         assert_eq!(delta.added, vec![DesktopAppId::new("nested-fresh.desktop")]);
-        assert!(
-            shared
-                .refresh_if_dirs_changed(&dirs)
-                .expect("second check")
-                .is_empty()
-        );
+        assert!(shared
+            .refresh_if_dirs_changed(&dirs)
+            .expect("second check")
+            .is_empty());
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -2215,6 +2212,43 @@ mod flatpak_export_tests {
             dirs,
             vec![PathBuf::from("/var/lib/flatpak/exports/share/applications")]
         );
+    }
+}
+
+#[cfg(test)]
+mod localized_search_tests {
+    use super::*;
+
+    #[test]
+    fn english_name_still_finds_an_entry_shown_under_its_translation() {
+        // Built with explicit fields: the displayed name is the German translation, the English
+        // name is kept as `base_name`, and the start menu search must match both.
+        let entry = DesktopEntry {
+            id: DesktopAppId::new("editor.desktop"),
+            application: DesktopApplication {
+                id: DesktopAppId::new("editor.desktop"),
+                name: "Einstellungen".into(),
+                generic_name: String::new(),
+                comment: String::new(),
+                startup_wm_class: String::new(),
+                argv: Vec::new(),
+                keywords: Vec::new(),
+                icon_name: String::new(),
+                categories: Vec::new(),
+            },
+            path: PathBuf::from("/x/editor.desktop"),
+            working_dir: None,
+            exec: "edit".into(),
+            startup_notify: None,
+            terminal: false,
+            no_display: false,
+            base_name: Some("Text Editor".into()),
+        };
+        let catalog = ApplicationCatalog::from_entries(vec![entry]);
+        assert_eq!(catalog.search("einstellungen").len(), 1);
+        assert_eq!(catalog.search("text editor").len(), 1);
+        assert_eq!(catalog.search("editor einstell").len(), 1);
+        assert!(catalog.search("editor browser").is_empty());
     }
 }
 
