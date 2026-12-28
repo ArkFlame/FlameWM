@@ -5,7 +5,7 @@
 //! without waiting on the host from the caller's thread.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io::Read,
     os::unix::io::AsFd,
     process::Child,
@@ -17,6 +17,10 @@ use flamewm_api::child_wait;
 use flamewm_weather::weather::{WeatherFeed, WeatherLocation};
 
 pub const DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// How long an OPEN may go unanswered before the host is treated as hung: it is killed,
+/// every outstanding OPEN resolves as `HostExited`, and the restart budget applies.
+const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long the no-thread fallback samples a killed host before dropping it.
 const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
@@ -151,7 +155,13 @@ pub struct QuickControlSupervisor {
     last_replayable_location: ReplayableLocation,
     response_bytes: Vec<u8>,
     open_results: VecDeque<OpenResult>,
-    awaiting: BTreeSet<u64>,
+    /// Scoped OPENs still waiting for a reply, keyed by sequence, with the instant each was sent.
+    awaiting: BTreeMap<u64, Instant>,
+    /// Age at which an entry of [`Self::awaiting`] makes the host hung.
+    ack_timeout: Duration,
+    /// Set once a spawn has been attempted. The first spawn is the lazy start and is free;
+    /// every later spawn from [`Self::ensure_child`] is a restart and draws on the budget.
+    spawn_attempted: bool,
     /// Set by [`Self::poll`] when it reaps an exited host; cleared by [`Self::take_host_exit`].
     host_exited: bool,
 }
@@ -175,7 +185,9 @@ impl QuickControlSupervisor {
             last_replayable_location: ReplayableLocation::Unset,
             response_bytes: Vec::new(),
             open_results: VecDeque::new(),
-            awaiting: BTreeSet::new(),
+            awaiting: BTreeMap::new(),
+            ack_timeout: ACK_TIMEOUT,
+            spawn_attempted: false,
             host_exited: false,
         }
     }
@@ -194,6 +206,7 @@ impl QuickControlSupervisor {
     /// The replay is gated on location identity: a cached feed whose location is no longer
     /// the last authoritative one is dropped instead of delivered, and the next push sends it.
     fn spawn_child(&mut self) -> Result<(), SupervisorError> {
+        self.spawn_attempted = true;
         let child = spawn_host(&self.program)?;
         self.child = Some(child);
         if let Some(feed) = self.weather.clone() {
@@ -207,9 +220,18 @@ impl QuickControlSupervisor {
         Ok(())
     }
 
+    /// Starts the host for a request when none is running. The first spawn is free; any later
+    /// one follows an exit or a hang, so it spends the same restart budget as [`Self::poll`]. A
+    /// click after the budget is spent is refused instead of spawning another host.
     fn ensure_child(&mut self) -> Result<(), SupervisorError> {
         if self.child.is_some() || !self.armed || self.shut_down {
             return Ok(());
+        }
+        if self.spawn_attempted {
+            if self.restarts >= self.max_restarts {
+                return Err(SupervisorError::RestartBudgetExhausted);
+            }
+            self.restarts += 1;
         }
         self.spawn_child()
     }
@@ -267,7 +289,7 @@ impl QuickControlSupervisor {
         let awaited = req.scope.as_ref().map(|scope| scope.sequence);
         self.send(&Command::Open(req))?;
         if let Some(sequence) = awaited {
-            self.awaiting.insert(sequence);
+            self.awaiting.insert(sequence, Instant::now());
         }
         Ok(())
     }
@@ -345,35 +367,71 @@ impl QuickControlSupervisor {
         Ok(self.open_results.drain(..).collect())
     }
 
-    /// Non-blocking poll: reaps an exited child (`try_wait`), counts one
-    /// restart while budget remains, and never treats a nonzero exit as
-    /// fatal by itself. Returns the exit status when the child exited.
+    /// Non-blocking poll. Reaps an exited child (`try_wait`) and counts one restart while
+    /// budget remains; a nonzero exit is not fatal by itself. A host whose scoped OPEN has gone
+    /// unanswered for [`Self::ack_timeout`] is hung: it is killed and reaped off-thread, never
+    /// waited on here, and treated like an exit. Returns the exit status when the child exited
+    /// on its own, and `None` for a host that was killed.
     pub fn poll(&mut self) -> Result<Option<std::process::ExitStatus>, SupervisorError> {
         self.drain_open_responses()?;
-        let Some(child) = self.child.as_mut() else {
-            return Ok(None);
+        let exited = match self.child.as_mut() {
+            None => return Ok(None),
+            Some(child) => child.try_wait()?,
         };
-        let Some(status) = child.try_wait()? else {
-            return Ok(None);
+        let status = match exited {
+            Some(status) => Some(status),
+            None if self.ack_overdue() => {
+                self.kill_child();
+                None
+            }
+            None => return Ok(None),
         };
-        // Reaped via try_wait above; drop handle so no zombie lingers.
+        self.host_gone()?;
+        Ok(status)
+    }
+
+    /// True once any scoped OPEN has been waiting for at least `ack_timeout`. Reads the clock
+    /// only while an OPEN is outstanding, so an idle host costs no extra time read per tick.
+    fn ack_overdue(&self) -> bool {
+        if self.awaiting.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.awaiting
+            .values()
+            .any(|sent| now.saturating_duration_since(*sent) >= self.ack_timeout)
+    }
+
+    /// SIGKILLs the current child and hands the handle to the reaper thread. Never waits, so a
+    /// host stuck in uninterruptible I/O cannot block the shell loop.
+    fn kill_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            reap_host(child);
+        }
+    }
+
+    /// Bookkeeping for a host that is gone, whether it exited or was killed for a hang: every
+    /// unanswered OPEN resolves as `HostExited` so its lease is released, and then the restart
+    /// budget decides whether to respawn.
+    fn host_gone(&mut self) -> Result<(), SupervisorError> {
+        // A reaped handle is dropped here so no zombie lingers.
         self.child = None;
         self.host_exited = true;
         self.response_bytes.clear();
         self.open_results.extend(
             std::mem::take(&mut self.awaiting)
-                .into_iter()
+                .into_keys()
                 .map(OpenResult::HostExited),
         );
         if self.shut_down {
-            return Ok(Some(status));
+            return Ok(());
         }
         if self.restarts >= self.max_restarts {
             return Err(SupervisorError::RestartBudgetExhausted);
         }
         self.restarts += 1;
-        self.spawn_child()?;
-        Ok(Some(status))
+        self.spawn_child()
     }
 
     /// True once for each host exit that [`Self::poll`] reaped. A presented popup dies with its
@@ -640,5 +698,110 @@ mod tests {
         // close_result: WouldBlock swallowed, real I/O still fatal.
         assert!(close_result(Err(SupervisorError::WouldBlock)).is_ok());
         assert!(close_result(Ok(())).is_ok());
+    }
+
+    fn scope(sequence: u64) -> OpenScope {
+        OpenScope {
+            output: flamewm_api::OutputId::new("A"),
+            topology_generation: 3,
+            sequence,
+        }
+    }
+
+    /// A host that reads nothing and never answers: stdin and stdout are piped and nonblocking,
+    /// so an OPEN is accepted and then never acknowledged.
+    fn silent_host() -> Child {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn silent host");
+        set_pipe_nonblocking(child.stdin.as_ref()).expect("nonblocking stdin");
+        set_pipe_nonblocking(child.stdout.as_ref()).expect("nonblocking stdout");
+        child
+    }
+
+    #[test]
+    fn unanswered_open_times_out_releases_lease_and_kills_host() {
+        let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 0);
+        sup.child = Some(silent_host());
+        let sequence = 77;
+        sup.open_scoped(req(), scope(sequence)).expect("send scoped open");
+        // Inside the ack window the host is left alone and nothing is reported.
+        sup.ack_timeout = Duration::from_secs(3600);
+        assert!(matches!(sup.poll(), Ok(None)));
+        assert!(sup.child.is_some(), "host is not killed before the ack timeout");
+        assert!(sup.take_open_results().expect("drain").is_empty());
+        // Past the deadline the host is killed and the OPEN resolves as HostExited.
+        sup.ack_timeout = Duration::ZERO;
+        assert!(
+            matches!(sup.poll(), Err(SupervisorError::RestartBudgetExhausted)),
+            "a hung host spends the restart budget like an exit"
+        );
+        assert!(sup.child.is_none(), "hung host handle is released");
+        assert_eq!(
+            sup.take_open_results().expect("drain timed-out outcome"),
+            vec![OpenResult::HostExited(sequence)]
+        );
+        assert!(sup.take_host_exit(), "the hang is reported as a host exit");
+        assert!(sup.awaiting.is_empty(), "no OPEN stays awaiting after a hang");
+        sup.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn click_respawn_spends_the_restart_budget_and_refuses_past_it() {
+        // max 1: the first spawn is free; the first exit respawns (budget 1/1); the next
+        // exit exhausts the budget, and a click must not spawn past it.
+        let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 1);
+        sup.start_after_panel().expect("arm");
+        sup.ensure_child().expect("first spawn is free");
+        let mut exhausted = false;
+        for _ in 0..400 {
+            match sup.poll() {
+                Err(SupervisorError::RestartBudgetExhausted) => {
+                    exhausted = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("poll helper: {error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(exhausted, "expected the restart budget to exhaust");
+        assert_eq!(sup.restart_count(), 1);
+        assert!(sup.child.is_none());
+        for _ in 0..3 {
+            assert!(matches!(
+                sup.open(req()),
+                Err(SupervisorError::RestartBudgetExhausted)
+            ));
+        }
+        assert!(sup.child.is_none(), "clicks must not respawn past the budget");
+        assert_eq!(sup.restart_count(), 1, "refused clicks spend no budget");
+        sup.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn click_respawn_is_refused_once_budget_is_zero() {
+        let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 0);
+        sup.start_after_panel().expect("arm");
+        sup.ensure_child().expect("first spawn is free");
+        let mut exhausted = false;
+        for _ in 0..400 {
+            if matches!(sup.poll(), Err(SupervisorError::RestartBudgetExhausted)) {
+                exhausted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(exhausted, "expected the exited host to exhaust a zero budget");
+        assert!(matches!(
+            sup.open(req()),
+            Err(SupervisorError::RestartBudgetExhausted)
+        ));
+        assert!(sup.child.is_none());
+        assert_eq!(sup.restart_count(), 0);
+        sup.shutdown().expect("shutdown");
     }
 }

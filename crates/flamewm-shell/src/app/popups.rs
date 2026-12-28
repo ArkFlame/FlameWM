@@ -327,6 +327,35 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_quick_open_releases_lease_so_the_same_icon_reopens() {
+        use flamewm_shell::quick_controls::protocol::OpenResult;
+        use flamewm_shell_core::popup_session::{
+            PopupKind, PopupSession, PopupTarget, PopupTransition,
+        };
+        let target = || PopupTarget {
+            output: flamewm_api::OutputId::new("A"),
+            topology_generation: 3,
+            panels_revision: 6,
+        };
+        let mut session = PopupSession::default();
+        let open = session.open(PopupKind::Audio, target()).unwrap();
+        assert!(session.commit(&open));
+        let sequence = session.active().unwrap().sequence;
+        // The supervisor resolves an unanswered OPEN as HostExited once its ack deadline passes.
+        assert_eq!(
+            super::apply_quick_open_result(&mut session, OpenResult::HostExited(sequence)),
+            super::QuickOpenResolution::Failed,
+        );
+        assert!(session.active().is_none());
+        // Clicking the same icon again must open a popup, not answer Keep for a stale lease.
+        let reopen = session.open(PopupKind::Audio, target()).unwrap();
+        assert!(
+            matches!(reopen, PopupTransition::Open(_)),
+            "the same icon reopens after its lease is released"
+        );
+    }
+
+    #[test]
     fn open_media_popup_closes_when_media_unavailable_or_idle() {
         use flamewm_api::system::{PlaybackState, ServiceAvailability, SystemSnapshot};
         let mut system = SystemSnapshot::default();
