@@ -202,7 +202,8 @@ pub fn collect(inputs: &[PathBuf]) -> Result<(Vec<Source>, usize)> {
 /// Shared by `create_inner` (which reads only `bytes`/`entries`/`skipped`), `edit` (sizing
 /// added inputs) and `sevenz` (creation totals) so every caller counts inputs with the same
 /// [`Walk`] semantics as [`collect`]. `entries` counts all yielded dirs and files
-/// (`entries == dirs + files`); `bytes` sums file sizes only.
+/// (`entries == dirs + files`); `bytes` sums file sizes only. Files that are one of `outputs`
+/// are not counted, matching what the write pass skips.
 pub(crate) struct InputTotals {
     pub(crate) bytes: u64,
     pub(crate) entries: usize,
@@ -214,7 +215,7 @@ pub(crate) struct InputTotals {
 /// Counts `inputs` without retaining a `Vec<Source>`, using [`Walk`] directly: inputs in
 /// declaration order, depth-first, children ascending, symlinks and special nodes counted as
 /// skipped and never followed.
-pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
+pub(crate) fn count_inputs(inputs: &[PathBuf], outputs: &[&Path]) -> Result<InputTotals> {
     let mut walk = Walk::new(inputs)?;
     let mut totals = InputTotals {
         bytes: 0,
@@ -225,6 +226,9 @@ pub(crate) fn count_inputs(inputs: &[PathBuf]) -> Result<InputTotals> {
     };
     for source in walk.by_ref() {
         let source = source?;
+        if !source.is_dir && is_own_output(&source.disk, outputs) {
+            continue;
+        }
         totals.entries += 1;
         if source.is_dir {
             totals.dirs += 1;
@@ -263,7 +267,7 @@ fn spool_path_for(partial: &Path) -> PathBuf {
 /// `.partial`, or the spool). Archiving a folder into itself must not store the previous archive
 /// (the output would double each run) nor the empty spool and partial it is creating. Only an
 /// entry whose file name matches is canonicalised, so the common case costs nothing.
-fn is_own_output(disk: &Path, outputs: &[&Path]) -> bool {
+pub(crate) fn is_own_output(disk: &Path, outputs: &[&Path]) -> bool {
     let Some(name) = disk.file_name() else {
         return false;
     };

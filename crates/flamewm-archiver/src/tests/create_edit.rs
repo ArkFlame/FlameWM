@@ -339,12 +339,104 @@ fn remove_and_add_rewrite_archive() {
 
     let extra = dir.path().join("extra.txt");
     std::fs::write(&extra, b"new").unwrap();
-    add(&archive, &[extra], &CancelToken::new(), &mut |_| {}).unwrap();
+    add(&archive, &[extra], false, &CancelToken::new(), &mut |_| {}).unwrap();
     let out = dir.path().join("out");
     extract(&archive, &out, &[], &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(std::fs::read(out.join("extra.txt")).unwrap(), b"new");
     assert_eq!(std::fs::read(out.join("tree/sub/b.txt")).unwrap(), b"bravo");
     assert!(!out.join("tree/a.txt").exists());
+}
+
+/// Adding a folder that holds the archive must not copy the archive or its partial into the new
+/// archive, and the partial is renamed onto the archive so no leftover file remains beside it.
+#[test]
+fn add_folder_containing_the_archive_skips_it_and_its_partial() {
+    let dir = Scratch::new("edit-self");
+    let folder = dir.path().join("d");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("x.txt"), b"x").unwrap();
+    let archive = folder.join("a.zip");
+    create(
+        &archive,
+        &[folder.join("x.txt")],
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    add(
+        &archive,
+        &[folder.clone()],
+        false,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let names: Vec<PathBuf> = list(&archive)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert!(names.contains(&PathBuf::from("d/x.txt")));
+    assert!(
+        !names.iter().any(|p| {
+            let text = p.to_string_lossy();
+            text.contains("a.zip") || text.contains("partial")
+        }),
+        "archive or partial leaked into the archive: {names:?}"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+/// `add` onto a name the archive already holds is refused without `replace`, leaving the archive
+/// untouched; with `replace` the clashing entry is dropped and counted in `Summary::replaced`.
+#[test]
+fn add_refuses_a_clash_unless_replace_is_set() {
+    let dir = Scratch::new("edit-clash");
+    let archive = dir.path().join("c.zip");
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, b"first").unwrap();
+    create(
+        &archive,
+        std::slice::from_ref(&notes),
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let before = std::fs::read(&archive).unwrap();
+
+    let refused = add(
+        &archive,
+        std::slice::from_ref(&notes),
+        false,
+        &CancelToken::new(),
+        &mut |_| {},
+    );
+    assert!(matches!(refused, Err(ArchiveError::AlreadyExists(_))));
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+
+    let summary = add(
+        &archive,
+        std::slice::from_ref(&notes),
+        true,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary.replaced, 1);
+    let names: Vec<_> = list(&archive)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|p| **p == PathBuf::from("notes.txt"))
+            .count(),
+        1
+    );
 }
 
 /// Editing through a symlink rewrites the archive it points at and leaves the link a link. A dangling
@@ -443,7 +535,7 @@ fn remove_and_add_rewrite_compressed_tars() {
 
         let extra = dir.path().join("extra.txt");
         std::fs::write(&extra, b"new").unwrap();
-        add(&archive, &[extra], &CancelToken::new(), &mut |_| {}).unwrap();
+        add(&archive, &[extra], false, &CancelToken::new(), &mut |_| {}).unwrap();
         let out = dir.path().join("out");
         extract(&archive, &out, &[], &CancelToken::new(), &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(out.join("extra.txt")).unwrap(), b"new");

@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
-use crate::create::{Walk, count_inputs};
+use crate::create::{Walk, count_inputs, is_own_output};
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
@@ -24,21 +24,40 @@ pub fn remove(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
-    rewrite(archive, names, &[], cancel, sink)
+    rewrite(archive, names, &[], Clash::Drop, cancel, sink)
 }
 
-/// Adds `inputs` to the archive, replacing existing entries with the same top-level name.
+/// Adds `inputs` to the archive. An existing entry under an input's top-level name is a clash:
+/// with `replace` false the add is refused before any write, and with `replace` true the clashing
+/// entries are dropped and counted in [`Summary::replaced`].
 pub fn add(
     archive: &Path,
     inputs: &[PathBuf],
+    replace: bool,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
-    let replaced: Vec<PathBuf> = inputs
+    let names: Vec<PathBuf> = inputs
         .iter()
         .filter_map(|input| input.file_name().map(PathBuf::from))
         .collect();
-    rewrite(archive, &replaced, inputs, cancel, sink)
+    let clash = if replace {
+        Clash::Replace
+    } else {
+        Clash::Refuse
+    };
+    rewrite(archive, &names, inputs, clash, cancel, sink)
+}
+
+/// What an existing entry matching a name in `removed` means for one rewrite.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clash {
+    /// `remove`: the named entries are dropped on request, nothing is counted.
+    Drop,
+    /// `add` without `replace`: a matching entry refuses the whole add.
+    Refuse,
+    /// `add` with `replace`: a matching entry is dropped and counted.
+    Replace,
 }
 
 /// The file an edit rewrites. A symlinked archive resolves to its target, because the publish rename
@@ -56,14 +75,20 @@ fn rewrite(
     archive: &Path,
     removed: &[PathBuf],
     inputs: &[PathBuf],
+    clash: Clash,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
     let target = edit_target(archive)?;
     let archive = target.as_path();
+    // The partial's name is fixed up front so both input walks can exclude it. Without that, an
+    // added folder that holds the archive would pull the archive and its own partial into the
+    // new archive.
+    let partial = unique_partial_path(archive);
+    let outputs = [archive, partial.as_path()];
     // Added inputs are sized first (as `collect` did) by a streaming metadata-only walk;
     // no `Vec<Source>` is retained. Pass 2 re-walks them in the same order.
-    let added = count_inputs(inputs)?;
+    let added = count_inputs(inputs, &outputs)?;
     let format = Format::detect(archive)?;
     // The owner, group and mode the published archive must keep. Read before any write.
     let original = fs::metadata(archive)?;
@@ -75,6 +100,7 @@ fn rewrite(
     let mut entries_total = added.entries;
     let mut bytes_total = added.bytes;
     let skipped = added.skipped;
+    let mut replaced = 0_usize;
     let mut size_entry = |entry: &Entry| -> Result<()> {
         if cancel.is_cancelled() {
             return Err(ArchiveError::Cancelled);
@@ -82,6 +108,13 @@ fn rewrite(
         let Some(rel) = sanitize(&entry.path)? else {
             return Ok(());
         };
+        if !is_kept(&rel, removed) {
+            match clash {
+                Clash::Drop => {}
+                Clash::Refuse => return Err(ArchiveError::AlreadyExists(rel)),
+                Clash::Replace => replaced += 1,
+            }
+        }
         // Pass 2 cannot re-emit symlink or special members, so a rewrite that would keep one
         // must refuse here, before any `.partial` exists, instead of silently dropping it.
         if is_kept(&rel, removed) && matches!(entry.kind, Kind::Symlink | Kind::Other) {
@@ -106,7 +139,6 @@ fn rewrite(
     }
 
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
-    let partial = unique_partial_path(archive);
     // Armed before the writer creates `.partial` (mirrors `create_inner`): a
     // panic in `write_rewrite` (e.g. the progress sink) unwinds past the
     // manual removal in the `Err` arm below, so the guard removes the
@@ -123,6 +155,7 @@ fn rewrite(
     let file = create_partial(&partial, &original)?;
     let mut summary = Summary {
         skipped,
+        replaced,
         ..Summary::default()
     };
     match write_rewrite(
@@ -131,6 +164,7 @@ fn rewrite(
         file,
         removed,
         inputs,
+        &outputs,
         &mut rep,
         &mut summary,
     ) {
@@ -220,12 +254,14 @@ fn kept_mode(mode: u32, owner_kept: bool, group_kept: bool) -> u32 {
     kept
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_rewrite(
     format: Format,
     archive: &Path,
     partial: File,
     removed: &[PathBuf],
     inputs: &[PathBuf],
+    outputs: &[&Path],
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -258,6 +294,9 @@ fn write_rewrite(
     // Stream the added inputs one entry at a time (same walk as pass 1), never retaining them.
     for source in Walk::new(inputs)? {
         let source = source?;
+        if !source.is_dir && is_own_output(&source.disk, outputs) {
+            continue;
+        }
         rep.check()?;
         if source.is_dir {
             writer.add_dir(&source.name, source.mode)?;

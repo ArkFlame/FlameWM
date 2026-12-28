@@ -51,6 +51,8 @@ pub struct Summary {
     /// Symlinks, hard links and special files that were not materialised.
     pub skipped: usize,
     pub bytes: u64,
+    /// Existing entries an `add` with `replace` dropped; zero for every other operation.
+    pub replaced: usize,
 }
 
 /// Smallest byte step between two progress emissions.
@@ -150,9 +152,23 @@ impl<'a> Reporter<'a> {
             && self.state.entries_done >= self.state.entries_total;
         let stepped =
             self.pending_bytes >= self.byte_step || self.pending_entries >= self.entry_step;
-        if !complete && !stepped {
-            return;
+        if complete || stepped {
+            self.emit(complete);
         }
+    }
+
+    /// Delivers a step that the interval held back, once the interval has passed. Called before
+    /// each copy chunk, so a step held while the window was closed is delivered by the next chunk
+    /// that starts after the window reopens. Nothing is delivered while nothing has moved.
+    pub fn flush_if_due(&mut self) {
+        if self.state != self.last_sent {
+            self.emit(false);
+        }
+    }
+
+    /// Delivers the current totals unless nothing moved or the interval is still closed. A closed
+    /// window keeps the pending counters, so the held step is still due at the next attempt.
+    fn emit(&mut self, complete: bool) {
         // Nothing moved since the last delivery (for example a zero-byte read at completion), so
         // there is nothing new to report. The pending counters are zero in that case too.
         if self.state == self.last_sent {
@@ -170,12 +186,6 @@ impl<'a> Reporter<'a> {
                     .last_emit
                     .is_some_and(|last| now.duration_since(last) < MIN_INTERVAL)
             {
-                // The window is still closed. Drop the accumulated step so a fast
-                // producer does not pay a clock read and a full check on every
-                // chunk until it reopens; the next attempt needs another step.
-                // The totals live in `state`, so nothing reported is lost.
-                self.pending_bytes = 0;
-                self.pending_entries = 0;
                 return;
             }
             if self.state.bytes_done > 0 {
@@ -208,6 +218,7 @@ impl Read for Tracked<'_, '_> {
             // Not `Interrupted`: `io::copy` retries that kind forever.
             return Err(io::Error::other("cancelled"));
         }
+        self.rep.flush_if_due();
         let n = self.inner.read(buf)?;
         self.rep.add_bytes(n as u64);
         Ok(n)
@@ -255,6 +266,7 @@ fn copy_chunks(
     loop {
         // Cancel between chunks, like the `Tracked` reader does for tar entries.
         rep.check()?;
+        rep.flush_if_due();
         let n = match src.read(&mut buffer[..]) {
             Ok(0) => return Ok(total),
             Ok(n) => n,
@@ -270,6 +282,26 @@ fn copy_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_step_is_delivered_by_flush_once_the_window_reopens() {
+        let cancel = CancelToken::new();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut sink = |p: Progress| seen.borrow_mut().push(p.bytes_done);
+        // A 1 MiB total keeps the step at its 64 KiB floor, so each 64 KiB add is one step.
+        let mut rep = Reporter::new(1 << 20, 0, &cancel, &mut sink);
+        rep.add_bytes(MIN_BYTE_STEP);
+        rep.last_emit = Some(Instant::now());
+        rep.add_bytes(MIN_BYTE_STEP);
+        assert_eq!(
+            seen.borrow().len(),
+            2,
+            "a step inside the window is held back"
+        );
+        rep.last_emit = Some(Instant::now() - MIN_INTERVAL - Duration::from_millis(1));
+        rep.flush_if_due();
+        assert_eq!(seen.borrow().last().copied(), Some(2 * MIN_BYTE_STEP));
+    }
 
     #[test]
     fn reporter_opens_with_a_zero_snapshot_and_suppresses_sub_step_updates() {

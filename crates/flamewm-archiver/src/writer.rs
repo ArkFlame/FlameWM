@@ -69,7 +69,7 @@ impl Writer {
                     options = options.with_aes_encryption(AesMode::Aes256, password);
                 }
                 zip.start_file(zip_name(name)?, options)?;
-                copy_tracked(data, zip, rep)?;
+                zip_entry_copy(zip, data, size, rep)?;
             }
             Self::Tar(tar, scratch) => tar_file(tar, scratch, name, data, size, mode, rep)?,
         }
@@ -385,6 +385,26 @@ fn tar_file(
     Ok(())
 }
 
+/// Copies exactly `size` bytes of `data` into the open zip entry. Mirrors `tar_file`: an over-long
+/// source is capped at the declared size and a short one fails, so the entry always holds the
+/// bytes the summary records.
+fn zip_entry_copy(
+    zip: &mut zip::ZipWriter<File>,
+    data: &mut dyn Read,
+    size: u64,
+    rep: &mut Reporter<'_>,
+) -> Result<u64> {
+    let mut limited = data.take(size);
+    let copied = copy_tracked(&mut limited, zip, rep)?;
+    if limited.limit() != 0 {
+        return Err(rep.fail(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "source ended before the declared entry size",
+        )));
+    }
+    Ok(copied)
+}
+
 /// Forward-slash name as zip requires, built from normal components only.
 fn zip_name(name: &Path) -> Result<String> {
     let mut out = String::new();
@@ -446,5 +466,39 @@ mod tar_file_tests {
         let (result, len) = tar_entry(&[7u8; 40], 4, "long");
         assert!(result.is_ok());
         assert_eq!(len, 512 + 512 + 1024);
+    }
+}
+
+#[cfg(test)]
+mod zip_entry_tests {
+    use super::*;
+    use crate::progress::{CancelToken, Progress};
+
+    /// Copies `data` as one zip entry declared as `declared` bytes and returns the copy result.
+    fn zip_entry(data: &[u8], declared: u64, tag: &str) -> Result<u64> {
+        let path =
+            std::env::temp_dir().join(format!("flamewm-zip-entry-{}-{tag}", std::process::id()));
+        let file = File::create(&path).expect("create temp archive");
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("entry.bin", SimpleFileOptions::default())
+            .expect("start entry");
+        let cancel = CancelToken::new();
+        let mut sink = |_: Progress| {};
+        let mut rep = Reporter::new(0, 0, &cancel, &mut sink);
+        let mut source = data;
+        let result = zip_entry_copy(&mut zip, &mut source, declared, &mut rep);
+        let _ = zip.finish();
+        let _ = fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn long_source_is_capped_at_the_declared_size() {
+        assert_eq!(zip_entry(&[7u8; 40], 4, "long").expect("copy"), 4);
+    }
+
+    #[test]
+    fn short_source_is_an_error_not_a_corrupt_entry() {
+        assert!(zip_entry(b"abc", 10, "short").is_err());
     }
 }

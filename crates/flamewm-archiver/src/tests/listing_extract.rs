@@ -148,25 +148,33 @@ fn selected_dot_prefixed_root_matches_sanitised_entries() {
     assert_eq!(seen.entries_total, 1, "the selected file is in the job");
 }
 
-/// A selection that sanitises away names nothing, so it must extract nothing rather than fall
-/// back to "empty selection means everything".
+/// A selection that names nothing is an error before any write: a selection that sanitises away
+/// must not fall back to "empty selection means everything", and must not report an empty success.
 #[test]
-fn selection_that_sanitises_away_extracts_nothing() {
+fn selection_that_sanitises_away_or_matches_nothing_errors_and_writes_nothing() {
     let dir = Scratch::new("extract-select-empty");
     let archive = dir.path().join("a.zip");
     make_zip(&archive, &[("only.txt", Some(b"O"))]);
-    let out = dir.path().join("out");
-    let summary = extract(
-        &archive,
-        &out,
-        &[PathBuf::from("./")],
-        &CancelToken::new(),
-        &mut |_| {},
-    )
-    .expect("extract");
-    assert_eq!(summary.files, 0);
-    assert!(!out.join("only.txt").exists());
-    assert!(!out.exists(), "nothing selected creates no destination");
+    for selection in [
+        PathBuf::from("./"),
+        PathBuf::from("."),
+        PathBuf::from("nope"),
+    ] {
+        let out = dir.path().join("out");
+        let err = extract(
+            &archive,
+            &out,
+            std::slice::from_ref(&selection),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .expect_err("a selection that names nothing is an error");
+        assert!(
+            matches!(err, ArchiveError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{selection:?}: {err}"
+        );
+        assert!(!out.exists(), "{selection:?} creates no destination");
+    }
 }
 
 /// Planning hands `choose` each top-level name once, sorted, however many entries sit under it.

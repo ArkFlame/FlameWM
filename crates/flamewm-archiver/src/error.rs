@@ -12,6 +12,8 @@ pub enum ArchiveError {
     UnsafePath(PathBuf),
     /// Archive path has no supported extension, or the name is not representable.
     Unsupported(String),
+    /// `add` found an existing entry under an input's name and was not asked to replace it.
+    AlreadyExists(PathBuf),
     /// The operation was cancelled through its `CancelToken`.
     Cancelled,
     /// An encrypted entry was reached without a password.
@@ -29,6 +31,11 @@ impl fmt::Display for ArchiveError {
             Self::Zip(err) => write!(f, "zip error: {err}"),
             Self::UnsafePath(path) => write!(f, "unsafe archive path rejected: {}", path.display()),
             Self::Unsupported(what) => write!(f, "unsupported archive or name: {what}"),
+            Self::AlreadyExists(path) => write!(
+                f,
+                "an entry named {} already exists in the archive",
+                path.display()
+            ),
             Self::Cancelled => f.write_str("operation cancelled"),
             Self::PasswordRequired => {
                 f.write_str("archive entry is encrypted; a password is required")

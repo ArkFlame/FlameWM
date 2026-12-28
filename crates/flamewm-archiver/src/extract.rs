@@ -156,6 +156,9 @@ fn extract_planned(
         }
         None => prescan(archive, &roots, nothing_selected, password, cancel)?,
     };
+    if nothing_selected || (!roots.is_empty() && entries_total == 0) {
+        return Err(selection_matches_nothing(selection));
+    }
 
     // Only a destination this call creates is removed again when the job does not finish, so a
     // cancel never deletes a directory the user already had. Removal refuses a non-empty
@@ -244,6 +247,9 @@ where
             }
         }
     }
+    if nothing_selected || (!roots.is_empty() && entries_total == 0) {
+        return Err(selection_matches_nothing(selection));
+    }
     let top: Vec<OsString> = top.into_iter().collect();
     let dest = choose(&top);
 
@@ -295,6 +301,22 @@ where
             Err(err)
         }
     }
+}
+
+/// The error for a selection that names nothing in the archive. Every extract path reports it
+/// after planning and before the destination is created, so a mistyped or unsanitisable selection
+/// is never an empty success.
+pub(crate) fn selection_matches_nothing(selection: &[PathBuf]) -> ArchiveError {
+    let names = selection
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("nothing in the archive matches {names}"),
+    )
+    .into()
 }
 
 /// Selected roots compared against sanitised entry names are sanitised the same way: `./docs`

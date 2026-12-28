@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::create::count_inputs;
 use crate::error::{ArchiveError, Result};
-use crate::extract::remove_created_dest;
+use crate::extract::{remove_created_dest, selection_matches_nothing};
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
 use crate::visit::{Entry, Kind};
@@ -952,7 +952,7 @@ pub(crate) fn extract_with(
         .flatten()
         .collect::<Vec<_>>();
     if !selection.is_empty() && roots.is_empty() {
-        return Ok(Summary::default());
+        return Err(selection_matches_nothing(selection));
     }
     let progress = Totals {
         bytes: entries
@@ -1106,8 +1106,13 @@ fn stage_and_move(
     let mut pairs = Vec::new();
     for rel in items {
         let src = stage.join(&rel);
-        let Ok(src_meta) = fs::symlink_metadata(&src) else {
-            continue;
+        let src_meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            // A selected root the extraction did not produce is an error, never a silent skip.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(selection_matches_nothing(std::slice::from_ref(&rel)));
+            }
+            Err(err) => return Err(err.into()),
         };
         let target = dest.join(&rel);
         if fs::symlink_metadata(&target).is_ok() {
@@ -1273,7 +1278,7 @@ fn create_with(
     // The 7z tool walks the filesystem itself from the top-level names, so creation never
     // needs a retained `Vec<Source>`: a streaming count supplies only the summary totals
     // (and the same walk errors / skipped symlink and special-node count as `collect`).
-    let totals = count_inputs(inputs)?;
+    let totals = count_inputs(inputs, &[])?;
     let folder_of = |input: &Path| {
         input
             .parent()
@@ -1351,6 +1356,7 @@ fn create_with(
         dirs: totals.dirs,
         skipped: totals.skipped,
         bytes: totals.bytes,
+        replaced: 0,
     };
     sink(Progress {
         bytes_done: summary.bytes,
