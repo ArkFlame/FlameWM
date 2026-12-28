@@ -1,6 +1,28 @@
 //! Pre-flight validation for file operations. Pure: callers pass filesystem facts in,
 //! so every rule is unit-testable. A `NoOp` is silently ignored; `Refuse` explains why.
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+
+/// `path` with `.` and `..` folded away, lexically and without touching the filesystem. Borrowed when there is
+/// nothing to fold, so the common case allocates nothing. A typed address such as `/x/q/../dir` keeps its `..`,
+/// and the self-placement check below compares components, so it needs the folded form.
+fn folded(path: &Path) -> Cow<'_, Path> {
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return Cow::Borrowed(path);
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            // `pop` at the root is a no-op, so `..` never climbs above `/`.
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Filesystem facts for one selected source, gathered by the caller with `symlink_metadata`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +80,8 @@ pub fn validate(
     if matches!(kind, Kind::Move | Kind::Copy) && !dest_writable {
         return Verdict::Refuse("Destination is read-only");
     }
+    let dest_folded = folded(dest);
+    let dest: &Path = &dest_folded;
     let kept_set: std::collections::HashSet<&Path> = kept.iter().map(PathBuf::as_path).collect();
     let mut run_seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     let mut runnable = Vec::new();
@@ -68,11 +92,12 @@ pub fn validate(
         if !run_seen.insert(source.path.as_path()) {
             continue;
         }
+        let source_folded = folded(&source.path);
         // Moving an item into the folder it already lives in changes nothing.
-        if kind == Kind::Move && source.path.parent() == Some(dest) {
+        if kind == Kind::Move && source_folded.parent() == Some(dest) {
             continue;
         }
-        if source.is_dir && (dest == source.path || dest.starts_with(&source.path)) {
+        if source.is_dir && (dest == &*source_folded || dest.starts_with(&*source_folded)) {
             return Verdict::Refuse("Cannot place a folder inside itself");
         }
         runnable.push(source.path.clone());
@@ -159,6 +184,37 @@ mod tests {
         let file = [src("/x/dir", false)];
         assert_eq!(
             validate(Kind::Move, &file, Some(Path::new("/x/dir2")), true),
+            Verdict::Run(vec!["/x/dir".into()])
+        );
+    }
+
+    #[test]
+    fn dotdot_in_paths_is_folded_before_the_self_placement_check() {
+        // A typed address keeps its `..`: "/x/q/../dir/sub" is "/x/dir/sub", inside the folder.
+        let folder = [src("/x/dir", true)];
+        assert_eq!(
+            validate(
+                Kind::Move,
+                &folder,
+                Some(Path::new("/x/q/../dir/sub")),
+                true
+            ),
+            Verdict::Refuse("Cannot place a folder inside itself")
+        );
+        // A source reached through `..` is still the folder it names.
+        let via_dotdot = [src("/x/q/../dir", true)];
+        assert_eq!(
+            validate(Kind::Copy, &via_dotdot, Some(Path::new("/x/dir/sub")), true),
+            Verdict::Refuse("Cannot place a folder inside itself")
+        );
+        // Folding stops at the root, and a copy into the same folder is still allowed.
+        assert_eq!(
+            validate(
+                Kind::Copy,
+                &[src("/x/dir", false)],
+                Some(Path::new("/../x")),
+                true
+            ),
             Verdict::Run(vec!["/x/dir".into()])
         );
     }

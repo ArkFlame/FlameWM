@@ -169,8 +169,13 @@ impl ResizeGate {
 /// Scrollbar thumb length for `total` items with `rows` visible. `None` when everything fits.
 #[must_use]
 pub fn thumb_length(track: f32, total: usize, rows: usize) -> Option<f32> {
-    (rows > 0 && total > rows)
-        .then(|| (track * rows as f32 / total as f32).clamp(MIN_THUMB.min(track), track))
+    // `min`/`max` rather than `clamp`: `f32::clamp` panics on a NaN bound, and a NaN track from a layout
+    // must not take the UI thread down. For finite inputs with `MIN_THUMB.min(track) <= track` this is equal to clamp.
+    (rows > 0 && total > rows).then(|| {
+        (track * rows as f32 / total as f32)
+            .min(track)
+            .max(MIN_THUMB.min(track))
+    })
 }
 
 /// Thumb `(top, length)` within a track of `track` pixels, for the window origin `origin`.
@@ -366,6 +371,8 @@ mod tests {
             Some(MIN_THUMB),
             "very long lists keep a grabbable thumb"
         );
+        // A non-finite track must not panic; the thumb falls back to the minimum length.
+        assert_eq!(thumb_length(f32::NAN, 30, 10), Some(MIN_THUMB));
         assert_eq!(thumb_geometry(300.0, 30, 10, 0), Some((0.0, 100.0)));
         assert_eq!(thumb_geometry(300.0, 30, 10, 20), Some((200.0, 100.0)));
     }
