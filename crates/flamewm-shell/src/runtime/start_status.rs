@@ -33,6 +33,15 @@ impl ShellSurfaces {
             for surface in [self.task_menu, self.media, self.usage] {
                 runtime.hide_now(surface).map_err(ui_error)?;
             }
+            // Those popups are unmapped now. Clear their marker so a Start open that is refused
+            // below does not leave `transient` naming a hidden surface.
+            if matches!(
+                self.transient,
+                Some(Transient::Media | Transient::Usage | Transient::ContextMenu)
+            ) {
+                self.transient = None;
+                self.transient_output = None;
+            }
         } else {
             self.close_transients(runtime)?;
         }

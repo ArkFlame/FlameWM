@@ -6,6 +6,7 @@
 //! owns only the placement and the map/grab transaction.
 
 use flamewm_api::{OutputId, Rect, Size};
+use flamewm_shell_core::popup::PopupRefusal;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
 
 use super::{panel_ui_scale, ui_error, ShellSurfaces};
@@ -68,9 +69,12 @@ impl ShellSurfaces {
         // Reopen after a `hide` close must repaint the whole surface (stale retained backbuffer).
         runtime.mark_full(launcher).map_err(ui_error)?;
         runtime.show(launcher).map_err(ui_error)?;
-        runtime
-            .grab_pointer(launcher)
-            .map_err(|_| "launcher pointer grab refused".to_owned())?;
+        if runtime.grab_pointer(launcher).is_err() {
+            // The caller records the popup as open only on success, so a mapped popup with a
+            // refused grab would be orphaned: unmap it and report the same refusal as the others.
+            let _ = runtime.hide_now(launcher);
+            return Err(PopupRefusal::PointerGrabRefused.to_string());
+        }
         Ok(rect)
     }
 

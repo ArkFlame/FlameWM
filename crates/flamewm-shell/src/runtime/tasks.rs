@@ -1,8 +1,7 @@
 use super::*;
 
 impl ShellRuntime {
-    /// Reorder request moving the task entry at `from` to final index `to`.
-    /// Slot numbers are local to the selected panel output.
+    /// Task slots of the shown panel output on the active workspace; empty when none is shown.
     pub(super) fn task_visual_states(&self) -> Vec<flamewm_shell_core::TaskVisualState> {
         let Some(output) = self.shown_panel_output() else {
             return Vec::new();

@@ -156,10 +156,6 @@ impl ShellSurfaces {
         })
     }
 
-    /// Proven close branch: single-turn close per surface (ungrab-once
-    /// when grabbed + unmap + Expose-present, same turn, no sleeps, no
-    /// compositor), then clear the open marker. Never touches panel or
-    /// mapped popup geometry.
     /// Dismiss of every transient: a configured slide slides out through `hide`; otherwise
     /// each surface unmaps at once. Reopen paths use it too, so a closing overlay is reversed
     /// by the following `show`.
@@ -263,9 +259,13 @@ impl ShellSurfaces {
         // Reopen after a `hide` close must repaint the whole surface (see `close_transients`).
         runtime.mark_full(surface).map_err(ui_error)?;
         runtime.show(surface).map_err(ui_error)?;
-        runtime
-            .grab_pointer(surface)
-            .map_err(|_| PopupRefusal::PointerGrabRefused.to_string())
+        if runtime.grab_pointer(surface).is_err() {
+            // The caller sets its transient marker only on success; unmap the refused popup so the
+            // mapped surface and the untouched state agree.
+            let _ = runtime.hide_now(surface);
+            return Err(PopupRefusal::PointerGrabRefused.to_string());
+        }
+        Ok(())
     }
 
     /// Present step without grab (Start root / remeasure tail): canonical
