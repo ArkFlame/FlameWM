@@ -418,6 +418,7 @@ fn wayland_scale_persists_only_the_output_key_through_host_path() {
     let changed = host
         .set_shell_scale(&OutputId::new("DP-B"), 150, generation)
         .expect("shell scale applies");
+    host.flush_settings().expect("scale write flushes");
     let persisted = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     assert!(changed);
@@ -445,6 +446,7 @@ fn wayland_scale_keys_the_primary_by_slot_not_snapshot_position() {
     let changed = host
         .set_shell_scale(&OutputId::new("default"), 150, generation)
         .expect("shell scale applies");
+    host.flush_settings().expect("scale write flushes");
     let persisted = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     assert!(changed);
@@ -506,7 +508,7 @@ fn arbitrary_five_percent_scales_survive_restart() {
 }
 
 #[test]
-fn failed_shell_scale_persistence_restores_display_scale() {
+fn failed_shell_scale_persistence_is_surfaced_by_flush() {
     // The settings parent becomes a regular file after start, so persistence cannot create it.
     let dir = fixture_path("scale-rollback-dir");
     std::fs::create_dir_all(&dir).expect("create settings dir");
@@ -516,12 +518,17 @@ fn failed_shell_scale_persistence_restores_display_scale() {
     std::fs::remove_dir_all(&dir).expect("remove settings dir");
     std::fs::write(&dir, "").expect("replace settings dir with a file");
 
+    // The scale write is debounced on the writer thread, so the set itself succeeds and the failed
+    // write is reported by the next flush.
     let generation = display_generation(&mut host);
+    assert!(
+        host.set_shell_scale(&OutputId::new("default"), 125, generation)
+            .expect("debounced scale is accepted")
+    );
     let error = host
-        .set_shell_scale(&OutputId::new("default"), 125, generation)
-        .expect_err("persistence failure is surfaced");
-    assert_ne!(error.code, ErrorCode::StaleRevision);
-    assert_eq!(cached_scale(&host), Some(100));
+        .flush_settings()
+        .expect_err("persistence failure is surfaced by the flush");
+    assert_eq!(error.code, ErrorCode::IoFailure);
     let _ = std::fs::remove_file(&dir);
 }
 

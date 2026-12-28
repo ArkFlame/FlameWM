@@ -83,11 +83,14 @@ fn backspace_restores_the_default_hotkey_and_ends_capture() {
 fn hotkey_none_button_clears_without_starting_capture() {
     let (requests, mut transport) = recording_transport();
     transport.responses.extend([
+        Ok(ControlResponse::Shortcuts(shortcut_snapshot_with(&[]))),
         Ok(ControlResponse::Unit),
         Ok(ControlResponse::Shortcuts(shortcut_snapshot_with(&[]))),
         Ok(ControlResponse::Settings(SettingsSnapshot::new(3))),
     ]);
-    let mut application = SettingsApplication::new(transport);
+    // A hotkey write to an unread snapshot is dropped, so the bindings are loaded first.
+    let mut application = shortcuts_application(transport);
+    requests.borrow_mut().clear();
     application
         .handle_action(
             &release("settings.hotkey.left.clear"),
@@ -105,11 +108,14 @@ fn hotkey_none_button_clears_without_starting_capture() {
 fn hotkey_reset_button_restores_default_through_the_service() {
     let (requests, mut transport) = recording_transport();
     transport.responses.extend([
+        Ok(ControlResponse::Shortcuts(shortcut_snapshot_with(&[]))),
         Ok(ControlResponse::Unit),
         Ok(ControlResponse::Shortcuts(shortcut_snapshot_with(&[]))),
         Ok(ControlResponse::Settings(SettingsSnapshot::new(3))),
     ]);
-    let mut application = SettingsApplication::new(transport);
+    // A hotkey write to an unread snapshot is dropped, so the bindings are loaded first.
+    let mut application = shortcuts_application(transport);
+    requests.borrow_mut().clear();
     application
         .handle_action(
             &release("settings.hotkey.left.reset"),
@@ -139,10 +145,8 @@ fn hotkey_row_projects_its_binding_and_capture_prompt() {
         .handle_action(&release("settings.hotkey.up"), &mut document)
         .expect("begin capture");
     assert_eq!(document.texts["hotkey-key-up"], "Press a key...");
-    assert!(
-        !document.texts.contains_key("hotkey-key-left"),
-        "unbound rows without a snapshot entry are untouched"
-    );
+    // A row with no snapshot entry says so ("Unavailable") rather than keeping stale text.
+    assert_eq!(document.texts["hotkey-key-left"], "Unavailable");
 }
 
 #[test]

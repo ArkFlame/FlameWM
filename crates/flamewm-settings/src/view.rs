@@ -895,9 +895,10 @@ mod tests {
                 start + html[start..].find("</section>").expect("section end") + "</section>".len();
             html.replace_range(start..end, "");
         }
+        // Setting notes are not banned: the Alt+Tab and taskbar toggles carry an On/Off explanation
+        // that their titles do not state. Only the repeated page copy below is redundant.
         for copy in [
             "class=\"page-subtitle\"",
-            "<div class=\"setting-note\">",
             "Selected: ",
             "Changes are reversible",
             "Panels and new windows open on the primary display",

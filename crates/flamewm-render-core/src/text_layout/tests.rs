@@ -10,6 +10,27 @@ fn texts(layout: &TextLayout) -> Vec<&str> {
 }
 
 #[test]
+fn non_finite_font_size_does_not_make_lines_infinitely_tall() {
+    for size in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let layout = layout_styled_in(
+            None,
+            "aa bb",
+            size,
+            400,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        assert!(
+            layout.height.is_finite(),
+            "size {size}: height {}",
+            layout.height
+        );
+    }
+}
+
+#[test]
 fn word_wrap_prefers_boundaries() {
     let layout = layout_text("aa bb cc", 10.0, 5.0 * 10.0 * 0.58, TextWrap::Wrap, false);
     assert_eq!(texts(&layout), vec!["aa bb", "cc"]);
@@ -1072,6 +1093,14 @@ fn wrap_stream_equals_the_whole_layout_for_every_split() {
 fn wrapped_layout_equals_the_reference_at_every_width() {
     let mut texts = stream_texts();
     texts.push("one two\n\nthree  four\n");
+    // A fallback answer landing mid-run changes a glyph's width; wait for all of them first.
+    for character in texts
+        .iter()
+        .flat_map(|text| text.chars())
+        .filter(|c| !c.is_ascii())
+    {
+        crate::glyphs::tests::await_fallback_answer(character);
+    }
     let fake =
         |text: &str, _: Option<&str>, size: f32, _: u16| text.chars().count() as f32 * size * 0.5;
     for measured in [true, false] {

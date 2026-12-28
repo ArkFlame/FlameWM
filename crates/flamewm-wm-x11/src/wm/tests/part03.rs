@@ -52,7 +52,8 @@ fn negative_origin_outputs_clamp_without_unsigned_wrap() {
         ),
         Rect::new(-2220, 100, 400, 300)
     );
-    // Snapped keeps work-area semantics: no output contains it, so the primary work area wins.
+    // Snapped re-snaps: no output contains the frame, so the primary work area wins and the Left
+    // half of it is what a fresh snap would commit (not the lost frame's 400x300 size).
     assert_eq!(
         rehome_outer(
             PlacementMode::Snapped(crate::frame::model::SnapTarget::Left),
@@ -61,7 +62,7 @@ fn negative_origin_outputs_clamp_without_unsigned_wrap() {
             global,
             0
         ),
-        Rect::new(0, 100, 400, 300)
+        Rect::new(0, 0, 960, 1040)
     );
 }
 

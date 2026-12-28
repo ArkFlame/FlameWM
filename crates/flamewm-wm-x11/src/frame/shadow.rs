@@ -611,11 +611,12 @@ mod tests {
             ((FRAME.y + 5 - area.y) as usize * area.width as usize + (x - area.x) as usize) * 4
         };
         assert!(far[at(FRAME.right())] < far[at(FRAME.right() + SPREAD - 1)]);
-        // The last ring column is SPREAD pixels out: the fade has reached zero there.
-        assert_eq!(
-            far[at(FRAME.right() + SPREAD - 1)],
-            200,
-            "the outermost ring column keeps its colour"
+        // The last ring column's pixel centre sits 13.5 px out, where the falloff is ~0.03% (keep
+        // 255/256): at most one level of darkening, not the zero of the reach itself.
+        let outermost = far[at(FRAME.right() + SPREAD - 1)];
+        assert!(
+            outermost >= 199,
+            "the outermost ring column fades to at most one level, got {outermost}"
         );
     }
 

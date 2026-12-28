@@ -290,13 +290,12 @@ pub(super) fn revival_step(
         return RevivalStep::Idle;
     }
     // The first retired pass after a revival: a child that lived the quiet period starts a new
-    // episode. A child that died inside it keeps counting. `revived_at` is cleared by each attempt,
-    // so a failed or quickly dying attempt never sees a stale start time here.
-    if state
-        .revived_at
-        .is_some_and(|started| now.saturating_duration_since(started) >= quiet)
-    {
-        *state = Revival::default();
+    // episode. A child that died inside it keeps counting. The start time is consumed by the first
+    // retired pass that sees it, so a later pass cannot mistake the stale start for a healthy child.
+    if let Some(started) = state.revived_at.take() {
+        if now.saturating_duration_since(started) >= quiet {
+            *state = Revival::default();
+        }
     }
     if state.attempts >= REVIVE_ATTEMPTS {
         return if std::mem::replace(&mut state.exhausted_logged, true) {

@@ -544,6 +544,8 @@ mod rebuild_restart_tests {
         {
             let link = rebuilder.lock_link();
             assert!(send_job(&link, ThemeJob::Crash));
+            // Every queued job is nudged, as `request_theme` does; the poll otherwise never wakes.
+            nudge(&link);
         }
         // Bounded wait for the crash to take the thread down.
         let deadline = Instant::now() + std::time::Duration::from_secs(20);

@@ -1092,7 +1092,7 @@ mod tests {
         }
     }
 
-    const KEYSYM_DEAD_CIRCUMFLEX: c_ulong = 0xfe5e;
+    const KEYSYM_DEAD_CIRCUMFLEX: c_ulong = 0xfe52;
     const KEYSYM_LOWER_E: c_ulong = 0x65;
     const KEYSYM_LOWER_X: c_ulong = 0x78;
 

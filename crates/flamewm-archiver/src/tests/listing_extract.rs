@@ -291,11 +291,17 @@ fn cancelled_extract_keeps_the_entries_it_finished() {
     let dest = dir.path().join("out");
     let cancel = CancelToken::new();
     let trigger = cancel.clone();
-    // The first entry's completion snapshot reports `entries_done == 1` before the next entry
-    // starts, so cancelling there stops the job between two entries, after `a.txt` is in place.
+    // Progress snapshots are spaced by a minimum interval, and a fast job would otherwise
+    // deliver only the first-bytes snapshot and the final one. Holding the first snapshot for
+    // longer than that interval lets `a.txt`'s completion snapshot (`entries_done == 1`) through
+    // before the next entry starts, so cancelling there stops the job after `a.txt` is in place.
     let mut sink = |p: Progress| {
         if p.entries_done == 1 {
             trigger.cancel();
+        } else if p.bytes_done > 0 {
+            std::thread::sleep(
+                crate::progress::MIN_INTERVAL + std::time::Duration::from_millis(20),
+            );
         }
     };
     let err = extract(&archive, &dest, &[], &cancel, &mut sink).unwrap_err();

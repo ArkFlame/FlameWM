@@ -49,6 +49,22 @@ impl<'a> Iterator for ChordTokens<'a> {
     }
 }
 
+/// The chord's tokens joined back with `+`, spelling kept. A `+` key takes no separator after it, so
+/// `Ctrl++Alt` stays `Ctrl++Alt` rather than gaining a third `+`.
+#[must_use]
+pub fn join_chord(raw: &str) -> String {
+    let mut joined = String::with_capacity(raw.len());
+    let mut after_plus_key = false;
+    for token in chord_tokens(raw) {
+        if !joined.is_empty() && !after_plus_key {
+            joined.push('+');
+        }
+        joined.push_str(token);
+        after_plus_key = token == "+";
+    }
+    joined
+}
+
 /// Modifier names in canonical order: `Ctrl`, `Alt`, `Shift`, `Super`. The index is the bit position
 /// used by [`canonical_chord`].
 static CANONICAL_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Super"];
@@ -76,7 +92,7 @@ pub fn canonical_chord(raw: &str) -> String {
         match canonical_modifier_index(token) {
             Some(index) => modifiers |= 1u8 << index,
             None if key.is_none() => key = Some(token),
-            None => return chord_tokens(raw).collect::<Vec<_>>().join("+"),
+            None => return join_chord(raw),
         }
     }
     let present = CANONICAL_MODIFIERS
@@ -96,12 +112,24 @@ pub fn canonical_chord(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::chord_tokens;
+    use super::{chord_tokens, join_chord};
 
     fn tokens(raw: &str) -> Vec<&str> {
         chord_tokens(raw).collect()
     }
 
+    #[test]
+    fn join_keeps_the_plus_key_spelling_and_is_idempotent() {
+        assert_eq!(join_chord("Ctrl++Alt"), "Ctrl++Alt");
+        assert_eq!(join_chord("Ctrl + +"), "Ctrl++");
+        assert_eq!(join_chord("Super+Shift++"), "Super+Shift++");
+        assert_eq!(join_chord("+"), "+");
+        assert_eq!(join_chord("  Ctrl + Shift  "), "Ctrl+Shift");
+        assert_eq!(join_chord("Ctrl+"), "Ctrl");
+        for raw in ["Ctrl++Alt", "Ctrl+ + d", "a+b+c"] {
+            assert_eq!(join_chord(&join_chord(raw)), join_chord(raw));
+        }
+    }
     #[test]
     fn plain_chords_split_on_separators() {
         assert_eq!(tokens("Ctrl+Shift+Left"), ["Ctrl", "Shift", "Left"]);

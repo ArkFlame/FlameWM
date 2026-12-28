@@ -44,6 +44,8 @@ fn password_dialog_uses_surface_theme_and_centers_button_content() {
         .text_ref("wifi-dialog-name", "Example Wi-Fi")
         .unwrap();
     document.text_ref("wifi-dialog-mask", "********").unwrap();
+    // A secret prompt hides the hidden-network name field, as the projection does.
+    document.visible("wifi-dialog-ssid-field", false).unwrap();
     let viewport = (380.0, 210.0);
     let rect = |id| {
         document

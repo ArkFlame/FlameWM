@@ -116,32 +116,40 @@ fn legacy_global_off_shows_none_and_selecting_a_style_enables_only_that_effect()
 #[test]
 fn animation_style_segments_write_exact_values_and_highlight_the_snapshot() {
     let (requests, mut transport) = recording_transport();
+    // Every style row is readable from the start (writes to an unread value are dropped), and each
+    // reply carries the whole readable set, as the daemon's full snapshot does.
     let mut revision = 1;
+    let mut current: BTreeMap<String, SettingValue> = crate::ANIMATION_STYLE_ROWS
+        .iter()
+        .map(|(key, options)| ((*key).to_owned(), SettingValue::Text(options[0].to_owned())))
+        .collect();
+    let snapshot_of = |revision: u64, values: &BTreeMap<String, SettingValue>| {
+        let mut snapshot = SettingsSnapshot::new(revision);
+        snapshot.values.clone_from(values);
+        ControlResponse::Settings(snapshot)
+    };
     transport
         .responses
-        .push_back(Ok(ControlResponse::Settings(SettingsSnapshot::new(
-            revision,
-        ))));
+        .push_back(Ok(snapshot_of(revision, &current)));
     let mut writes = Vec::new();
     for (key, values) in crate::ANIMATION_STYLE_ROWS {
         for value in values {
             revision += 1;
+            current.insert(key.to_owned(), SettingValue::Text((*value).to_owned()));
             transport
                 .responses
-                .push_back(Ok(ControlResponse::Settings(animation_snapshot(
-                    revision, key, value,
-                ))));
+                .push_back(Ok(snapshot_of(revision, &current)));
             writes.push((key, *value));
         }
     }
     revision += 1;
+    current.insert(
+        "startAnimation".to_owned(),
+        SettingValue::Text("fade".to_owned()),
+    );
     transport
         .responses
-        .push_back(Ok(ControlResponse::Settings(animation_snapshot(
-            revision,
-            "startAnimation",
-            "fade",
-        ))));
+        .push_back(Ok(snapshot_of(revision, &current)));
     let mut application = settings_application(transport);
     let mut document = ProbeDocument::default();
 
@@ -258,9 +266,14 @@ fn legacy_disabled_animation_is_none_and_selecting_a_style_enables_only_that_eff
 #[test]
 fn lock_timeout_segments_write_exact_minutes_and_highlight_the_snapshot() {
     let (requests, mut transport) = recording_transport();
+    // The timeout must be readable before a segment writes it; an unread value drops the write.
     transport
         .responses
-        .push_back(Ok(ControlResponse::Settings(SettingsSnapshot::new(1))));
+        .push_back(Ok(ControlResponse::Settings(lock_snapshot(
+            1,
+            "lockTimeoutMinutes",
+            SettingValue::Integer(15),
+        ))));
     let minutes_options = [0_i64, 5, 10, 15, 30];
     for (index, minutes) in minutes_options.iter().enumerate() {
         transport

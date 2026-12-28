@@ -263,7 +263,9 @@ fn no_secrets_reply_names_the_no_secrets_error() {
     )
     .expect("valid SecretAgent call");
     call.set_serial(1);
-    let mut reply = no_secrets_reply(call.method_return()).expect("NoSecrets reply");
+    // The helper answers the received call (`Message::error` replies to its receiver), as the
+    // production path does with the stored GetSecrets call. Passing a reply aborts inside libdbus.
+    let mut reply = no_secrets_reply(call).expect("NoSecrets reply");
     match reply.as_result() {
         Err(error) => assert_eq!(error.name(), Some(NO_SECRETS)),
         Ok(_) => panic!("NoSecrets must be an error reply"),

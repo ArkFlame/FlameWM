@@ -708,11 +708,13 @@ mod tests {
     // Re-pinned `288_618` -> `304_071` for the dock window-state pills (#453).
     // Re-pinned `304_071` -> `304_111` for the two network popup tone tokens in flamewm.css (#494).
     // Re-pinned `304_111` -> `303_904` for PR #527: the dock inner highlight element and its rule are removed.
+    // Re-pinned `303_904` -> `303_955` for the volume tray mic badge (e2cd52d0f). Its `symbolic-icon tray-mic-badge`
+    // image is staged at build time like the other symbolic icons, so the prefix strips every symbolic `<img`.
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
-            compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
-            (303_904, 2_927_792_907_340_368_961)
+            compiled_page_digest(&page, Some(r#"<img class="symbolic-icon"#)),
+            (303_955, 13_490_346_091_270_326_435)
         );
     }
 
@@ -771,12 +773,14 @@ mod tests {
     /// Re-pinned for the Resolution and Refresh rate rows on the Displays page.
     /// Re-pinned for the Screensaver page switch and mode-dependent rows.
     /// Re-pinned for the Settings slider rows (#629).
+    /// Re-pinned 960_845 -> 1_001_453 for the intended Settings changes since 545657bc6 (the window
+    /// shadows row hidden on Wayland, 0957c3bec; the unused style rules removed, 5dae070c7).
     #[test]
     fn settings_document_digest_is_pinned() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (960_845, 0x9b6f_de6b_4fe5_10ec)
+            (1_001_453, 13_506_404_325_525_780_811)
         );
     }
 

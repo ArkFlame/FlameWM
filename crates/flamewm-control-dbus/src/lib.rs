@@ -2630,10 +2630,11 @@ mod tests {
 
     #[test]
     fn window_switcher_changed_round_trips_through_dbus() {
+        // `selected` indexes the one entry; an out-of-range index is clamped on decode by contract.
         assert_bus_round_trip(ControlSignal::WindowSwitcherChanged {
             open: true,
             immediate: true,
-            selected: 2,
+            selected: 0,
             entries: vec![SwitcherEntry {
                 title: "Terminal".to_owned(),
                 app_id: "terminal".to_owned(),

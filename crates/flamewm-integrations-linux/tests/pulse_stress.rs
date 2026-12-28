@@ -54,6 +54,9 @@ fn restore(adapter: &PulseAdapter, target: AudioTarget, volume: u8, muted: bool)
     wait_until(adapter, |s| s.muted == muted);
 }
 
+// Same gate as pulse_hotplug and pulse_input_default: it needs a private PipeWire-Pulse server and
+// rewrites the default sink volume, so it never runs against the live session's audio.
+#[ignore = "requires the isolated private PipeWire-Pulse server from the harness"]
 #[test]
 fn pulse_provider_stress() {
     const TOTAL_OPS: usize = 200;

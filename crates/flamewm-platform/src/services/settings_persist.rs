@@ -759,9 +759,9 @@ mod tests {
     }
 
     #[test]
-    fn background_failure_is_reported_by_the_next_flush_once() {
-        // Only the first attempt fails. The background write fails, the flush retries and lands,
-        // and the background failure is still reported by that flush, exactly once.
+    fn background_failure_is_superseded_by_the_flush_that_lands_the_retry() {
+        // Only the first attempt fails. The background write fails, then the flush retries and
+        // lands. A durable write supersedes the stored background failure, so the flush is Ok.
         let log: Log = Arc::default();
         let sink_log = Arc::clone(&log);
         let mut attempts = 0;
@@ -782,8 +782,11 @@ mod tests {
         );
         writer.schedule("kept".to_owned());
         std::thread::sleep(Duration::from_millis(100));
-        assert!(writer.flush().is_err(), "background failure must surface");
-        assert!(writer.flush().is_ok(), "failure is reported once");
+        assert!(
+            writer.flush().is_ok(),
+            "the retry landed, so the stored background failure is superseded"
+        );
+        assert!(writer.flush().is_ok(), "nothing left to report");
         assert_eq!(*log.lock().expect("log"), vec!["kept".to_owned()]);
     }
 
@@ -795,6 +798,12 @@ mod tests {
         assert_eq!(retry_delay(6), Duration::from_secs(160));
         assert_eq!(retry_delay(7), WRITE_RETRY_MAX_DELAY);
         assert_eq!(retry_delay(u32::MAX), WRITE_RETRY_MAX_DELAY);
+    }
+
+    /// Text the writer accepts: text that does not parse is refused before any IO, which is not the
+    /// failure these tests exercise.
+    fn valid_text() -> String {
+        ConfigStore::serialize(&ProductSettings::default())
     }
 
     /// Scratch directory under the system temp dir, removed on drop. Tests never touch the real config dir.
@@ -831,7 +840,7 @@ mod tests {
         let writer = SettingsWriter::spawn(path.clone());
 
         let error = writer
-            .write_now("[ui]\n".to_owned())
+            .write_now(valid_text())
             .expect_err("unwritable config dir must fail the save");
         assert_eq!(error.code, ErrorCode::IoFailure);
         assert!(!path.exists());
@@ -841,7 +850,7 @@ mod tests {
         );
         // The writer survives the failure and keeps reporting it on later requests.
         let again = writer
-            .write_now("again".to_owned())
+            .write_now(valid_text())
             .expect_err("still unwritable");
         assert_eq!(again.code, ErrorCode::IoFailure);
     }
@@ -852,7 +861,7 @@ mod tests {
         let path = unwritable_path(&scratch);
         let writer = SettingsWriter::spawn(path);
 
-        writer.schedule("live".to_owned());
+        writer.schedule(valid_text());
         let error = writer
             .flush()
             .expect_err("debounced save failure must surface on flush");
@@ -872,7 +881,7 @@ mod tests {
         let writer = SettingsWriter::spawn(path.clone());
 
         let error = writer
-            .write_now("v".to_owned())
+            .write_now(valid_text())
             .expect_err("rename onto a directory must fail");
         assert_eq!(error.code, ErrorCode::IoFailure);
         assert!(path.is_dir(), "target left untouched");

@@ -364,7 +364,7 @@ mod tests {
         );
         assert_eq!(
             drop_cycles(&mut pulse, base + Duration::from_secs(60), &flaps),
-            [600],
+            [600, 1_200, 2_400],
             "after the reset, flaps escalate again from the second step"
         );
     }

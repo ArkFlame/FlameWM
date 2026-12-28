@@ -1213,9 +1213,10 @@ mod tests {
         {
             let mut first = Recording::new(&mut inner);
             paint(&mut first, Level::new(40, false, 150), None).expect("first paint");
+            // Workspace row, track, fill, text and the five glyph nodes.
             assert_eq!(
                 first.recorded.visible.len(),
-                7,
+                9,
                 "a fresh card writes every row"
             );
         }

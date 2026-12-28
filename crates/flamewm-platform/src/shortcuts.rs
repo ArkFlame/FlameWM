@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use flamewm_api::chord::{canonical_chord, chord_tokens};
+use flamewm_api::chord::{canonical_chord, chord_tokens, join_chord};
 use flamewm_api::shortcuts::{
     ACTION_CLIPBOARD_HISTORY, ACTION_DOCK_AUTO_HIDE_TOGGLE, ACTION_FOCUS_DOWN, ACTION_FOCUS_LEFT,
     ACTION_FOCUS_RIGHT, ACTION_FOCUS_UP, ACTION_FULLSCREEN_ESCAPE, ACTION_KEYBOARD_MOVE,
@@ -536,6 +536,15 @@ impl Default for ShortcutRegistry {
                 KeyBinding::assigned("XF86MonBrightnessDown"),
             ),
         ]);
+        // Stored form is canonical (see `checked_binding`), so the defaults are canonical too:
+        // `effective_registry` over an empty overlay must equal the defaults it started from.
+        let defaults: BTreeMap<String, KeyBinding> = defaults
+            .into_iter()
+            .map(|(action, binding)| {
+                let binding = KeyBinding(binding.0.map(|raw| canonical_chord(&raw)));
+                (action, binding)
+            })
+            .collect();
         Self {
             bindings: defaults.clone(),
             defaults,
@@ -654,15 +663,7 @@ impl ShortcutRegistry {
 
 #[must_use]
 pub fn normalize(raw: &str) -> String {
-    // Build the joined form directly; the previous Vec + join allocated twice per call.
-    let mut normalized = String::with_capacity(raw.len());
-    for token in chord_tokens(raw) {
-        if !normalized.is_empty() {
-            normalized.push('+');
-        }
-        normalized.push_str(token);
-    }
-    normalized
+    join_chord(raw)
 }
 
 /// Whether a raw binding and a stored binding name the same chord, whatever their spelling.
@@ -1191,7 +1192,7 @@ mod tests {
             );
             assert_eq!(
                 registry.binding(focus),
-                Some(&KeyBinding::assigned(format!("Super+Alt+{arrow}")))
+                Some(&KeyBinding::assigned(format!("Alt+Super+{arrow}")))
             );
             assert!(ACTIONS.contains(&tile) && ACTIONS.contains(&focus));
         }
@@ -1211,10 +1212,10 @@ mod tests {
     fn monitor_actions_have_distinct_non_conflicting_defaults() {
         let registry = ShortcutRegistry::default();
         for (action, key) in [
-            (ACTION_MOVE_WINDOW_NEXT_MONITOR, "Super+Shift+Alt+Right"),
-            (ACTION_MOVE_WINDOW_PREV_MONITOR, "Super+Shift+Alt+Left"),
-            (ACTION_FOCUS_NEXT_MONITOR, "Super+Ctrl+Shift+Right"),
-            (ACTION_FOCUS_PREV_MONITOR, "Super+Ctrl+Shift+Left"),
+            (ACTION_MOVE_WINDOW_NEXT_MONITOR, "Alt+Shift+Super+Right"),
+            (ACTION_MOVE_WINDOW_PREV_MONITOR, "Alt+Shift+Super+Left"),
+            (ACTION_FOCUS_NEXT_MONITOR, "Ctrl+Shift+Super+Right"),
+            (ACTION_FOCUS_PREV_MONITOR, "Ctrl+Shift+Super+Left"),
         ] {
             assert!(ACTIONS.contains(&action));
             assert_eq!(registry.binding(action), Some(&KeyBinding::assigned(key)));
@@ -1223,7 +1224,7 @@ mod tests {
         // The requested focus-monitor chord is already owned by directional focus.
         assert_eq!(
             registry.binding(ACTION_FOCUS_RIGHT),
-            Some(&KeyBinding::assigned("Super+Alt+Right"))
+            Some(&KeyBinding::assigned("Alt+Super+Right"))
         );
     }
 
@@ -1237,7 +1238,7 @@ mod tests {
             .expect("legacy config is valid");
         assert_eq!(
             effective.binding(ACTION_FOCUS_LEFT),
-            Some(&KeyBinding::assigned("Super+Alt+Left"))
+            Some(&KeyBinding::assigned("Alt+Super+Left"))
         );
         assert_eq!(
             effective.binding(ACTION_FOCUS_UP),
@@ -1357,7 +1358,7 @@ mod tests {
         );
         assert_eq!(
             registry.binding(ACTION_WINDOW_FULLSCREEN),
-            Some(&KeyBinding::assigned("Super+Shift+F"))
+            Some(&KeyBinding::assigned("Shift+Super+F"))
         );
         let effective = crate::services::shortcuts::effective_registry(&BTreeMap::new(), false)
             .expect("defaults are valid");
@@ -1378,7 +1379,7 @@ mod tests {
         );
         assert_eq!(
             registry.binding(ACTION_WINDOW_FULLSCREEN),
-            Some(&KeyBinding::assigned("Super+Shift+F"))
+            Some(&KeyBinding::assigned("Shift+Super+F"))
         );
     }
 

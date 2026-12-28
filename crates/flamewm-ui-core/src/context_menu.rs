@@ -318,7 +318,9 @@ mod css_contract_tests {
         let mut rest = css;
         while let Some(open) = rest.find('{') {
             let close = rest[open..].find('}').map_or(rest.len(), |i| open + i);
-            if rest[..open]
+            // The selector list starts after the last comment and the last declaration before it.
+            let head = rest[..open].rsplit("*/").next().unwrap_or("");
+            if head
                 .split(',')
                 .any(|item| item.rsplit(';').next().unwrap_or(item).trim() == selector)
             {

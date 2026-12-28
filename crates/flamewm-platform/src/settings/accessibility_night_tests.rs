@@ -35,6 +35,8 @@ fn accessibility_rows_form_their_own_reset_section() {
             "colourFilter",
             "zoomLevel",
             "zoomFollowMode",
+            "keyboardRepeatDelayMs",
+            "keyboardRepeatRate",
         ]
     );
 }

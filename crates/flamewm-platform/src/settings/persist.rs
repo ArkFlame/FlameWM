@@ -498,13 +498,15 @@ mod tests {
     #[test]
     fn merge_does_not_bring_back_a_key_the_reader_drops() {
         let defaults = ConfigStore::serialize(&ProductSettings::default());
-        // `accent` is a legacy key: the reader consumes it and the serializer never writes it back.
-        let disk = "revision=4\naccent=#112233\n";
+        // `ghostKey` is on disk only, and this process reset it: the reset must not be undone by the
+        // disk copy. A key on disk that this process never touched is kept (see `merge_settings_text`).
+        let disk = "revision=4\nghostKey=1\n";
+        let dirty = BTreeSet::from(["ghostKey".to_owned()]);
         let text = match plan_save(
             Ok(disk.to_owned()),
             Some(defaults.as_str()),
             &defaults,
-            &BTreeSet::new(),
+            &dirty,
         ) {
             SavePlan::Write {
                 text,
@@ -513,7 +515,7 @@ mod tests {
             other => panic!("expected a merged write, got {other:?}"),
         };
         assert!(
-            !text.lines().any(|line| line.starts_with("accent=")),
+            !text.lines().any(|line| line.starts_with("ghostKey=")),
             "saved: {text}"
         );
     }

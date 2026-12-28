@@ -668,7 +668,7 @@ mod tests {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let table = xkb::compose::Table::new_from_buffer(
             &context,
-            r#"<dead_circumflex> <e> : "ê""#,
+            "<dead_circumflex> <e> : \"ê\"\n",
             "C",
             xkb::compose::FORMAT_TEXT_V1,
             xkb::compose::COMPILE_NO_FLAGS,

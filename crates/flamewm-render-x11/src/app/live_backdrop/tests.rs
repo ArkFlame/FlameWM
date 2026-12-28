@@ -530,8 +530,14 @@ fn releasing_one_scene_keeps_the_root_watch_and_other_scenes() {
         "scene 2 still holds the same bits"
     );
     claims.remove(2);
+    // SCENE_BITS is a subset of WATCH_BITS, so the union never left WATCH_BITS: nothing to re-select.
     assert_eq!(
         claims.take_change(),
+        None,
+        "the watch's bits cover the scenes, so the mask stays"
+    );
+    assert_eq!(
+        claims.applied,
         Some(WATCH_BITS),
         "the watch keeps its bits once the scene bits go"
     );

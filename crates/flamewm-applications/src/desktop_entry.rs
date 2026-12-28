@@ -857,10 +857,15 @@ fn build_desktop_entry(
     // The emptiness check runs after unescaping, so `Name=\s` (a single space) is treated as empty.
     let unqualified_name = unescape_string_value(values.get("Name").map_or("", String::as_str));
     let (name, base_name) = match localized_nonblank(&values, "Name", locales) {
-        Some(localized) => (
-            unescape_string_value(localized),
-            (!unqualified_name.trim().is_empty()).then_some(unqualified_name),
-        ),
+        // `localized_nonblank` falls back to the unqualified `Name`; that is not a translation,
+        // so the English base is kept only when a localized value actually replaced it.
+        Some(localized) => {
+            let translated = values.get("Name") != Some(localized);
+            (
+                unescape_string_value(localized),
+                (translated && !unqualified_name.trim().is_empty()).then_some(unqualified_name),
+            )
+        }
         None => (unqualified_name, None),
     };
     if name.trim().is_empty() {

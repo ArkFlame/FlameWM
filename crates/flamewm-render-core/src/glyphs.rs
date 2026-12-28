@@ -1796,7 +1796,7 @@ fn compose_mask(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2135,6 +2135,28 @@ mod tests {
     }
 
     /// Strings of 1..=200 chars mixing ASCII, spaces, kerning pairs and a wide non-Latin glyph.
+    /// Waits, bounded, until the fallback worker has answered `character` with no language tag. Paint never
+    /// blocks on the worker, so tests that expect a resolved face wait here instead.
+    pub(crate) fn await_fallback_answer(character: char) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while super::fallback_answer((character, None)).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fallback worker did not answer {character:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits until every non-ASCII character of `text` has its fallback answer. Until then a character the
+    /// primary face lacks draws its .notdef advance, and the re-raster after the answer moves the carets, so a
+    /// measurement taken first depends on which other test already resolved the character.
+    fn await_fallbacks(text: &str) {
+        for character in text.chars().filter(|character| !character.is_ascii()) {
+            await_fallback_answer(character);
+        }
+    }
+
     fn sample_strings() -> Vec<String> {
         const PIECES: &[&str] = &["AV", "To", "Wa", " ", "x", "ilm", "日", "W", "ff", "./"];
         (1..=200)
@@ -2182,6 +2204,7 @@ mod tests {
         }
         for size in [11.0f32, 13.0, 14.5, 20.0] {
             for text in sample_strings() {
+                await_fallbacks(&text);
                 let carets = caret_positions(&text, size).expect("carets");
                 assert_eq!(carets.len(), text.chars().count() + 1);
                 let end = *carets.last().expect("end");
@@ -2207,6 +2230,7 @@ mod tests {
         // 40+ chars: mixed widths (wide CJK, narrow i/l, spaces) and kerned pairs (AV, To, Wa).
         let text = "Wi AVAST, Tofu: ilm 日本 Wa ff W./ VAT To ilm AVocado";
         assert!(text.chars().count() >= 40);
+        await_fallbacks(text);
         for size in [13.0f32, 15.0] {
             let carets = caret_positions(text, size).expect("carets");
             let chars: Vec<char> = text.chars().collect();
@@ -2260,6 +2284,7 @@ mod tests {
         }
         for size in [13.0f32, 16.0] {
             for text in sample_strings() {
+                await_fallbacks(&text);
                 let carets = caret_positions(&text, size).expect("carets");
                 for (index, &x) in carets.iter().enumerate() {
                     assert_eq!(
@@ -2287,6 +2312,7 @@ mod tests {
         }
         let text = "אבג";
         let size = 16.0;
+        await_fallbacks(text);
         let carets = caret_positions(text, size).expect("carets");
         let low = carets.iter().copied().fold(f32::INFINITY, f32::min);
         let high = carets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -2658,6 +2684,7 @@ mod tests {
 
 #[cfg(test)]
 mod preferred_family_tests {
+    use super::tests::await_fallback_answer;
     use super::{family_fallback_notice, fc_pattern_family, parse_fc_match};
 
     #[test]
@@ -2751,19 +2778,6 @@ mod preferred_family_tests {
             super::run_bounded(&mut command, std::time::Duration::from_secs(5)).as_deref(),
             Some("Family\n/f.ttf\n")
         );
-    }
-
-    /// Waits, bounded, until the fallback worker has answered `character` with no language tag. Paint never
-    /// blocks on the worker, so tests that expect a resolved face wait here instead.
-    fn await_fallback_answer(character: char) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while super::fallback_answer((character, None)).is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fallback worker did not answer {character:?}"
-            );
-            std::thread::yield_now();
-        }
     }
 
     /// Repro for the terminal's missing glyphs: the bundled monospace face maps no braille, so a spinner frame

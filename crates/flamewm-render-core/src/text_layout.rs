@@ -599,7 +599,12 @@ fn layout_styled_uncached(
     break_anywhere: bool,
     overflow: TextOverflow,
 ) -> TextLayout {
-    let size = font_size.max(0.0);
+    // An infinite size would make every line infinitely tall; NaN already maps to 0 through `max`.
+    let size = if font_size.is_finite() {
+        font_size.max(0.0)
+    } else {
+        0.0
+    };
     let line_h = line_height(size);
     let avail_ok = avail_width.is_finite() && avail_width > 0.0;
     // Normalize CRLF and lone CR in one pass into one buffer: the two chained `replace`s

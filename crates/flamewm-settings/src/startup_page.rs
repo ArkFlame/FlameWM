@@ -300,10 +300,13 @@ mod tests {
                 .contains("Exec=alpha")
         );
 
-        // Enabling the user entry clears Hidden and keeps the rest of the file.
+        // Hidden belongs to the host desktop and is never written here, so enabling a Hidden user
+        // entry touches only FlameWM's show-in lists: the entry stays disabled and the rest of the
+        // file is kept.
         toggle_with(&settings, 1).unwrap();
         let beta = settings.startup_entries().unwrap()[1].clone();
-        assert!(beta.enabled);
+        assert!(!beta.enabled);
+        assert!(beta.text.contains("Hidden=true"));
         assert!(beta.text.contains("Exec=beta"));
 
         // Removing the system entry masks it; removing the user entry deletes its file.

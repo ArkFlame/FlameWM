@@ -2553,8 +2553,15 @@ mod tests {
         let first_text = first.to_str().expect("utf-8 path").to_owned();
         assert_eq!(cache.resolve(&root, "app-status"), Some(first_text.clone()));
         assert!(cache.lookups.is_empty());
+        let key = (root.clone(), "app-status".to_owned());
+        let walked_at = cache.uncached[&key].at;
+        // The repeat lookup reuses the stored walk: the entry keeps its timestamp.
+        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text.clone()));
+        assert_eq!(cache.uncached[&key].at, walked_at, "no second walk");
+        // The stored path is still checked against the disk, so a removed icon is never served.
         std::fs::remove_file(&first).expect("remove icon");
-        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text));
+        assert_eq!(cache.resolve(&root, "app-status"), None);
+        assert_eq!(cache.uncached[&key].at, walked_at, "no second walk");
     }
 
     #[test]

@@ -491,8 +491,14 @@ struct Inner {
 const SLEEP_INHIBIT_WHO: &str = "flamewm";
 const SLEEP_INHIBIT_REASON: &str = "quiesce scanout before suspend";
 
+/// True when the compositor runs as the greetd greeter (`flamewm-wayland --greeter`).
+fn is_greeter_mode() -> bool {
+    std::env::args().any(|arg| arg == "--greeter")
+}
+
 /// Takes the sleep delay inhibitor. Fail open: a refusal is logged and the session carries on without
-/// one, so suspend is never blocked by this compositor.
+/// one, so suspend is never blocked by this compositor. The greeter never calls this: it has no user
+/// state to quiesce, so logind must not wait on it (a stalled greeter then delays suspend 30 s).
 fn acquire_sleep_inhibitor(bus: &dyn Bus) -> Option<OwnedFd> {
     match bus.inhibit_sleep(SLEEP_INHIBIT_WHO, SLEEP_INHIBIT_REASON) {
         Ok(fd) => Some(fd),
@@ -805,7 +811,7 @@ fn validate_session(
     let class = bus.session_class(session_path)?;
     // FlameGreet runs in greetd's greeter session: allowed in greeter mode, and only for our own.
     let own_greeter = class == "greeter"
-        && std::env::args().any(|arg| arg == "--greeter")
+        && is_greeter_mode()
         && is_own_session(bus, session_path, rustix::process::getuid().as_raw())?;
     if class != "user" && !own_greeter {
         return Err(LogindError::rejected(
@@ -945,7 +951,7 @@ impl LogindSession {
             generation: 0,
             reconnect_bus: None,
             sleep_inhibitor: None,
-            sleep_inhibit_wanted: true,
+            sleep_inhibit_wanted: !is_greeter_mode(),
         }));
         let events = EventQueue::new();
         let sleep = SleepQueue::new();
@@ -960,8 +966,14 @@ impl LogindSession {
                 "flamewm-wayland: logind session lock signals unavailable: {error} detail=fail_open"
             );
         }
-        // Held for the whole live session; the sleep handler releases it only around suspend.
-        inner.borrow_mut().sleep_inhibitor = acquire_sleep_inhibitor(bus.as_ref());
+        // Held for the whole live session; the sleep handler releases it only around suspend. The
+        // greeter holds none (see `acquire_sleep_inhibitor`).
+        let wanted = inner.borrow().sleep_inhibit_wanted;
+        inner.borrow_mut().sleep_inhibitor = if wanted {
+            acquire_sleep_inhibitor(bus.as_ref())
+        } else {
+            None
+        };
         if let Some(note) = validated.note {
             flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind session {session_path} detail={note}"
@@ -1231,8 +1243,9 @@ impl LogindSession {
     pub fn retake_sleep_inhibitor(&self) {
         let bus = {
             let mut inner = self.inner.borrow_mut();
-            inner.sleep_inhibit_wanted = true;
-            if inner.sleep_inhibitor.is_some()
+            inner.sleep_inhibit_wanted = !is_greeter_mode();
+            if !inner.sleep_inhibit_wanted
+                || inner.sleep_inhibitor.is_some()
                 || inner.bus_error.is_some()
                 || inner.reconnect.is_some()
             {

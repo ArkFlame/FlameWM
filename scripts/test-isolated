@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run the workspace tests cut off from the live session: no X11/Wayland display, no session or
+# system bus, no systemd, no input or DRM devices, private HOME and /tmp. A test therefore
+# cannot touch the running desktop or suspend the machine.
+# Usage: scripts/test-isolated [cargo test args...]   (default: the CI test set)
+# flamewm-render-x11 foreign_event_livelock and xdnd_* start their own Xvfb, which needs a
+# root-owned /tmp/.X11-unix; run those three outside this sandbox with DISPLAY unset.
+set -euo pipefail
+umask 022
+repo=$(cd "$(dirname "$0")/.." && pwd)
+target=${CARGO_TARGET_DIR:-$repo/target}
+mkdir -p "$target"
+args=("$@")
+[ ${#args[@]} -gt 0 ] || args=(--workspace --all-features --all-targets --no-fail-fast)
+exec bwrap --die-with-parent --new-session --unshare-net --unshare-pid \
+  --ro-bind / / --dev /dev --proc /proc \
+  --tmpfs /tmp --tmpfs /sys/kernel/security --tmpfs /run/user --tmpfs /run/dbus --tmpfs /run/systemd \
+  --bind "$repo" "$repo" --bind "$target" "$target" \
+  --setenv CARGO_HOME "${CARGO_HOME:-$HOME/.cargo}" \
+  --setenv RUSTUP_HOME "${RUSTUP_HOME:-$HOME/.rustup}" \
+  --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/xdg \
+  --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_PROFILE_DEV_DEBUG 0 \
+  --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv DBUS_SESSION_BUS_ADDRESS \
+  --unsetenv XDG_SESSION_ID --unsetenv SSH_AUTH_SOCK \
+  --chdir "$repo" \
+  sh -c 'mkdir -p -m 700 /tmp/home /tmp/xdg && exec cargo test --offline "$@"' sh "${args[@]}"

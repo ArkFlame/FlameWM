@@ -56,7 +56,7 @@ fn row_text_cache_rebuilds_only_changed_cells() {
     assert_eq!(row.name_text, "worker");
     assert_eq!(row.pid_text, "42");
     assert_eq!(row.threads_text, "3");
-    assert_eq!(row.virt_text, "2.0 MB");
+    assert_eq!(row.virt_text, "2.0 MiB");
     assert_eq!(row.cpu_text, "12.3%");
     let cpu_text = row.cpu_text.clone();
     // A new name rebuilds the name cell only; the CPU cell is reused as-is.
@@ -157,8 +157,8 @@ fn rates_and_memory_use_readable_units() {
         memory_text_into(&mut text, kib);
         text
     };
-    assert_eq!(memory(2048), "2.0 MB");
-    assert_eq!(memory(3 * 1024 * 1024), "3.00 GB");
+    assert_eq!(memory(2048), "2.0 MiB");
+    assert_eq!(memory(3 * 1024 * 1024), "3.00 GiB");
 }
 #[test]
 fn default_rows_fit_without_clipping_and_resize_is_bounded() {

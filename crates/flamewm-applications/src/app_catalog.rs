@@ -363,16 +363,20 @@ struct FileStamp {
 
 impl From<fs::Metadata> for FileStamp {
     fn from(meta: fs::Metadata) -> Self {
+        // A directory's entry changes are already carried by its mtime. Its ctime and size are
+        // left out: the size of a tmpfs directory grows with every entry and ctime moves on any
+        // write, so neither adds a signal and both would force a rescan the mtime gate skips.
+        let is_dir = meta.is_dir();
         Self {
             device: meta.dev(),
             inode: meta.ino(),
             modified: meta.modified().ok(),
-            changed: if meta.is_dir() {
+            changed: if is_dir {
                 (0, 0)
             } else {
                 (meta.ctime(), meta.ctime_nsec())
             },
-            len: meta.len(),
+            len: if is_dir { 0 } else { meta.len() },
         }
     }
 }

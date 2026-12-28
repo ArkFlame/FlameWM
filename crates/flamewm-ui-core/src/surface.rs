@@ -876,18 +876,30 @@ mod glass_settings_contract_tests {
     }
 
     #[test]
-    fn legacy_surface_keys_seed_glass_only_when_glass_key_absent() {
+    fn surface_blur_owns_blur_unless_glass_custom() {
         let legacy = with(&[("surfaceBlurPercent", SettingValue::Percent(50))]);
         assert_eq!(
             crate::glass::appearance_from_settings(&legacy).glass_blur_px,
             20
         );
-        let both = with(&[
+        // Without glassCustom the Surfaces blur slider owns the blur, so a glassBlurPx mirror left
+        // by a preset must not shadow it (glass/settings.rs).
+        let mirror_left_by_preset = with(&[
             ("surfaceBlurPercent", SettingValue::Percent(50)),
             ("glassBlurPx", SettingValue::Percent(10)),
         ]);
         assert_eq!(
-            crate::glass::appearance_from_settings(&both).glass_blur_px,
+            crate::glass::appearance_from_settings(&mirror_left_by_preset).glass_blur_px,
+            20
+        );
+        // With glassCustom on, the glass key is live and wins over the surface key.
+        let custom = with(&[
+            ("glassCustom", SettingValue::Boolean(true)),
+            ("surfaceBlurPercent", SettingValue::Percent(50)),
+            ("glassBlurPx", SettingValue::Percent(10)),
+        ]);
+        assert_eq!(
+            crate::glass::appearance_from_settings(&custom).glass_blur_px,
             10
         );
     }

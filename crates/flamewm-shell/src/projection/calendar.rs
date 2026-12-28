@@ -243,13 +243,17 @@ mod calendar_tests {
     fn week_numbers_label_each_row_and_follow_the_toggle() {
         let today = (2026, 9, 7);
         let mut state = crate::calendar::CalendarState::for_today(today);
-        let hidden = project(&state, today);
-        assert_eq!(hidden.visible.get("calendar-week-gutter"), Some(&false));
-        assert_eq!(hidden.visible.get("calendar-wk-1"), Some(&false));
-        assert!(hidden.backgrounds.get("calendar-weeks").is_none());
+        // One surface across both projections: the grid cache belongs to the surface's document,
+        // so the labels painted for the hidden column are the ones the toggle reveals.
+        let mut document = RecordingUiDoc::default();
+        project_calendar(&mut document, &state, today).expect("projection succeeds");
+        assert_eq!(document.visible.get("calendar-week-gutter"), Some(&false));
+        assert_eq!(document.visible.get("calendar-wk-1"), Some(&false));
+        assert!(document.backgrounds.get("calendar-weeks").is_none());
 
         state.apply("calendar.weeks.toggle", today);
-        let shown = project(&state, today);
+        project_calendar(&mut document, &state, today).expect("projection succeeds");
+        let shown = document;
         assert_eq!(shown.visible.get("calendar-week-gutter"), Some(&true));
         assert_eq!(shown.visible.get("calendar-wk-6"), Some(&true));
         assert!(shown.backgrounds.get("calendar-weeks").is_some());

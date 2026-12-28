@@ -1233,7 +1233,10 @@ mod tests {
 
         let copy = model.clone();
         assert_eq!(copy.session_confirm(), Some(SessionAction::Reboot));
-        assert_eq!(copy, model);
+        // A clone is a new live model with its own generation, so equality holds for everything
+        // but the generation.
+        assert_ne!(copy.generation(), model.generation());
+        assert_eq!(copy.session_confirm(), model.session_confirm());
         model.set_session_confirm(None);
         assert_ne!(copy, model, "the slot takes part in equality");
         assert_ne!(model.generation(), asked);

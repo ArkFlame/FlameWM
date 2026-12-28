@@ -23,6 +23,8 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "usage-opendesign-on",
     "workspace-osd-on",
     "workspace-wrap-on",
+    "switcher-all-workspaces-on",
+    "taskbar-tasks-all-screens-on",
     "reduce-transparency-on",
     "a11y-high-contrast-on",
     "a11y-reduced-motion-on",
