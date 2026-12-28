@@ -107,6 +107,14 @@ impl LockState {
         }
     }
 
+    /// True once the running attempt has reached its threshold but [`Self::tick`] has not applied it
+    /// yet. The event loop uses it to run a full turn, so Escape can cancel a hung attempt.
+    #[must_use]
+    pub fn still_checking_due(&self, now: Instant) -> bool {
+        self.still_checking_deadline()
+            .is_some_and(|deadline| now >= deadline)
+    }
+
     /// Moves the clock-driven status forward: an attempt that has run past the threshold becomes
     /// [`Status::StillChecking`]. Returns `true` when the status changed, so the caller repaints.
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -400,6 +408,18 @@ mod tests {
         assert_eq!(state.status(), Status::Idle);
         assert_eq!(state.failures, 0, "a cancelled attempt is not a failure");
         assert!(state.accepts_input(at_threshold));
+    }
+
+    #[test]
+    fn still_checking_due_stays_true_until_tick_applies_the_threshold() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        type_text(&mut state, "pw", now);
+        state.begin_authentication(now);
+        assert!(!state.still_checking_due(now + Duration::from_secs(1)));
+        assert!(state.still_checking_due(now + AUTH_STILL_CHECKING));
+        assert!(state.tick(now + AUTH_STILL_CHECKING));
+        assert!(!state.still_checking_due(now + AUTH_STILL_CHECKING));
     }
 
     #[test]

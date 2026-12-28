@@ -222,6 +222,7 @@ fn lock_on(
         obscured_windows: Vec::new(),
         obscured: false,
         saver_deadline: None,
+        auth_deadline: None,
         wakes: WakeBookkeeping::default(),
         last_housekeeping: Instant::now(),
         last_pointer: None,
@@ -261,6 +262,7 @@ fn lock_on(
     lock.frame_pacer.attach(reactor.owned_wake_deadline());
     lock.saver_deadline = Some(reactor.owned_wake_deadline());
     lock.arm_saver_deadline(Instant::now());
+    lock.auth_deadline = Some(reactor.owned_wake_deadline());
     lock.display_retry_at = Some(reactor.owned_wake_deadline());
     watch_control_signals(&mut reactor, control_signals);
     let key_fd = session.borrow().fd();
@@ -431,6 +433,8 @@ struct LockLoop {
     /// One-shot reactor deadline for the next screensaver phase change; set after the
     /// reactor exists. `None` means no phase change is pending.
     saver_deadline: Option<WakeDeadline>,
+    /// Wakes the loop when a running password check reaches `crate::state::AUTH_STILL_CHECKING`, so Escape can cancel it.
+    auth_deadline: Option<WakeDeadline>,
     /// `VisibilityNotify` verdicts `(window, obscured)` from the event callback, drained by the next tick.
     visibility_inbox: Rc<RefCell<Vec<(SurfaceHandle, bool)>>>,
     /// Latest verdict per lock window, pruned to the live window set; see `apply_visibility`.

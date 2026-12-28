@@ -33,7 +33,12 @@ impl LockLoop {
 
     pub(super) fn key(&mut self, key: Key, now: Instant) {
         match key {
-            Key::Enter if self.power.view().confirm.is_some() => {
+            Key::Enter
+                if enter_confirms_power(
+                    self.power.view().confirm.is_some(),
+                    self.state.password().is_empty(),
+                ) =>
+            {
                 self.power_event(PowerEvent::Confirm);
             }
             Key::Function(number) => {
@@ -48,7 +53,13 @@ impl LockLoop {
                 if key == Key::Escape {
                     self.power_event(PowerEvent::Escape);
                 }
+                // Typing belongs to the password: an open power strip is dismissed, so the next Enter
+                // can only submit. A strip left open would otherwise take the unlock Enter.
+                if matches!(key, Key::Char(_)) && self.state.accepts_input(now) {
+                    self.power_event(PowerEvent::Cancel);
+                }
                 if self.state.key(key, now) == Effect::Submit {
+                    self.power_event(PowerEvent::Cancel);
                     self.submit();
                 }
             }
@@ -103,5 +114,25 @@ impl LockLoop {
             let _ = self.outcome_tx.send((attempt, Outcome::Unavailable));
             let _ = self.waker.wake();
         }
+    }
+}
+
+/// Enter confirms an open power strip only while the password field is empty. With text typed, Enter
+/// is the unlock, so a destructive confirm must never take it.
+#[must_use]
+fn enter_confirms_power(confirm_open: bool, password_empty: bool) -> bool {
+    confirm_open && password_empty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_confirms_power_only_on_an_empty_field() {
+        assert!(enter_confirms_power(true, true));
+        assert!(!enter_confirms_power(true, false));
+        assert!(!enter_confirms_power(false, true));
+        assert!(!enter_confirms_power(false, false));
     }
 }

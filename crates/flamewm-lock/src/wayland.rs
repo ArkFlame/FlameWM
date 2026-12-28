@@ -1045,7 +1045,12 @@ impl LockClient {
 
     fn wait_duration(&self, now: Instant) -> Option<Duration> {
         [
-            wait_for(self.outcomes.is_some()),
+            // Only a running check sleeps without a timer: its verdict wakes the loop. A check that is
+            // "Still checking" or cancelled still needs the minute clock.
+            wait_for(
+                self.outcomes.is_some()
+                    && self.state.status() == crate::state::Status::Authenticating,
+            ),
             self.state
                 .still_checking_deadline()
                 .map(|at| at.saturating_duration_since(now)),
@@ -1145,9 +1150,17 @@ impl LockClient {
 
     /// Applies one decoded key: edits the password, submits, or arms a repaint.
     fn apply_key(&mut self, key: crate::state::Key) {
-        use crate::state::Effect;
+        use crate::state::{Effect, Status};
         let now = std::time::Instant::now();
-        match self.state.key(key, now) {
+        let was_checking = self.state.status() == Status::StillChecking;
+        let effect = self.state.key(key, now);
+        if was_checking && self.state.status() != Status::StillChecking {
+            // Escape cancelled the attempt; the reducer drops its verdict whenever it arrives. Stop
+            // listening now, so a worker that never returns cannot hold the minute clock off.
+            self.outcomes = None;
+            self.outcome_wake = None;
+        }
+        match effect {
             Effect::None => {}
             Effect::Edited => self.dirty = true,
             Effect::Submit => {
@@ -1645,6 +1658,32 @@ mod tests {
         );
         assert!(client.outcomes.is_none(), "the stale receiver is dropped");
         assert_eq!(client.state.status(), Status::Idle);
+    }
+
+    #[test]
+    fn escape_cancel_stops_awaiting_the_abandoned_verdict_and_the_clock_keeps_running() {
+        let mut client = client();
+        let _ = running_attempt(&mut client);
+        let (_verdicts, rx) = std::sync::mpsc::channel();
+        client.outcomes = Some(rx);
+        client.outcome_wake = Some(std::os::unix::net::UnixStream::pair().expect("pair").0);
+        let checking = Instant::now() + crate::state::AUTH_STILL_CHECKING;
+        client.state.tick(checking);
+        assert_eq!(client.state.status(), Status::StillChecking);
+        assert!(
+            client.wait_duration(checking).is_some(),
+            "the minute clock must keep ticking while the check is still running"
+        );
+        client.apply_key(Key::Escape);
+        assert_eq!(client.state.status(), Status::Idle);
+        assert!(
+            client.outcomes.is_none() && client.outcome_wake.is_none(),
+            "a cancelled attempt's verdict must not be awaited"
+        );
+        assert!(
+            client.wait_duration(checking).is_some(),
+            "a worker that never returns must not stop the minute clock"
+        );
     }
 
     #[test]

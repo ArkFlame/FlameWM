@@ -54,6 +54,9 @@ impl LockLoop {
         let input_wake = self.wakes.input_is_new(input_wakes);
         self.wakes.commit(input_wakes, reactor_wakes);
         self.last_tick = now;
+        // Before the keys: an Escape that arrives at the threshold cancels the attempt that just
+        // became "Still checking", so the status must move first.
+        self.state.tick(now);
         let handles_before: Vec<_> = self.surfaces.iter().map(|surface| surface.handle).collect();
 
         if let Some((width, height)) = self.pending_root_geometry
@@ -132,6 +135,9 @@ impl LockLoop {
                 }
             }
         }
+        // Every path below (including the unlock return) must leave the reactor deadline consistent
+        // with the authentication state, or a past-due deadline would keep waking the loop.
+        self.arm_auth_deadline();
         if self.pending_root_geometry.is_none() && self.pending_auth_success {
             self.unlocked = true;
         }
@@ -192,6 +198,15 @@ impl LockLoop {
 
     /// Cheap, side-effect-free state that must be handled on the next full turn. A refused DPMS-on
     /// counts only once its retry is due; until then the reactor deadline wakes the loop.
+    /// Points the reactor's still-checking wake at the running attempt's threshold, or clears it when
+    /// no attempt is waiting. Once the threshold has been applied the deadline is `None`, so it never
+    /// stays past due.
+    fn arm_auth_deadline(&self) {
+        if let Some(deadline) = self.auth_deadline.as_ref() {
+            deadline.set(self.state.still_checking_deadline());
+        }
+    }
+
     fn pending_work(&self, now: Instant) -> bool {
         let keys = self.keys.borrow();
         let clicks = self.clicks.borrow();
@@ -200,6 +215,7 @@ impl LockLoop {
             || keys.presses > 0
             || !clicks.is_empty()
             || !control.is_empty()
+            || self.state.still_checking_due(now)
             || self.pending_root_geometry.is_some()
             || self.pending_display_snapshot.is_some()
             || !self.visibility_inbox.borrow().is_empty()
