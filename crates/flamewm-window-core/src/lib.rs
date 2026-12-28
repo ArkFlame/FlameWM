@@ -101,7 +101,7 @@ pub fn fit_into(rect: Rect, area: Rect, min_extent: i32) -> Rect {
 }
 
 /// Snap detection for a pointer on an output whose work area may be reserved by docks.
-/// Zones extend across top, bottom, and right dock bands to the output edge.
+/// Zones extend across top, bottom, left, and right dock bands to the output edge.
 #[must_use]
 pub fn snap_target_in_output(pointer: Point, output: Rect, work_area: Rect) -> SnapTarget {
     snap_target_in_output_with(pointer, output, work_area, EDGE_THRESHOLD)
@@ -119,7 +119,8 @@ pub fn snap_target_in_output_with(
 ) -> SnapTarget {
     let edge = edge_px.max(1);
     let corner = edge.saturating_mul(2);
-    let left = pointer.x >= work_area.x && pointer.x < work_area.x.saturating_add(edge);
+    let left =
+        pointer.x >= work_area.x.min(output.x) && pointer.x < work_area.x.saturating_add(edge);
     let right = pointer.x >= work_area.right().saturating_sub(edge)
         && pointer.x < work_area.right().max(output.right());
     let top =
@@ -332,6 +333,23 @@ mod tests {
             snap_target_in_output(Point::new(640, 32), output, output),
             SnapTarget::None
         );
+    }
+
+    #[test]
+    fn left_dock_band_snaps_like_top_and_bottom_docks() {
+        // 1280x800 output with a 48px left dock: work area is 48,0,1232,800.
+        let output = Rect::new(0, 0, 1280, 800);
+        let work = Rect::new(48, 0, 1232, 800);
+        for (point, target) in [
+            (Point::new(0, 0), SnapTarget::TopLeftQuarter),
+            (Point::new(20, 400), SnapTarget::LeftHalf),
+            (Point::new(0, 799), SnapTarget::BottomLeftQuarter),
+            (Point::new(63, 400), SnapTarget::LeftHalf),
+            (Point::new(64, 400), SnapTarget::None),
+            (Point::new(640, 0), SnapTarget::Maximize),
+        ] {
+            assert_eq!(snap_target_in_output(point, output, work), target);
+        }
     }
 
     #[test]
