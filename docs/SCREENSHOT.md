@@ -13,13 +13,14 @@ locked pure-Rust PNG encoder (`png 0.18.1`).
 | Current monitor | RandR CRTCs + pointer | disconnected outputs excluded |
 | Active window | EWMH `_NET_ACTIVE_WINDOW` + frame parent | visible pixels only |
 | Window under cursor | `QueryPointer` + frame parent | visible pixels only |
-| Drag-region selection | frozen X11 pixmap, XOR outline, Esc cancel | no resizing handles |
+| Drag-region selection | frozen X11 pixmap, XOR outline, Esc cancel, arrow keys nudge (Shift = 10 px), Enter confirm | no resizing handles |
+| Remembered region | `--last-region` stores the last confirmed rectangle with its layout | reused only on an unchanged layout; otherwise pre-filled |
 | Capture delay | bounded, on-demand | 0–30 sec |
 | Cursor in image | XFixes cursor image blending | optional `--cursor` |
 | PNG export | native Rust PNG encoder | no JPEG/WebP export |
 | Save directory | XDG Pictures/Screenshots; unique filename | creates files with mode 0600 |
 | Image clipboard | `CLIPBOARD` `image/png`, `TARGETS`, `INCR` | no KDE clipboard history |
-| Native annotations | pen, line, rectangle, ellipse, arrow, blackout, color, undo | no typed text/OCR/blur |
+| Native annotations | pen, line, rectangle, ellipse, arrow, blackout, pixelate, color, undo | no typed text/OCR/blur; `--full --annotate` on a HiDPI Wayland session is refused, capture a smaller `--region` |
 | Screen recording | optional on-demand `ffmpeg -f x11grab` | H.264 video only; no audio |
 | Global shortcuts | FlameWM shortcut registry and WM dispatch | configurable in Settings |
 | Launcher | XDG desktop entry with capture actions | runs only when invoked |

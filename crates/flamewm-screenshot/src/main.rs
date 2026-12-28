@@ -3,6 +3,7 @@
 
 mod capture;
 mod clipboard;
+mod last_region;
 mod notify;
 mod outputs;
 mod portal;
@@ -64,6 +65,7 @@ struct Options {
     record: Option<u64>,
     fps: u32,
     audio_source: Option<String>,
+    last_region: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -79,6 +81,7 @@ impl Default for Options {
             record: None,
             fps: 30,
             audio_source: None,
+            last_region: false,
         }
     }
 }
@@ -87,6 +90,8 @@ const HELP: &str = "FlameWM Screenshot — lightweight native Rust/X11 capture\n
 Usage: flamewm-screenshot [--region|--full|--screen|--active|--window] [OPTIONS]\n\
   --region         Drag to select a rectangle (default); release captures, Esc or\n\
                    right click cancels\n\
+  --last-region    With --region: reuse the last confirmed rectangle when the layout is\n\
+                   unchanged; otherwise the overlay opens with it pre-filled\n\
   --full           Capture all X11 monitors as one canvas\n\
   --screen         Monitor containing the mouse pointer\n\
   --active         Active window, including FlameWM decorations\n\
@@ -123,6 +128,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--active" => o.mode = Mode::Active,
             "--window" => o.mode = Mode::Window,
             "--copy" | "--clipboard" => o.copy = true,
+            "--last-region" => o.last_region = true,
             "--no-save" => o.save = false,
             "--annotate" => o.annotate = true,
             "--cursor" => o.cursor = true,
@@ -187,9 +193,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if !o.save && !o.copy && o.record.is_none() {
         return Err("--no-save requires --copy".into());
     }
+    if o.last_region && o.mode != Mode::Region {
+        return Err("--last-region applies to --region only".into());
+    }
     if o.record.is_some() {
-        if o.copy || o.annotate || o.cursor {
-            return Err("--record does not support --copy, --cursor or --annotate".into());
+        if o.copy || o.annotate || o.cursor || o.last_region {
+            return Err(
+                "--record does not support --copy, --cursor, --annotate or --last-region".into(),
+            );
         }
         if let Some(path) = &o.output {
             match path.extension().and_then(|s| s.to_str()) {
@@ -365,6 +376,29 @@ fn new_file(
     Ok(())
 }
 
+/// The remembered region, read only when `--last-region` asks for it.
+fn remembered_region(enabled: bool) -> Option<last_region::Stored> {
+    if !enabled {
+        return None;
+    }
+    last_region::load(&last_region::default_path()?)
+}
+
+/// Remembers a confirmed region for `--last-region`. `rect` is in pixels of the frame that `grid`
+/// describes, and the stored rectangle is in root space. A failure is reported and never fatal.
+fn remember_region(rect: Rect, grid: Option<outputs::Grid>, layout: outputs::Grid) {
+    let stored = last_region::Stored {
+        rect: grid.map_or(rect, |g| outputs::px_to_root(g, rect)),
+        layout,
+    };
+    let saved = last_region::default_path()
+        .ok_or_else(|| "no state directory (HOME unset)".to_string())
+        .and_then(|path| last_region::save(&path, stored));
+    if let Err(error) = saved {
+        eprintln!("FlameWM: last region not remembered: {error}");
+    }
+}
+
 /// What a selection resolved to: the rectangle in pixels of the frame that holds it, that frame when
 /// screencopy supplied one, whether the frame is screencopy's, and where the frame sits in root space.
 /// The X11 root frame needs no grid because its pixels are root pixels.
@@ -377,6 +411,7 @@ fn selection(
     cursor: bool,
     backend: &dyn capture::Capture,
     screencopy_unavailable: bool,
+    remembered: Option<last_region::Stored>,
 ) -> Result<Selection, String> {
     let root = conn.setup().roots[screen].root;
     let full = capture::root_bounds(conn, screen);
@@ -426,7 +461,17 @@ fn selection(
                 Some(desktop) => (desktop.image, true, Some(desktop.grid)),
                 None => (backend.capture(full)?, false, None),
             };
-            let Some(rect) = ui::select_region(conn, screen, &full_image)? else {
+            // Remembered rectangles are root space; the frame's pixels are mapped through its grid.
+            let layout = last_region::layout_of(grid, full);
+            let to_px = |root: Rect| grid.map_or(root, |g| outputs::root_to_px(g, root));
+            if let Some(root) = remembered.and_then(|stored| last_region::reusable(stored, layout))
+            {
+                return Ok((to_px(root), Some(full_image), from_screencopy, grid));
+            }
+            let prefill = remembered
+                .and_then(|stored| last_region::prefill(stored, layout))
+                .map(to_px);
+            let Some(rect) = ui::select_region(conn, screen, &full_image, prefill)? else {
                 return Err("cancelled".into());
             };
             Ok((rect, Some(full_image), from_screencopy, grid))
@@ -595,6 +640,14 @@ fn record_video(
     outcome
 }
 
+/// Runs the annotation editor on a screencopy frame. The editor is an X11 client, so this needs
+/// XWayland; the error says so instead of discarding the captured image. `None` means cancelled.
+fn annotate_native(image: Image) -> Result<Option<Image>, String> {
+    let (conn, screen) =
+        x11rb::connect(None).map_err(|e| format!("annotation requires XWayland: {e}"))?;
+    ui::annotate(&conn, screen, image)
+}
+
 /// Encodes, saves, copies and announces one finished capture. Shared by the X11 and Wayland paths.
 fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Result<(), String> {
     let mut saved = None;
@@ -671,8 +724,15 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         delayed = true;
         // The overlay runs on the capture's own connection, so no second connection is opened.
+        let remembered = remembered_region(o.last_region);
         let picked = wayland::capture_desktop_then(o.cursor, |conn, desktop| {
-            selection_wayland::select(conn, &desktop.image, desktop.grid)
+            if let Some(root) =
+                remembered.and_then(|stored| last_region::reusable(stored, desktop.grid))
+            {
+                return Ok(Some(outputs::root_to_px(desktop.grid, root)));
+            }
+            let prefill = remembered.and_then(|stored| last_region::prefill(stored, desktop.grid));
+            selection_wayland::select(conn, &desktop.image, desktop.grid, prefill)
         })?;
         match picked {
             Some((desktop, selected)) => {
@@ -680,14 +740,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     eprintln!("FlameWM: screenshot cancelled");
                     return Ok(());
                 };
+                if o.last_region {
+                    remember_region(rect, Some(desktop.grid), desktop.grid);
+                }
                 // `crop` consumes the full frame and releases its pixels into the cropped image.
                 let captured = desktop.image.crop(rect)?;
-                // The existing annotation editor is an X11 client. Keep it opt-in and report
-                // clearly if XWayland is unavailable rather than discarding the selected image.
                 if o.annotate {
-                    let (conn, screen) = x11rb::connect(None)
-                        .map_err(|e| format!("annotation requires XWayland: {e}"))?;
-                    let Some(captured) = ui::annotate(&conn, screen, captured)? else {
+                    let Some(captured) = annotate_native(captured)? else {
                         return Ok(());
                     };
                     return save_capture(o, rect, captured);
@@ -697,7 +756,7 @@ fn run(args: &[String]) -> Result<(), String> {
             None => screencopy_unavailable = true,
         }
     }
-    if o.record.is_none() && !o.annotate && matches!(o.mode, Mode::Full | Mode::Screen) {
+    if o.record.is_none() && matches!(o.mode, Mode::Full | Mode::Screen) {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
         }
@@ -715,6 +774,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 w: image.width,
                 h: image.height,
             };
+            if o.annotate {
+                let Some(annotated) = annotate_native(image)? else {
+                    return Ok(());
+                };
+                return save_capture(o, rect, annotated);
+            }
             return save_capture(o, rect, image);
         }
     }
@@ -730,6 +795,7 @@ fn run(args: &[String]) -> Result<(), String> {
         o.cursor,
         &backend,
         screencopy_unavailable,
+        remembered_region(o.last_region),
     ) {
         Ok(found) => found,
         Err(e) if e == "cancelled" => {
@@ -738,6 +804,10 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Err(e) => return Err(e),
     };
+    if o.last_region {
+        let root = capture::root_bounds(&conn, screen);
+        remember_region(rect, grid, last_region::layout_of(grid, root));
+    }
     if let Some(duration) = o.record {
         drop(full_image);
         // No --output means the default MP4 name, so an absent output counts as MP4.

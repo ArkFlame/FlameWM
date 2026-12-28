@@ -459,10 +459,9 @@ impl Screencopy {
             .outputs
             .iter()
             .map(|state| {
-                let (w, h) = state.logical.unwrap_or_else(|| {
-                    let (w, h) = state.mode;
-                    (w / state.scale, h / state.scale)
-                });
+                // Unknown logical size: an empty rectangle, skipped by the canvas and the hit tests.
+                let (w, h) =
+                    outputs::logical_size(state.logical, state.mode, state.scale).unwrap_or((0, 0));
                 Output {
                     rect: Rect {
                         x: state.x,
@@ -490,6 +489,16 @@ impl Screencopy {
     /// mode yet.
     fn capture_all(&mut self) -> Result<Option<Captured>, ScreencopyError> {
         let layout = self.layout();
+        // A mode without a logical size (no xdg-output, fractional scale) cannot be placed on the
+        // canvas, and an X11 root read would show hidden windows. Fail rather than guess its size.
+        if layout
+            .iter()
+            .any(|output| output.rect.w == 0 && output.px.0 > 0)
+        {
+            return Err(ScreencopyError::Failed(
+                "xdg-output required for fractional scale".into(),
+            ));
+        }
         let Some(canvas) = outputs::canvas(&layout) else {
             return Ok(None);
         };

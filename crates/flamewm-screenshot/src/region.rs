@@ -9,10 +9,9 @@ use crate::capture::Rect;
 /// Smallest accepted side in pixels; a narrower drag is treated as cancellation.
 pub const MIN_SIDE: u32 = 3;
 
-/// Pixels moved per arrow-key press.
-// shortcut: keyboard nudge is model-only (no key binding in ui.rs yet); revisit when the overlay binds arrow keys.
-#[cfg(test)]
+/// Pixels moved per arrow-key press, and per press with Shift held.
 pub const NUDGE_STEP: i32 = 1;
+pub const NUDGE_STEP_SHIFT: i32 = 10;
 
 /// Clamps `point` inside `bounds`; empty bounds collapse to their origin.
 pub fn clamp_point(point: (i32, i32), bounds: Rect) -> (i32, i32) {
@@ -28,13 +27,9 @@ fn clamp_axis(value: i32, start: i32, len: u32) -> i32 {
     i64::from(value).clamp(first, last.min(i64::from(i32::MAX))) as i32
 }
 
-/// Moves `point` by `(dx, dy)` steps of `NUDGE_STEP`, staying inside `bounds`.
-#[cfg(test)]
+/// Moves `point` by `(dx, dy)` pixels, staying inside `bounds`.
 pub fn nudge(point: (i32, i32), dx: i32, dy: i32, bounds: Rect) -> (i32, i32) {
-    let moved = (
-        point.0.saturating_add(dx.saturating_mul(NUDGE_STEP)),
-        point.1.saturating_add(dy.saturating_mul(NUDGE_STEP)),
-    );
+    let moved = (point.0.saturating_add(dx), point.1.saturating_add(dy));
     clamp_point(moved, bounds)
 }
 
@@ -54,6 +49,11 @@ pub enum SelectionEvent {
     Press((i32, i32)),
     Motion((i32, i32)),
     Release((i32, i32)),
+    /// Keyboard move of the active corner by a pixel delta. Without a drag, the first nudge starts
+    /// a selection at the pointer position.
+    Nudge((i32, i32)),
+    /// Keyboard confirm (Enter). Ignored unless a selection of usable size exists.
+    Confirm,
     Cancel,
     Expose,
 }
@@ -75,6 +75,24 @@ pub struct SelectionState {
 }
 
 impl SelectionState {
+    /// A state whose drag already spans `rect` (corners inclusive), as if the user had dragged it.
+    /// Pre-fills the overlay with a remembered selection; the user can still drag it or confirm it.
+    #[must_use]
+    pub fn prefilled(rect: Rect, bounds: Rect) -> Self {
+        let far_x = rect
+            .x
+            .saturating_add(i32::try_from(rect.w).unwrap_or(i32::MAX))
+            .saturating_sub(1);
+        let far_y = rect
+            .y
+            .saturating_add(i32::try_from(rect.h).unwrap_or(i32::MAX))
+            .saturating_sub(1);
+        Self {
+            anchor: Some(clamp_point((rect.x, rect.y), bounds)),
+            pointer: clamp_point((far_x, far_y), bounds),
+        }
+    }
+
     /// The rectangle currently highlighted, or `None` before a usable press/drag.
     #[must_use]
     pub fn live(&self, bounds: Rect) -> Option<Rect> {
@@ -99,6 +117,24 @@ impl SelectionState {
                 Some(start) => {
                     SelectionStep::Done(confirm(start, clamp_point(point, bounds), bounds))
                 }
+                None => SelectionStep::Ignore,
+            },
+            SelectionEvent::Nudge((dx, dy)) => {
+                if self.anchor.is_none() {
+                    self.pointer = clamp_point(self.pointer, bounds);
+                    self.anchor = Some(self.pointer);
+                }
+                self.pointer = nudge(self.pointer, dx, dy, bounds);
+                SelectionStep::Redraw
+            }
+            SelectionEvent::Confirm => match self.anchor {
+                Some(start) => match confirm(start, self.pointer, bounds) {
+                    Some(rect) => {
+                        self.anchor = None;
+                        SelectionStep::Done(Some(rect))
+                    }
+                    None => SelectionStep::Ignore,
+                },
                 None => SelectionStep::Ignore,
             },
             SelectionEvent::Cancel => {
@@ -278,6 +314,43 @@ mod tests {
         assert_eq!(nudge((10, 10), 1, -1, SCREEN), (11, 9));
         assert_eq!(nudge((99, 49), 5, 5, SCREEN), (99, 49));
         assert_eq!(nudge((0, 0), -1, -1, SCREEN), (0, 0));
+    }
+
+    #[test]
+    fn keyboard_nudge_moves_the_active_corner_and_enter_confirms() {
+        let mut state = SelectionState::default();
+        // The first nudge anchors at the pointer, then moves the active corner.
+        for _ in 0..5 {
+            state.apply(SelectionEvent::Nudge((NUDGE_STEP, 0)), SCREEN);
+        }
+        state.apply(SelectionEvent::Nudge((0, 2 * NUDGE_STEP)), SCREEN);
+        let live = state.live(SCREEN).expect("selection after nudges");
+        assert_eq!((live.x, live.y, live.w, live.h), (0, 0, 6, 3));
+        assert_eq!(
+            state.apply(SelectionEvent::Confirm, SCREEN),
+            SelectionStep::Done(Some(live))
+        );
+        // Confirm ended the selection: a second Enter has nothing to confirm.
+        assert_eq!(
+            state.apply(SelectionEvent::Confirm, SCREEN),
+            SelectionStep::Ignore
+        );
+    }
+
+    #[test]
+    fn enter_without_a_usable_selection_is_ignored() {
+        let mut state = SelectionState::default();
+        assert_eq!(
+            state.apply(SelectionEvent::Confirm, SCREEN),
+            SelectionStep::Ignore
+        );
+        // A zero nudge anchors a single pixel, below MIN_SIDE: Enter keeps the overlay open.
+        state.apply(SelectionEvent::Nudge((0, 0)), SCREEN);
+        assert_eq!(state.live(SCREEN), None);
+        assert_eq!(
+            state.apply(SelectionEvent::Confirm, SCREEN),
+            SelectionStep::Ignore
+        );
     }
 
     #[test]

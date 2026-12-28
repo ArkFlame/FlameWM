@@ -128,6 +128,7 @@ fn put_image<C: Connection>(
     gc: u32,
     image: &Image,
     dim: bool,
+    at: (i16, i16),
 ) -> Result<()> {
     let root = &conn.setup().roots[screen];
     let visual = root
@@ -183,14 +184,16 @@ fn put_image<C: Connection>(
             little,
             dim,
         )?;
+        let dst_y = i16::try_from(i32::from(at.1) + i32::try_from(start).map_err(err)?)
+            .map_err(|_| "image too tall")?;
         conn.put_image(
             ImageFormat::Z_PIXMAP,
             pixmap,
             gc,
             u16::try_from(image.width).map_err(|_| "image too wide")?,
             rows as u16,
-            0,
-            i16::try_from(start).map_err(|_| "image too tall")?,
+            at.0,
+            dst_y,
             0,
             root.root_depth,
             &buffer[..bytes],
@@ -355,10 +358,10 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
                 .graphics_exposures(0),
         )
         .map_err(err)?;
-        put_image(conn, screen, original, gc, image, false)?;
+        put_image(conn, screen, original, gc, image, false, (0, 0))?;
         if dim {
             // `backdrop` is always the dim frame; `original` always keeps the bright frame.
-            put_image(conn, screen, backdrop, gc, image, true)?;
+            put_image(conn, screen, backdrop, gc, image, true, (0, 0))?;
         }
         conn.copy_area(backdrop, work, gc, 0, 0, 0, 0, width, height)
             .map_err(err)?;
@@ -805,6 +808,25 @@ fn draw_selection_hint<C: Connection>(conn: &C, o: &Overlay<'_, C>, pens: &Pens)
     conn.flush().map_err(err)
 }
 
+/// Region-overlay meaning of a key press: Esc cancels, arrows nudge the active corner by one pixel
+/// (ten with Shift), Enter and keypad Enter confirm. `None` for every other key.
+fn region_key(keysym: u32, shift: bool) -> Option<region::SelectionEvent> {
+    let step = if shift {
+        region::NUDGE_STEP_SHIFT
+    } else {
+        region::NUDGE_STEP
+    };
+    Some(match keysym {
+        0xff1b => region::SelectionEvent::Cancel,
+        0xff51 => region::SelectionEvent::Nudge((-step, 0)),
+        0xff52 => region::SelectionEvent::Nudge((0, -step)),
+        0xff53 => region::SelectionEvent::Nudge((step, 0)),
+        0xff54 => region::SelectionEvent::Nudge((0, step)),
+        0xff0d | 0xff8d => region::SelectionEvent::Confirm,
+        _ => return None,
+    })
+}
+
 /// Drag-to-select over the frozen frame. The backdrop is shaded; the dragged rectangle shows the
 /// bright frame with a white border and a `W x H` label. Release confirms; Esc or a right click
 /// cancels. `full` is the whole output in its own pixels, and the returned rectangle is in those
@@ -813,6 +835,7 @@ pub fn select_region<C: Connection + EventFd>(
     conn: &C,
     screen: usize,
     full: &Image,
+    prefill: Option<Rect>,
 ) -> Result<Option<Rect>> {
     let root = &conn.setup().roots[screen];
     let (root_w, root_h) = (
@@ -830,7 +853,14 @@ pub fn select_region<C: Connection + EventFd>(
         w: u32::from(o.width),
         h: u32::from(o.height),
     };
-    let mut state = region::SelectionState::default();
+    // `prefill` is in the frame's pixels, like the result; the overlay works in its own size.
+    let mut state = match prefill {
+        Some(rect) => region::SelectionState::prefilled(
+            region::scale_rect(rect, (full.width, full.height), (bounds.w, bounds.h)),
+            bounds,
+        ),
+        None => region::SelectionState::default(),
+    };
     let mut shown_selection: Option<Rect> = None;
     let mut dirty = true;
     let mut exposed = true;
@@ -862,8 +892,14 @@ pub fn select_region<C: Connection + EventFd>(
                 region::SelectionEvent::Release((i32::from(e.event_x), i32::from(e.event_y))),
                 bounds,
             ),
-            Event::KeyPress(e) if sym(conn, e.detail) == 0xff1b => {
-                state.apply(region::SelectionEvent::Cancel, bounds)
+            Event::KeyPress(e) => {
+                match region_key(sym(conn, e.detail), u16::from(e.state) & 0x1 != 0) {
+                    Some(key) => {
+                        started |= matches!(key, region::SelectionEvent::Nudge(_));
+                        state.apply(key, bounds)
+                    }
+                    None => region::SelectionStep::Ignore,
+                }
             }
             Event::Expose(e) if e.window == o.win && e.count == 0 => {
                 exposed = true;
@@ -917,6 +953,7 @@ enum Tool {
     Ellipse,
     Arrow,
     Blackout,
+    Pixelate,
 }
 #[derive(Clone)]
 struct Stroke {
@@ -957,7 +994,7 @@ fn bound_freehand(points: &mut Vec<Point>) {
     *points = kept;
 }
 
-fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
+fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
     let Some(first) = s.points.first() else {
         return Ok(());
     };
@@ -1023,6 +1060,7 @@ fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
                 .map_err(err)?;
             }
         }
+        Tool::Pixelate => pixelate(conn, screen, dst, gc, s)?,
         Tool::Ellipse => {
             let cx = f64::midpoint(f64::from(first.x), f64::from(last.x));
             let cy = f64::midpoint(f64::from(first.y), f64::from(last.y));
@@ -1048,6 +1086,150 @@ fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
     Ok(())
 }
 
+/// Pixelate block edge, in pixels.
+const PIXEL_BLOCK: usize = 12;
+/// Rows above this y are the instruction strip, which is never edited or pixelated.
+const STRIP_H: i32 = 36;
+
+/// Bounding box of a stroke's points. `Rect::from_points` includes both extreme points.
+fn pixel_box(points: &[Point]) -> Option<Rect> {
+    let first = points.first()?;
+    let (mut x0, mut y0) = (i32::from(first.x), i32::from(first.y));
+    let (mut x1, mut y1) = (x0, y0);
+    for p in points {
+        x0 = x0.min(i32::from(p.x));
+        y0 = y0.min(i32::from(p.y));
+        x1 = x1.max(i32::from(p.x));
+        y1 = y1.max(i32::from(p.y));
+    }
+    Some(Rect::from_points(x0, y0, x1, y1))
+}
+
+/// Replaces each `block` x `block` cell of an RGBA buffer with its mean. Cells at the right and
+/// bottom edges average the pixels they contain.
+fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
+    if block == 0 || rgba.len() < width * height * 4 {
+        return;
+    }
+    for by in (0..height).step_by(block) {
+        let ey = (by + block).min(height);
+        for bx in (0..width).step_by(block) {
+            let ex = (bx + block).min(width);
+            let mut sum = [0u64; 4];
+            for y in by..ey {
+                for x in bx..ex {
+                    let i = (y * width + x) * 4;
+                    for (total, channel) in sum.iter_mut().zip(&rgba[i..i + 4]) {
+                        *total += u64::from(*channel);
+                    }
+                }
+            }
+            let count = ((ex - bx) * (ey - by)) as u64;
+            let mean = sum.map(|total| (total / count) as u8);
+            for y in by..ey {
+                for x in bx..ex {
+                    let i = (y * width + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&mean);
+                }
+            }
+        }
+    }
+}
+
+/// Reads the stroke's box from `dst`, block-averages it and writes it back. Reading from `dst`
+/// itself keeps stacked pixelation and undo replay consistent with the strokes before it.
+fn pixelate<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
+    let Some(area) = pixel_box(&s.points) else {
+        return Ok(());
+    };
+    let extent = conn.get_geometry(dst).map_err(err)?.reply().map_err(err)?;
+    let (width, height) = (i32::from(extent.width), i32::from(extent.height));
+    // Clip to the drawable and below the strip, so every read stays inside the pixmap.
+    let x0 = area.x.max(0).min(width);
+    let y0 = area.y.max(STRIP_H).min(height);
+    let x1 = (area.x + i32::try_from(area.w).map_err(err)?)
+        .max(0)
+        .min(width);
+    let y1 = (area.y + i32::try_from(area.h).map_err(err)?)
+        .max(STRIP_H)
+        .min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(());
+    }
+    let (at_x, at_y) = (
+        i16::try_from(x0).map_err(err)?,
+        i16::try_from(y0).map_err(err)?,
+    );
+    let (box_w, box_h) = (
+        u16::try_from(x1 - x0).map_err(err)?,
+        u16::try_from(y1 - y0).map_err(err)?,
+    );
+    let pixels = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            dst,
+            at_x,
+            at_y,
+            box_w,
+            box_h,
+            u32::MAX,
+        )
+        .map_err(err)?
+        .reply()
+        .map_err(err)?;
+    let mut block = decode_ximage_owned(
+        conn,
+        screen,
+        pixels.depth,
+        u32::from(box_w),
+        u32::from(box_h),
+        pixels.data,
+    )?;
+    block_average(
+        &mut block.rgba,
+        usize::from(box_w),
+        usize::from(box_h),
+        PIXEL_BLOCK,
+    );
+    put_image(conn, screen, dst, gc, &block, false, (at_x, at_y))
+}
+
+/// Live preview of the stroke being dragged. A pixelate stroke previews as its outline, because
+/// the window shows the editor's own pixels and those are not a source to read back.
+fn draw_preview<C: Connection>(
+    conn: &C,
+    screen: usize,
+    win: u32,
+    gc: u32,
+    s: &Stroke,
+) -> Result<()> {
+    if s.tool != Tool::Pixelate {
+        return draw(conn, screen, win, gc, s);
+    }
+    let Some(area) = pixel_box(&s.points) else {
+        return Ok(());
+    };
+    conn.change_gc(
+        gc,
+        &ChangeGCAux::new().foreground(0x00ff_ffff).line_width(1),
+    )
+    .map_err(err)?;
+    if let Some((x, y, width, height)) = request_geometry(area) {
+        conn.poly_rectangle(
+            win,
+            gc,
+            &[Rectangle {
+                x,
+                y,
+                width,
+                height,
+            }],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
 fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u32) -> Result<()> {
     conn.change_gc(
         gc,
@@ -1068,7 +1250,7 @@ fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u3
     conn.change_gc(gc, &ChangeGCAux::new().foreground(0x00ff_ffff))
         .map_err(err)?;
     let text = format!(
-        "FlameWM   P pen  L line  R rect  E oval  A arrow  X redact  C color  U undo  Enter save  Esc cancel  [{tool:?}]"
+        "FlameWM   P pen  L line  R rect  E oval  A arrow  X redact  B pixelate  C color  U undo  Enter save  Esc cancel  [{tool:?}]"
     );
     let bytes = text.as_bytes();
     conn.image_text8(window, gc, 8, 21, &bytes[..bytes.len().min(254)])
@@ -1128,6 +1310,19 @@ pub fn annotate<C: Connection + EventFd>(
     screen: usize,
     image: Image,
 ) -> Result<Option<Image>> {
+    // The editor shows the image at native size, so the window must fit the root. A larger image
+    // would put its right and bottom edges off screen, where they could be neither seen nor drawn on.
+    let root = &conn.setup().roots[screen];
+    let (root_w, root_h) = (
+        u32::from(root.width_in_pixels),
+        u32::from(root.height_in_pixels),
+    );
+    if image.width > root_w || image.height > root_h {
+        return Err(format!(
+            "annotation needs the {}x{} capture to fit the {root_w}x{root_h} X11 root; capture a smaller area with --region",
+            image.width, image.height
+        ));
+    }
     let mut o = Overlay::new(conn, screen, &image, true, false)?;
     drop(image);
     let mut strokes: Vec<Stroke> = Vec::new();
@@ -1176,13 +1371,14 @@ pub fn annotate<C: Connection + EventFd>(
                     0x65 => tool = Tool::Ellipse,
                     0x61 => tool = Tool::Arrow,
                     0x78 => tool = Tool::Blackout,
+                    0x62 => tool = Tool::Pixelate,
                     0x63 => color_index = (color_index + 1) % colors.len(),
                     0x75 | 0xff08 => {
                         strokes.pop();
                         conn.copy_area(o.original, o.work, o.gc, 0, 0, 0, 0, o.width, o.height)
                             .map_err(err)?;
                         for s in &strokes {
-                            draw(conn, o.work, o.gc, s)?;
+                            draw(conn, screen, o.work, o.gc, s)?;
                         }
                         full = true;
                     }
@@ -1208,7 +1404,7 @@ pub fn annotate<C: Connection + EventFd>(
                     };
                     // Old and new extents of the stroke: both areas must be repainted.
                     add_damage(&mut damage, stroke_bounds(s));
-                    let freehand = matches!(s.tool, Tool::Pen | Tool::Blackout);
+                    let freehand = matches!(s.tool, Tool::Pen | Tool::Blackout | Tool::Pixelate);
                     if freehand || s.points.len() < 2 {
                         let far = s.points.last().is_none_or(|last| freehand_step(*last, p));
                         if !freehand || far {
@@ -1228,7 +1424,7 @@ pub fn annotate<C: Connection + EventFd>(
                         x: e.event_x.max(0),
                         y: e.event_y.max(36),
                     };
-                    if s.tool != Tool::Pen && s.tool != Tool::Blackout {
+                    if !matches!(s.tool, Tool::Pen | Tool::Blackout | Tool::Pixelate) {
                         if s.points.len() < 2 {
                             s.points.push(p);
                         } else {
@@ -1240,14 +1436,14 @@ pub fn annotate<C: Connection + EventFd>(
                     bound_freehand(&mut s.points);
                     // The committed stroke may differ from the last motion drawn on the window.
                     add_damage(&mut damage, stroke_bounds(&s));
-                    draw(conn, o.work, o.gc, &s)?;
+                    draw(conn, screen, o.work, o.gc, &s)?;
                     strokes.push(s);
                     // Bound the undo history. Flattening the oldest stroke into the base first
                     // keeps a later undo from erasing pixels the user still sees: undo replays
                     // from `original`, which now already carries the evicted stroke.
                     while strokes.len() > MAX_UNDO_STROKES {
                         let oldest = strokes.remove(0);
-                        draw(conn, o.original, o.gc, &oldest)?;
+                        draw(conn, screen, o.original, o.gc, &oldest)?;
                     }
                     dirty = true;
                 }
@@ -1265,7 +1461,7 @@ pub fn annotate<C: Connection + EventFd>(
                 o.repaint_rect(r)?;
             }
             if let Some(s) = current.as_ref() {
-                draw(conn, o.win, o.gc, s)?;
+                draw_preview(conn, screen, o.win, o.gc, s)?;
             }
             draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
             dirty = false;

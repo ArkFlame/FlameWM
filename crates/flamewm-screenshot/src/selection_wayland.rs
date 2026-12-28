@@ -40,10 +40,8 @@ struct Output {
 
 impl Output {
     fn rect(&self) -> Rect {
-        let (w, h) = self.logical.unwrap_or((
-            self.mode.0 / self.scale.max(1),
-            self.mode.1 / self.scale.max(1),
-        ));
+        let (w, h) =
+            crate::outputs::logical_size(self.logical, self.mode, self.scale).unwrap_or((0, 0));
         Rect {
             x: self.x,
             y: self.y,
@@ -89,6 +87,8 @@ struct Picker {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     bounds: Option<Rect>,
+    /// Shift is held, from the keyboard's modifier state: arrow keys move ten pixels.
+    shift: bool,
     /// Reused render buffers for the changed area of one output, so motion allocates nothing.
     scratch: Scratch,
 }
@@ -374,7 +374,12 @@ fn render(
 /// Opens fullscreen surfaces after the screenshot has been captured. Returns a crop in the
 /// screenshot's pixel coordinates. Cancellation returns `None`. `conn` is the connection the capture
 /// used, which stays open for the selection: no second connection is opened.
-pub fn select(conn: &Connection, image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
+pub fn select(
+    conn: &Connection,
+    image: &Image,
+    grid: Grid,
+    prefill: Option<Rect>,
+) -> Result<Option<Rect>, String> {
     let (globals, mut queue) = registry_queue_init::<Picker>(conn)
         .map_err(|e| format!("Wayland selection registry: {e}"))?;
     let qh = queue.handle();
@@ -398,8 +403,12 @@ pub fn select(conn: &Connection, image: &Image, grid: Grid) -> Result<Option<Rec
             .map(|g| (g.name, g.version))
             .collect()
     });
+    // `prefill` is in root space, like the picker's own selection: a remembered region starts drawn.
     let mut picker = Picker {
         bounds: Some(grid.rect),
+        selection: prefill.map_or_else(SelectionState::default, |rect| {
+            SelectionState::prefilled(rect, grid.rect)
+        }),
         ..Picker::default()
     };
     for (index, (name, version)) in advertised.into_iter().enumerate() {
@@ -565,14 +574,35 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Picker {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Wayland keycodes are Linux evdev codes. KEY_ESC is 1 independently of the layout.
-        if let wl_keyboard::Event::Key {
-            key: 1,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-        {
-            state.input(SelectionEvent::Cancel);
+        // Wayland keycodes are Linux evdev codes, independent of the layout: KEY_ESC is 1, the arrows
+        // are 103 (up), 105 (left), 106 (right), 108 (down); Enter is 28 and keypad Enter is 96.
+        match event {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                // Bit 0 of the modifier mask is Shift in the standard xkb keymaps.
+                state.shift = mods_depressed & 0x1 != 0;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let step = if state.shift {
+                    crate::region::NUDGE_STEP_SHIFT
+                } else {
+                    crate::region::NUDGE_STEP
+                };
+                let selection_event = match key {
+                    1 => SelectionEvent::Cancel,
+                    103 => SelectionEvent::Nudge((0, -step)),
+                    105 => SelectionEvent::Nudge((-step, 0)),
+                    106 => SelectionEvent::Nudge((step, 0)),
+                    108 => SelectionEvent::Nudge((0, step)),
+                    28 | 96 => SelectionEvent::Confirm,
+                    _ => return,
+                };
+                state.input(selection_event);
+            }
+            _ => {}
         }
     }
 }

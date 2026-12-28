@@ -27,6 +27,18 @@ impl Output {
     }
 }
 
+/// The logical size of an output. xdg-output's size is authoritative when the compositor sent one.
+/// Without it, `wl_output.scale` is an integer that rounds a fractional scale up (1.25 reports 2), so
+/// the size cannot be derived from the mode; only scale 1 is exact. `None` means the size is unknown.
+#[must_use]
+pub fn logical_size(
+    logical: Option<(u32, u32)>,
+    mode: (u32, u32),
+    scale: u32,
+) -> Option<(u32, u32)> {
+    logical.or((scale <= 1).then_some(mode))
+}
+
 /// The denser of two pixel densities, each `(pixels, logical units)`, compared by
 /// cross-multiplication. A candidate with no logical units is ignored.
 fn denser(current: (u64, u64), candidate: (u64, u64)) -> (u64, u64) {
@@ -362,6 +374,37 @@ mod tests {
         let outputs = [output(0, 0, 0, 0, 1), output(0, 0, 4, 3, 1)];
         assert_eq!(canvas(&outputs).unwrap().rect, rect(0, 0, 4, 3));
         assert_eq!(canvas(&[output(0, 0, 0, 0, 1)]), None);
+    }
+
+    /// Without xdg-output a 2560x1440 output at scale 2 (1.25 rounded up) has no known logical size.
+    #[test]
+    fn logical_size_is_unknown_for_a_fractional_scale_without_xdg_output() {
+        assert_eq!(logical_size(None, (2560, 1440), 2), None);
+        assert_eq!(logical_size(None, (2560, 1440), 1), Some((2560, 1440)));
+        assert_eq!(logical_size(None, (2560, 1440), 0), Some((2560, 1440)));
+        assert_eq!(
+            logical_size(Some((2048, 1152)), (2560, 1440), 2),
+            Some((2048, 1152))
+        );
+    }
+
+    /// An output with no logical size is empty, so the canvas leaves it out and does not stretch.
+    #[test]
+    fn unsized_output_is_empty_and_leaves_the_canvas_alone() {
+        let unsized_output = Output {
+            rect: rect(0, 0, 0, 0),
+            px: (2560, 1440),
+        };
+        assert!(unsized_output.is_empty());
+        assert_eq!(canvas(&[unsized_output]), None);
+        let known = [
+            unsized_output,
+            Output {
+                rect: rect(2048, 0, 1920, 1080),
+                px: (1920, 1080),
+            },
+        ];
+        assert_eq!(canvas(&known).unwrap().rect, rect(2048, 0, 1920, 1080));
     }
 
     #[test]
