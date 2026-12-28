@@ -204,6 +204,59 @@ pub fn elide_title(
     result
 }
 
+/// Elides a window title to `available_width`, measured with the backend's glyph advances (never a character count).
+/// A path title (`/a/b/c — App`, `~/a/b — App`) keeps its ` — App` suffix whole and loses leading parts first, shown as
+/// `…/last/parts`; a path cut below one part is cut by character from its end. Any other title, or one whose suffix
+/// alone does not fit, takes [`elide_title`]'s end elision. The result never measures wider than `available_width`.
+#[must_use]
+pub fn elide_title_path(
+    title: &str,
+    available_width: i32,
+    mut advance: impl FnMut(char) -> i32,
+) -> String {
+    let capacity = available_width.max(0);
+    if text_width(title, &mut advance) <= capacity {
+        return title.to_owned();
+    }
+    let is_path = title.starts_with('/') || title.starts_with("~/");
+    let (path, suffix) = match title.rfind(" — ") {
+        Some(at) => title.split_at(at),
+        None => (title, ""),
+    };
+    let suffix_width = text_width(suffix, &mut advance);
+    let ellipsis_width = text_width("…", &mut advance);
+    let budget = capacity - suffix_width;
+    if !is_path || suffix_width > capacity || ellipsis_width > budget {
+        return elide_title(title, available_width, advance);
+    }
+    // Whole leading parts first: the longest `/tail` whose `…` form fits the budget.
+    for (at, _) in path.match_indices('/') {
+        let tail = &path[at..];
+        if ellipsis_width + text_width(tail, &mut advance) <= budget {
+            return format!("…{tail}{suffix}");
+        }
+    }
+    // Not even the last part fits: keep as many trailing characters as the budget allows.
+    let mut kept = 0_i32;
+    let mut start = path.len();
+    for (at, ch) in path.char_indices().rev() {
+        let next = advance(ch).max(0);
+        if ellipsis_width + kept + next > budget {
+            break;
+        }
+        kept += next;
+        start = at;
+    }
+    format!("…{}{suffix}", &path[start..])
+}
+
+/// Measured width of `text`, one backend advance per character.
+fn text_width(text: &str, advance: &mut impl FnMut(char) -> i32) -> i32 {
+    text.chars()
+        .map(|ch| advance(ch).max(0))
+        .fold(0_i32, i32::saturating_add)
+}
+
 /// Center-title formula: `desired = (bar_w - title_w) / 2` clamped into
 /// `[left_occupied + pad, right_occupied - pad - title_w]` with sorted bounds.
 #[must_use]
@@ -272,5 +325,89 @@ mod tests {
             assert_eq!(geometry.bounds.height, 31);
         }
         assert_eq!(geometries[2].bounds.x + geometries[2].bounds.width, 400);
+    }
+
+    // Six device units per character; the suffix ` — FlameWM Explorer` is 19 characters (114 units).
+    const PATH: &str = "/data/person/Documents/projects/notes — FlameWM Explorer";
+
+    #[test]
+    fn path_title_that_fits_is_unchanged() {
+        assert_eq!(
+            elide_title_path("/srv — FlameWM Explorer", 400, |_| 6),
+            "/srv — FlameWM Explorer"
+        );
+    }
+
+    #[test]
+    fn path_title_keeps_its_last_parts_and_the_app_name() {
+        // Budget for the path is 210 - 114 = 96 units: `…` (6) + `/projects/notes` (90) fits exactly.
+        assert_eq!(
+            elide_title_path(PATH, 210, |_| 6),
+            "…/projects/notes — FlameWM Explorer"
+        );
+    }
+
+    #[test]
+    fn narrower_bar_drops_more_leading_parts() {
+        // One unit less: `/projects/notes` no longer fits, so only `/notes` is kept.
+        assert_eq!(
+            elide_title_path(PATH, 209, |_| 6),
+            "…/notes — FlameWM Explorer"
+        );
+    }
+
+    #[test]
+    fn wider_bar_keeps_more_leading_parts() {
+        // `/Documents/projects/notes` is 25 characters (150 units); with `…` that is 156 <= 114 + 156.
+        assert_eq!(
+            elide_title_path(PATH, 270, |_| 6),
+            "…/Documents/projects/notes — FlameWM Explorer"
+        );
+    }
+
+    #[test]
+    fn measured_widths_not_character_counts_decide_the_cut() {
+        // `i` and `l` measure 2 units, the rest 6. The suffix is 17 * 6 + 2 * 2 = 106 units, so 130 - 106 = 24
+        // leaves 24 - `…` (6) = 18 units: `tes` (6 + 6 + 6). A fixed 6-unit count would keep only `s`.
+        let advance = |ch: char| if ch == 'i' || ch == 'l' { 2 } else { 6 };
+        let elided = elide_title_path("/a/lilili/notes — FlameWM Explorer", 130, advance);
+        assert_eq!(elided, "…tes — FlameWM Explorer");
+        assert!(text_width(&elided, &mut { advance }) <= 130, "{elided}");
+    }
+
+    #[test]
+    fn elision_never_measures_wider_than_the_bar() {
+        let advance = |ch: char| if ch == 'i' || ch == 'l' { 2 } else { 6 };
+        for available in 0..=320 {
+            for title in [
+                PATH,
+                "/a/lilili/notes — FlameWM Explorer",
+                "~/Documents/x",
+                "plain title",
+            ] {
+                let elided = elide_title_path(title, available, advance);
+                assert!(
+                    text_width(&elided, &mut { advance }) <= available,
+                    "{available}: {elided}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_too_wide_falls_back_to_end_elision() {
+        assert_eq!(
+            elide_title_path(PATH, 60, |_| 6),
+            elide_title(PATH, 60, |_| 6)
+        );
+    }
+
+    #[test]
+    fn non_path_title_keeps_end_elision() {
+        let title = "A very long application window title";
+        assert_eq!(
+            elide_title_path(title, 120, |_| 6),
+            elide_title(title, 120, |_| 6)
+        );
     }
 }

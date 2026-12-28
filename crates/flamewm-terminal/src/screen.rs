@@ -99,6 +99,8 @@ pub struct Screen {
     g1_graphics: bool,
     use_g1: bool,
     pub title: Option<String>,
+    /// Directory the shell reported with OSC 7 (`file://host/path`). The window title prefers it over a `/proc` probe.
+    pub cwd: Option<std::path::PathBuf>,
     replies: Vec<u8>,
     /// Live-grid rows written since the last `take_dirty`; `dirty_all` covers wholesale changes.
     dirty_rows: Vec<bool>,
@@ -195,6 +197,7 @@ impl Screen {
             g1_graphics: false,
             use_g1: false,
             title: None,
+            cwd: None,
             replies: Vec::new(),
             dirty_rows: vec![false; rows],
             dirty_all: true,
@@ -1499,6 +1502,7 @@ impl Perform for Screen {
             ([], b'c') => {
                 let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
                 let title = self.title.take();
+                let cwd = self.cwd.take();
                 let replies = std::mem::take(&mut self.replies);
                 let rep_budget = self.rep_budget;
                 let generation = self.generation;
@@ -1511,6 +1515,7 @@ impl Perform for Screen {
                 self.replies = replies;
                 self.rep_budget = rep_budget;
                 self.title = title;
+                self.cwd = cwd;
                 // The fresh screen starts at zero; keep the counters running so no earlier key can match again.
                 self.generation = generation.wrapping_add(1);
                 // Clearing scrollback renumbers every absolute line, exactly like a capped drop (ED 3 counts
@@ -1541,7 +1546,95 @@ impl Perform for Screen {
                     .take(MAX_TITLE_CHARS)
                     .collect(),
             );
+        } else if code.as_slice() == b"7" && segments.len() > 1 {
+            // Konsole/VTE: the shell announces its directory as a `file://host/path` URI. A malformed URI keeps the last good one.
+            let uri = String::from_utf8_lossy(&segments[1..].join(&b';')).into_owned();
+            if let Some(path) = osc7_path(&uri) {
+                self.cwd = Some(path);
+            }
         }
+    }
+}
+
+/// The directory an OSC 7 `file://host/path` URI names, percent-decoded. `None` for another scheme,
+/// a missing path or a relative one.
+#[must_use]
+pub(crate) fn osc7_path(uri: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix("file://")?;
+    // The host ends at the first slash; an empty host (`file:///path`) is the usual form.
+    let path = &rest[rest.find('/')?..];
+    let bytes = percent_decode(path);
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        bytes,
+    )))
+}
+
+/// Decodes `%XX` escapes; a malformed escape is kept as written.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(|&b| hex(b)),
+                bytes.get(index + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push(high * 16 + low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod osc7_tests {
+    use super::osc7_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_with_empty_host_is_the_directory() {
+        assert_eq!(
+            osc7_path("file:///data/person/src"),
+            Some(PathBuf::from("/data/person/src"))
+        );
+    }
+
+    #[test]
+    fn host_part_is_skipped() {
+        assert_eq!(
+            osc7_path("file://myhost/srv/share"),
+            Some(PathBuf::from("/srv/share"))
+        );
+    }
+
+    #[test]
+    fn percent_escapes_are_decoded() {
+        assert_eq!(
+            osc7_path("file:///data/My%20Docs/a%2Fb"),
+            Some(PathBuf::from("/data/My Docs/a/b"))
+        );
+    }
+
+    #[test]
+    fn malformed_escape_is_kept_as_written() {
+        assert_eq!(
+            osc7_path("file:///data/100%/x%zz"),
+            Some(PathBuf::from("/data/100%/x%zz"))
+        );
+    }
+
+    #[test]
+    fn other_schemes_and_relative_paths_are_rejected() {
+        assert_eq!(osc7_path("https://example.org/a"), None);
+        assert_eq!(osc7_path("file://host"), None);
+        assert_eq!(osc7_path("/data/person"), None);
     }
 }
 

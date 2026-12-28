@@ -122,11 +122,14 @@ impl App {
         let pane = tab.root.pane(tab.focused).or_else(|| tab.root.leaf());
         let program_title = pane.and_then(|pane| pane.session.screen.title.as_deref());
         let foreground = pane.and_then(|pane| pane.session.foreground_process());
+        // The shell's OSC 7 directory is what a `cd` reports; the foreground job's cwd is the fallback when it sent none.
+        let reported = pane.and_then(|pane| pane.session.screen.cwd.as_deref());
+        let dir = reported.or(foreground.as_ref().map(|(dir, _)| dir.as_path()));
         let home = std::env::var_os("HOME").map(PathBuf::from);
         window_title(
             tab.title.as_deref(),
             program_title,
-            foreground.as_ref().map(|(dir, _)| dir.as_path()),
+            dir,
             foreground.as_ref().map(|(_, name)| name.as_str()),
             home.as_deref(),
         )

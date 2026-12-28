@@ -1328,7 +1328,8 @@ pub(super) fn chrome_pixels_into(
     let ink_rgb = titlebar_ink().text.0;
     let px = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0) * scale as f32;
     let drawn = crate::font::with_glyphs(px, |glyph_of| {
-        let visible = chrome::elide_title(title, available, |c| glyph_of(c).advance);
+        // Path titles lose leading parts (`…/last/parts`), measured with this bar's glyph advances.
+        let visible = chrome::elide_title_path(title, available, |c| glyph_of(c).advance);
         let text_width: i32 = visible.chars().map(|c| glyph_of(c).advance).sum();
         let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
         // Baseline places the x-height optically centred in the bar.
@@ -1354,7 +1355,7 @@ pub(super) fn chrome_pixels_into(
     if drawn.is_none() {
         // Bitmap fallback: one device pixel per glyph bit, advances scaled with the bar.
         let adv = device_px(6, scale);
-        let visible_title = chrome::elide_title(title, available, |_| adv);
+        let visible_title = chrome::elide_title_path(title, available, |_| adv);
         let chars: Vec<char> = visible_title.chars().collect();
         let text_width = chars.len() as i32 * adv;
         let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
