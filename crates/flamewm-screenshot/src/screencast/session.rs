@@ -389,6 +389,16 @@ impl SessionTable {
         before - self.sessions.len()
     }
 
+    /// The instant `expire_idle(_, idle)` first ends a session: the oldest `touched` plus `idle`.
+    /// `None` when no session is live. Pure: it reads no clock.
+    pub fn earliest_expiry(&self, idle: Duration) -> Option<Instant> {
+        self.sessions
+            .values()
+            .map(|entry| entry.touched)
+            .min()
+            .and_then(|oldest| oldest.checked_add(idle))
+    }
+
     /// Records activity on a `Started` session (a delivered frame), resetting its idle clock.
     pub fn touch(&mut self, handle: &str, owner: &str) -> Result<(), Refusal> {
         let entry = self.entry_mut(handle, owner)?;
@@ -673,6 +683,31 @@ mod tests {
         assert_eq!(table.phase(&idle, OWNER), None);
         assert_eq!(table.phase(&started, OTHER_OWNER), None);
         assert_eq!(table.live_started().len(), 0);
+    }
+
+    #[test]
+    fn earliest_expiry_is_the_oldest_touch_plus_the_idle_timeout() {
+        let mut table = SessionTable::default();
+        assert_eq!(table.earliest_expiry(IDLE_TIMEOUT), None);
+        let newer = created(&mut table, OWNER, TOKEN);
+        let older = created(&mut table, OTHER_OWNER, [0x46; 16]);
+        let base = Instant::now();
+        table.sessions.get_mut(&newer).unwrap().touched = base + Duration::from_secs(60);
+        table.sessions.get_mut(&older).unwrap().touched = base;
+        assert_eq!(
+            table.earliest_expiry(IDLE_TIMEOUT),
+            Some(base + IDLE_TIMEOUT)
+        );
+        // At that instant only the oldest session ends; the newer one is due later.
+        assert_eq!(table.expire_idle(base + IDLE_TIMEOUT, IDLE_TIMEOUT), 1);
+        assert_eq!(table.phase(&older, OTHER_OWNER), None);
+        assert_eq!(table.phase(&newer, OWNER), Some(Phase::Created));
+        assert_eq!(
+            table.earliest_expiry(IDLE_TIMEOUT),
+            Some(base + Duration::from_secs(60) + IDLE_TIMEOUT)
+        );
+        table.close_all();
+        assert_eq!(table.earliest_expiry(IDLE_TIMEOUT), None);
     }
 
     #[test]

@@ -216,7 +216,7 @@ impl Backend {
             .touch_started_where(now, |handle| streams.consumer_connected(handle));
         let ended = self.table.expire_idle(now, session::IDLE_TIMEOUT);
         self.reconcile();
-        self.arm_expiry(now);
+        self.arm_expiry();
         ended
     }
 
@@ -230,16 +230,12 @@ impl Backend {
         }
     }
 
-    /// Arms the next sweep: `now + IDLE_TIMEOUT` while a session is live, `None` after the last
-    /// one ended. Every surviving session was touched within the last timeout at `now`, so this
-    /// bounds their expiry from above; a later touch is caught by the sweep on the next call.
-    fn arm_expiry(&mut self, now: Instant) {
-        let live = !self.table.is_empty();
-        self.expiry = if live {
-            now.checked_add(session::IDLE_TIMEOUT)
-        } else {
-            None
-        };
+    /// Arms the next sweep at the earliest instant a live session can expire: its oldest touch plus
+    /// `IDLE_TIMEOUT`, or `None` once no session is live. Arming from `now` would let an older idle
+    /// session outlive its timeout by up to a full `IDLE_TIMEOUT`. Touches only move `touched`
+    /// forward, so the armed instant can only be early, never late: an early wake re-arms.
+    fn arm_expiry(&mut self) {
+        self.expiry = self.table.earliest_expiry(session::IDLE_TIMEOUT);
     }
 
     /// Brings the stream set and request map in line with the session table. Every path that
@@ -334,7 +330,7 @@ impl Backend {
             Ok(true) => {
                 // Only a pull, which needs a connected consumer, resets the idle clock.
                 let _ = self.table.touch(session, owner);
-                self.arm_expiry(Instant::now());
+                self.arm_expiry();
             }
             Ok(false) => {}
             Err(FeedError::Revoked(_)) => {
@@ -435,7 +431,7 @@ impl Backend {
             Ok(session) => {
                 self.requests
                     .insert(request, (owner.to_owned(), session.clone()));
-                self.arm_expiry(Instant::now());
+                self.arm_expiry();
                 Answer::Created(session)
             }
             Err(refusal) => refuse("CreateSession", &refusal.to_string()),
@@ -463,7 +459,7 @@ impl Backend {
         match result {
             Ok(()) => {
                 self.requests.insert(request, (owner.to_owned(), session));
-                self.arm_expiry(Instant::now());
+                self.arm_expiry();
                 Answer::Ok
             }
             Err(refusal) => refuse("SelectSources", &refusal.to_string()),
@@ -535,8 +531,8 @@ impl Backend {
             }
         };
         if opened.is_ok() {
-            // The stream is live: the next sweep may end it only after a full idle timeout.
-            self.expiry = Instant::now().checked_add(session::IDLE_TIMEOUT);
+            // The new session was just touched; re-arm from the oldest live touch, not from now.
+            self.arm_expiry();
         }
         opened
     }
