@@ -59,7 +59,7 @@ pub enum GreeterAction {
     Power(SessionAction),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GreeterModel {
     pub users: Vec<UserEntry>,
     pub sessions: Vec<Session>,

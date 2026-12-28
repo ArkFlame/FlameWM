@@ -1,6 +1,7 @@
 //! FlameGreet, the login screen. greetd starts it with no arguments and `GREETD_SOCK` in the
-//! environment. It exits 0 only after greetd accepts the session start; any other exit is a failure
-//! and greetd restarts it under its cap.
+//! environment. It exits 0 only after greetd accepts the session start. Any other exit is a failure:
+//! greetd prints "greeter exited without creating a session" and its main returns, so the daemon
+//! ends. greetd.service has `Restart=always` with a start limit, so systemd restarts greetd.
 //!
 //! The presenter owns one fullscreen window per output, the keyboard and the password buffer. It
 //! paints the lock document (the lock screen's look) with the user and session selectors filled in,
@@ -13,7 +14,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flamewm_api::session::SessionCapabilities;
 use flamewm_dm_ipc as ipc;
@@ -27,7 +30,7 @@ use flamewm_lock::power::{POWER_ORDER, PowerUi};
 use flamewm_lock::present::{Frame, paint_document};
 use flamewm_lock::secret::PasswordBuffer;
 use flamewm_lock::settings::LockSettings;
-use flamewm_lock::state::Status;
+use flamewm_lock::state::{AUTH_STILL_CHECKING, Status};
 use flamewm_lock::view::LockView;
 use flamewm_render_core::RuntimeDocument;
 use flamewm_ui_document::{UiDocumentAccess, UiDocumentView};
@@ -37,6 +40,19 @@ use flamewm_ui_wayland::{
 
 /// Size requested before the compositor makes each window fullscreen on its output.
 const WINDOW_HINT: (u32, u32) = (1280, 720);
+
+/// Longest a greetd login may run before the screen stops waiting for it and accepts input again.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(30);
+/// How often the timer checks a login that is running on its worker thread.
+const LOGIN_POLL: Duration = Duration::from_millis(50);
+
+/// A login running on its worker thread. Its verdict arrives on `result`. `abandoned` means the
+/// screen has stopped waiting for it; the worker still runs until greetd answers.
+struct PendingLogin {
+    result: Receiver<Result<(), ipc::LoginError>>,
+    started: Instant,
+    abandoned: bool,
+}
 
 /// Everything the key, click and paint callbacks share. All run on the window's one thread, so a
 /// `RefCell` is enough: the key and click callbacks borrow it mutably, the paint callback only reads.
@@ -54,6 +70,11 @@ struct Greeter {
     keyboard: Osk,
     /// The held on-screen Backspace, which repeats until its release.
     repeat: Repeat,
+    /// The login in flight, if any. While it runs and is not abandoned, input waits for its verdict.
+    login: Option<PendingLogin>,
+    /// Enter was pressed while an abandoned login still runs. The submit starts once its verdict
+    /// arrives, so the press is not lost; Escape cancels it.
+    submit_queued: bool,
 }
 
 /// Most cached entries kept per map. Each output size adds one background and one document per
@@ -215,8 +236,12 @@ fn handle_click(shared: &RefCell<Greeter>, point: PointerPoint) -> KeyFlow {
     };
     let mut guard = shared.borrow_mut();
     let state = &mut *guard;
+    if login_waiting(state) {
+        return KeyFlow::Continue;
+    }
     if matches!(action, GreeterAction::CycleUser(_)) {
         state.password.clear();
+        state.submit_queued = false;
     }
     state.model.apply(&action);
     KeyFlow::Continue
@@ -249,20 +274,210 @@ fn tick(shared: &RefCell<Greeter>, now: Instant) -> Tick {
     for _ in 0..presses {
         handle_window_key(shared, Key::Backspace);
     }
+    let mut guard = shared.borrow_mut();
+    let state = &mut *guard;
+    let (login_next, login_changed) = advance_login(state, now);
     Tick {
-        next: shared.borrow().repeat.next_at(),
-        changed: presses > 0,
+        next: [state.repeat.next_at(), login_next]
+            .into_iter()
+            .flatten()
+            .min(),
+        changed: presses > 0 || login_changed,
     }
 }
 
-/// Applies one key press. Enter runs the login; success closes the window, a refusal clears the
-/// password so nothing typed is sent twice.
+/// A login is running and the screen is still waiting for it: input must not reach the form.
+fn login_waiting(state: &Greeter) -> bool {
+    state
+        .login
+        .as_ref()
+        .is_some_and(|pending| !pending.abandoned)
+}
+
+/// Stops waiting for the login in flight. Its worker keeps running, and no new login starts until
+/// its verdict arrives, because greetd holds one session under configuration at a time.
+fn abandon_login(state: &mut Greeter) {
+    if let Some(pending) = state.login.as_mut() {
+        pending.abandoned = true;
+    }
+}
+
+/// Retries the session release on a fresh connection when a login worker ends with a protocol
+/// failure, where the stream's own `cancel_session` may not have reached greetd, and on a panic that
+/// unwinds through the worker. Every other failure was already cancelled on the login's stream.
+/// Release builds use `panic = "abort"`, where no unwinding runs, so there startup's
+/// `ipc::release` is what clears a crashed login.
+struct ReleaseOnDrop {
+    socket: PathBuf,
+    armed: bool,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            // Errors are ignored: an unreachable greetd holds nothing this greeter can clear.
+            let _ = ipc::release(&self.socket);
+        }
+    }
+}
+
+/// Starts the greetd login on its own thread, so a stalled greetd cannot freeze the window. The
+/// worker owns a copy of the model and the typed password; the password is wiped when the worker
+/// drops it, whether the login succeeds, is refused, or the thread never starts. A login that fails
+/// with a protocol error is released from greetd before its verdict is sent, so the next attempt
+/// finds greetd clean.
+fn start_login(state: &mut Greeter) {
+    let model = state.model.clone();
+    let password = std::mem::take(&mut state.password);
+    let socket = state.socket.clone();
+    let (sender, result) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("flamegreet-login".to_string())
+        .spawn(move || {
+            let verdict = {
+                let mut release = ReleaseOnDrop {
+                    socket,
+                    armed: true,
+                };
+                let verdict = greeter_login::log_in(&model, &password, &release.socket);
+                // `login` already sent cancel_session on its stream after every refusal, so another
+                // cancel would repeat it. Only a broken or stalled stream may have left greetd's
+                // session configured; that case retries on a fresh connection.
+                release.armed = matches!(verdict, Err(ipc::LoginError::Protocol(_)));
+                verdict
+            };
+            drop(password);
+            // The receiver is gone only if the greeter itself is exiting; nothing is left to tell.
+            let _ = sender.send(verdict);
+        });
+    match spawned {
+        Ok(_) => {
+            state.status = Status::Authenticating;
+            state.login = Some(PendingLogin {
+                result,
+                started: Instant::now(),
+                abandoned: false,
+            });
+        }
+        Err(error) => {
+            eprintln!("FlameGreet: cannot start the login thread: {error}");
+            state.status = Status::Unavailable;
+        }
+    }
+}
+
+/// Settles the login in flight. A verdict is applied at once: success ends the greeter, a refusal
+/// sets the status line and reopens the form. A login that runs past [`AUTH_STILL_CHECKING`] shows
+/// "Still checking" so Escape can stop waiting for it; one past [`LOGIN_DEADLINE`] is abandoned.
+/// Returns when the timer must call again and whether the screen changed.
+fn advance_login(state: &mut Greeter, now: Instant) -> (Option<Instant>, bool) {
+    // Copy the fields out first, so no borrow of `state.login` is alive while the arms below mutate it.
+    let (started, abandoned, verdict) = match state.login.as_ref() {
+        Some(pending) => (
+            pending.started,
+            pending.abandoned,
+            pending.result.try_recv(),
+        ),
+        None => return (None, false),
+    };
+    match verdict {
+        Ok(Ok(())) => {
+            // greetd accepted the session start, so this greeter is done. That holds for a late success
+            // from an abandoned attempt too: greetd has already scheduled the session, and its alarm
+            // kills a greeter that stays up. A timer cannot close the window, so the process exits here
+            // with the status a closed window would give.
+            state.logged_in = true;
+            std::process::exit(0);
+        }
+        Ok(Err(error)) => {
+            state.login = None;
+            eprintln!("FlameGreet: login refused: {error}");
+            let wrong_password = matches!(
+                error,
+                ipc::LoginError::Greetd {
+                    error_type: ipc::ErrorType::AuthError,
+                    ..
+                }
+            );
+            // A late wrong password from an abandoned attempt is dropped, as Escape promises: no
+            // failure is shown. Other refusals still tell the user something is wrong.
+            state.status = match (wrong_password, abandoned) {
+                (true, true) => Status::Idle,
+                (true, false) => Status::Failed,
+                (false, _) => Status::Unavailable,
+            };
+            return start_queued_submit(state, now);
+        }
+        Err(TryRecvError::Disconnected) => {
+            state.login = None;
+            eprintln!("FlameGreet: the login thread ended without a verdict");
+            state.status = Status::Unavailable;
+            return start_queued_submit(state, now);
+        }
+        Err(TryRecvError::Empty) => {}
+    }
+    if abandoned {
+        return (Some(now + LOGIN_POLL), false);
+    }
+    let elapsed = now.saturating_duration_since(started);
+    if elapsed >= LOGIN_DEADLINE {
+        abandon_login(state);
+        eprintln!("FlameGreet: greetd did not answer within the login deadline");
+        state.status = Status::Unavailable;
+        return (Some(now + LOGIN_POLL), true);
+    }
+    let checking = elapsed >= AUTH_STILL_CHECKING;
+    let changed = checking && state.status != Status::StillChecking;
+    if checking {
+        state.status = Status::StillChecking;
+    }
+    (Some(now + LOGIN_POLL), changed)
+}
+
+/// Starts the submit that Enter queued during an abandoned login, now that its verdict has arrived.
+/// Returns what [`advance_login`] returns: a timer call is needed only when a login started.
+fn start_queued_submit(state: &mut Greeter, now: Instant) -> (Option<Instant>, bool) {
+    if !std::mem::take(&mut state.submit_queued) {
+        return (None, true);
+    }
+    start_login(state);
+    (Some(now + LOGIN_POLL), true)
+}
+
+/// Applies one key press. Enter starts the login on its worker; the verdict is applied by the timer.
+/// A refusal clears the password so nothing typed is sent twice.
 fn handle_window_key(shared: &RefCell<Greeter>, key: Key) -> KeyFlow {
     let Some(key) = greeter_key(key) else {
         return KeyFlow::Continue;
     };
     let mut guard = shared.borrow_mut();
     let state = &mut *guard;
+    let login_abandoned = state.login.as_ref().map(|pending| pending.abandoned);
+    if login_abandoned == Some(false) {
+        // Input waits for the login. Escape stops waiting once it is "Still checking".
+        if key == GreeterKey::Escape && state.status == Status::StillChecking {
+            abandon_login(state);
+            state.status = Status::Idle;
+        }
+        return KeyFlow::Continue;
+    }
+    if login_abandoned == Some(true) {
+        // The abandoned login still holds greetd's configuring session, so a new login cannot start
+        // yet. Enter is kept and starts once that verdict arrives; Escape drops the kept submit.
+        if key == GreeterKey::Enter {
+            state.submit_queued = true;
+            state.status = Status::StillChecking;
+            return KeyFlow::Continue;
+        }
+        if key == GreeterKey::Escape {
+            state.submit_queued = false;
+            state.status = Status::Idle;
+        }
+    }
+    if matches!(key, GreeterKey::Up | GreeterKey::Down) {
+        // Changing the user drops a submit queued for the previous one.
+        state.submit_queued = false;
+    }
     if matches!(key, GreeterKey::Char(_) | GreeterKey::Backspace) {
         // Editing the password clears the last refusal.
         state.status = Status::Idle;
@@ -271,25 +486,8 @@ fn handle_window_key(shared: &RefCell<Greeter>, key: Key) -> KeyFlow {
     {
         return KeyFlow::Continue;
     }
-    match greeter_login::log_in(&state.model, &state.password, &state.socket) {
-        Ok(()) => {
-            state.password.clear();
-            state.logged_in = true;
-            KeyFlow::Close
-        }
-        Err(error) => {
-            state.password.clear();
-            eprintln!("FlameGreet: login refused: {error}");
-            state.status = match error {
-                ipc::LoginError::Greetd {
-                    error_type: ipc::ErrorType::AuthError,
-                    ..
-                } => Status::Failed,
-                _ => Status::Unavailable,
-            };
-            KeyFlow::Continue
-        }
-    }
+    start_login(state);
+    KeyFlow::Continue
 }
 
 fn main() -> ExitCode {
@@ -309,6 +507,9 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // A greeter that died mid-login leaves greetd's session under configuration. Nothing is
+    // configuring when a greeter starts, so clearing it here is always safe.
+    let _ = ipc::release(&socket);
     let template = match document::template() {
         Ok(template) => template.into_runtime_document(),
         Err(error) => {
@@ -325,6 +526,8 @@ fn main() -> ExitCode {
         logged_in: false,
         keyboard: Osk::new(),
         repeat: Repeat::default(),
+        login: None,
+        submit_queued: false,
     }));
     let mut painter = Painter {
         template,
@@ -354,9 +557,9 @@ fn main() -> ExitCode {
         on_timer: Some(Box::new(move |now: Instant| tick(&timer_state, now))),
         is_clickable: Some(Box::new(move |point: PointerPoint| {
             let state = hit_state.borrow();
-            document::hit_test(&state.keyboard, point.width, point.height, point.x, point.y)
-                .is_some()
-                || selector_action_at(point).is_some()
+            let keyboard_hit =
+                document::hit_test(&state.keyboard, point.width, point.height, point.x, point.y);
+            keyboard_hit.is_some() || selector_action_at(point).is_some()
         })),
     };
     let result = run_per_output(

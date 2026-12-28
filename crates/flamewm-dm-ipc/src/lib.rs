@@ -21,6 +21,9 @@ pub const MAX_AUTH_ROUNDS: usize = 8;
 const MAX_ERROR_CHARS: usize = 200;
 /// Read and write timeout on the socket, so a stalled greetd cannot freeze the greeter.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Read and write timeout for cleanup: the cancel after a failed login and the release on a fresh
+/// connection. A healthy greetd answers in milliseconds, and a hung one gains nothing from waiting.
+pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -148,18 +151,48 @@ pub fn socket_path_from_env() -> Option<PathBuf> {
 
 /// Connects to greetd with bounded read and write timeouts.
 pub fn connect(path: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_deadline(IO_TIMEOUT)?;
     Ok(stream)
+}
+
+/// A greetd stream whose read and write deadlines can be changed, so cleanup runs on a shorter one.
+pub trait Deadlines {
+    fn set_deadline(&mut self, timeout: Duration) -> io::Result<()>;
+}
+
+impl Deadlines for UnixStream {
+    fn set_deadline(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
 }
 
 /// Runs greetd's login flow: `create_session`, prompt replies, then `start_session`.
 ///
-/// `Ok(())` means greetd accepted `start_session`; the greeter should then exit 0. A refusal or a
-/// responder cancel sends `cancel_session` first, so greetd is clean for a retry. A socket failure
-/// sends nothing more: the connection closing is what ends a pending session.
-pub fn login<S: Read + Write, R: AuthResponder>(
+/// `Ok(())` means greetd accepted `start_session`; the greeter should then exit 0. Every failure
+/// after the `create_session` request is sent, whatever its cause, ends with one best-effort
+/// `cancel_session` on the same stream, sent under [`CLEANUP_TIMEOUT`]. After a `Protocol` error
+/// that stream may be out of step, so the caller may send one more cancel on a fresh connection with
+/// [`release`]. No other cancel is needed for the same login.
+pub fn login<S: Read + Write + Deadlines, R: AuthResponder>(
+    stream: &mut S,
+    username: &str,
+    cmd: &[String],
+    env: &[String],
+    responder: &mut R,
+) -> Result<(), LoginError> {
+    let result = run_login(stream, username, cmd, env, responder);
+    if result.is_err() {
+        // A hung greetd must not hold a retry for a full read timeout.
+        let _ = stream.set_deadline(CLEANUP_TIMEOUT);
+        cancel(stream);
+    }
+    result
+}
+
+/// The login steps without the cancel: [`login`] sends it on any failure.
+fn run_login<S: Read + Write, R: AuthResponder>(
     stream: &mut S,
     username: &str,
     cmd: &[String],
@@ -173,7 +206,7 @@ pub fn login<S: Read + Write, R: AuthResponder>(
             Response::Error {
                 error_type,
                 description,
-            } => return Err(refuse(stream, error_type, &description)),
+            } => return Err(refused(error_type, &description)),
             Response::AuthMessage {
                 auth_message_type,
                 auth_message,
@@ -182,23 +215,16 @@ pub fn login<S: Read + Write, R: AuthResponder>(
                     AuthMessageType::Visible | AuthMessageType::Secret => {
                         match responder.answer(auth_message_type, &auth_message) {
                             Some(text) => Some(text),
-                            None => {
-                                cancel(stream);
-                                return Err(LoginError::Cancelled);
-                            }
+                            None => return Err(LoginError::Cancelled),
                         }
                     }
                     AuthMessageType::Info | AuthMessageType::Error => None,
                 };
                 let request = Request::PostAuthMessageResponse { response: answer };
-                // A failed exchange returns at once, without `cancel_session`: the stream is broken,
-                // greetd drops a pending session when the connection closes, and a second exchange
-                // on the same stream would only wait out another timeout.
                 reply = exchange(stream, &request)?;
             }
         }
     }
-    cancel(stream);
     Err(LoginError::TooManyPrompts)
 }
 
@@ -212,23 +238,15 @@ fn start<S: Read + Write>(
         Response::Error {
             error_type,
             description,
-        } => Err(refuse(stream, error_type, &description)),
-        Response::AuthMessage { .. } => {
-            cancel(stream);
-            Err(LoginError::Protocol(
-                "auth message after start_session".into(),
-            ))
-        }
+        } => Err(refused(error_type, &description)),
+        Response::AuthMessage { .. } => Err(LoginError::Protocol(
+            "auth message after start_session".into(),
+        )),
     }
 }
 
-/// Sends `cancel_session` and returns the greetd error for the caller to show.
-fn refuse(
-    stream: &mut (impl Read + Write),
-    error_type: ErrorType,
-    description: &str,
-) -> LoginError {
-    cancel(stream);
+/// The greetd refusal for the caller to show. [`login`] sends the `cancel_session`.
+fn refused(error_type: ErrorType, description: &str) -> LoginError {
     LoginError::Greetd {
         error_type,
         description: description
@@ -239,9 +257,23 @@ fn refuse(
     }
 }
 
-/// Best effort: greetd also drops a pending session when the connection closes.
+/// Best effort. greetd answers success when nothing is configuring, so a cancel that finds nothing
+/// to cancel is harmless; the reply is discarded.
 fn cancel<S: Read + Write>(stream: &mut S) {
     let _ = exchange(stream, &Request::CancelSession);
+}
+
+/// Sends `cancel_session` on a fresh connection, under [`CLEANUP_TIMEOUT`]. greetd cancels a client's
+/// pending session only when reading or writing that client's connection fails. A clean disconnect
+/// between requests (EOF) cancels nothing. So a login that leaves its session configured keeps it
+/// until someone cancels, and every later `create_session` is refused. The greeter calls this at
+/// startup and after a login whose own stream failed. An error means greetd did not confirm the
+/// cancel, so the caller may ignore it.
+pub fn release(path: &Path) -> io::Result<()> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_deadline(CLEANUP_TIMEOUT)?;
+    write_request(&mut stream, &Request::CancelSession)?;
+    read_response(&mut stream).map(|_| ())
 }
 
 fn exchange<S: Read + Write>(
@@ -287,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_auth_message_and_success() {
+    fn reads_auth_message_and_rejects_unknown_type() {
         let body =
             br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
         let mut frame = (body.len() as u32).to_ne_bytes().to_vec();
@@ -332,6 +364,12 @@ mod tests {
         }
     }
 
+    impl Deadlines for ScriptedStream {
+        fn set_deadline(&mut self, _timeout: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     struct FixedAnswer;
 
     impl AuthResponder for FixedAnswer {
@@ -341,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_failure_after_a_prompt_returns_at_once_without_cancel_session() {
+    fn a_socket_failure_after_a_prompt_still_sends_cancel_session() {
         let body =
             br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
         let mut replies = (body.len() as u32).to_ne_bytes().to_vec();
@@ -360,9 +398,128 @@ mod tests {
             written.contains("post_auth_message_response"),
             "the prompt reply was sent"
         );
+        assert_eq!(
+            written.matches("cancel_session").count(),
+            1,
+            "a failed login cancels greetd's pending session once, even on a broken stream"
+        );
+    }
+
+    #[test]
+    fn a_refused_create_session_sends_cancel_session() {
+        let body = br#"{"type":"error","error_type":"auth_error","description":"denied"}"#;
+        let mut replies = (body.len() as u32).to_ne_bytes().to_vec();
+        replies.extend_from_slice(body);
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        let result = login(&mut stream, "alice", &[], &[], &mut FixedAnswer);
+        assert!(matches!(
+            result,
+            Err(LoginError::Greetd {
+                error_type: ErrorType::AuthError,
+                ..
+            })
+        ));
+        assert_eq!(
+            String::from_utf8_lossy(&stream.written)
+                .matches("cancel_session")
+                .count(),
+            1,
+            "a refused login cancels greetd's pending session exactly once"
+        );
+    }
+
+    #[test]
+    fn a_successful_login_sends_no_cancel_session() {
+        let success = br#"{"type":"success"}"#;
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            replies.extend_from_slice(&(success.len() as u32).to_ne_bytes());
+            replies.extend_from_slice(success);
+        }
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            login(&mut stream, "alice", &[], &[], &mut FixedAnswer),
+            Ok(())
+        );
         assert!(
-            !written.contains("cancel_session"),
-            "a broken stream must not get a second exchange"
+            !String::from_utf8_lossy(&stream.written).contains("cancel_session"),
+            "an accepted session start must not be cancelled"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_prompt_sends_cancel_session_once() {
+        struct Decline;
+        impl AuthResponder for Decline {
+            fn answer(&mut self, _kind: AuthMessageType, _prompt: &str) -> Option<&str> {
+                None
+            }
+        }
+        let body =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
+        let mut replies = (body.len() as u32).to_ne_bytes().to_vec();
+        replies.extend_from_slice(body);
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        let result = login(&mut stream, "alice", &[], &[], &mut Decline);
+        assert_eq!(result, Err(LoginError::Cancelled));
+        assert_eq!(
+            String::from_utf8_lossy(&stream.written)
+                .matches("cancel_session")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_login_runs_its_cleanup_under_the_cleanup_deadline() {
+        let (mut client, mut server) = UnixStream::pair().expect("socket pair");
+        client.set_deadline(IO_TIMEOUT).expect("login deadline");
+        // greetd refuses create_session, then answers the cancel. Both replies are queued before the
+        // login runs, so the test finishes without waiting on a timeout.
+        let refusal = br#"{"type":"error","error_type":"auth_error","description":"denied"}"#;
+        let cancelled = br#"{"type":"success"}"#;
+        for body in [&refusal[..], &cancelled[..]] {
+            server
+                .write_all(&(body.len() as u32).to_ne_bytes())
+                .expect("queue reply length");
+            server.write_all(body).expect("queue reply body");
+        }
+        let result = login(&mut client, "alice", &[], &[], &mut FixedAnswer);
+        assert!(matches!(
+            result,
+            Err(LoginError::Greetd {
+                error_type: ErrorType::AuthError,
+                ..
+            })
+        ));
+        assert_eq!(
+            client.read_timeout().expect("read timeout"),
+            Some(CLEANUP_TIMEOUT),
+            "the cancel is read under the cleanup deadline, not the login deadline"
+        );
+        assert_eq!(
+            client.write_timeout().expect("write timeout"),
+            Some(CLEANUP_TIMEOUT)
+        );
+        // Dropping the client gives greetd's side EOF, so read_to_end returns every request it got.
+        drop(client);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).expect("read requests");
+        assert_eq!(
+            String::from_utf8_lossy(&received)
+                .matches("cancel_session")
+                .count(),
+            1,
+            "the refused login sent its cancel on the same stream"
         );
     }
 
