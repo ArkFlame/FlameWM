@@ -129,7 +129,7 @@ fn negative_monitor_origin_is_normalized_and_pointer_selects_its_output() {
         (right.clone(), Rect::new(0, 200, 2560, 1440), true),
     ];
     let root = Rect::new(0, 0, 4480, 1640);
-    let (outputs, origin_x, origin_y) = normalize_outputs(&raw, root);
+    let (outputs, origin_x, origin_y) = normalize_outputs(&raw, root, 1.0);
 
     assert_eq!((origin_x, origin_y), (-1920, 0));
     assert_eq!(outputs[0].1, Rect::new(0, 0, 1920, 1080));
@@ -152,4 +152,41 @@ fn panel_height_change_updates_output_grid() {
 
     assert_eq!(before, Rect::new(0, 0, 1350, 597));
     assert_eq!(after, Rect::new(0, 0, 1350, 586));
+}
+
+#[test]
+fn uniform_125_second_monitor_with_nonzero_origin_is_device_px_and_pointer_matches() {
+    let left = OutputId::new("left");
+    let right = OutputId::new("right");
+    // Both monitors at 125%: logical geometry, second one starts at logical x 1536.
+    let raw = [
+        (left.clone(), Rect::new(0, 0, 1536, 864), true),
+        (right.clone(), Rect::new(1536, 0, 1536, 864), false),
+    ];
+    let root = Rect::new(0, 0, 3840, 1080);
+    let (outputs, origin_x, origin_y) = normalize_outputs(&raw, root, 1.25);
+
+    assert_eq!((origin_x, origin_y), (0, 0));
+    assert_eq!(outputs[0].1, Rect::new(0, 0, 1920, 1080));
+    assert_eq!(outputs[1].1, Rect::new(1920, 0, 1920, 1080));
+    // A device pixel on the second monitor resolves to that monitor, not to a scaled neighbour.
+    assert_eq!(output_at_in(&outputs, &left, Point::new(2000, 500)), right);
+    assert_eq!(output_at_in(&outputs, &left, Point::new(1919, 500)), left);
+}
+
+#[test]
+fn mixed_scale_second_monitor_uses_unit_device_scale() {
+    let left = OutputId::new("left");
+    let right = OutputId::new("right");
+    // Primary 125% (logical 1536x864), second 100% at logical origin 1536. Device scale is 1.0.
+    let raw = [
+        (left.clone(), Rect::new(0, 0, 1536, 864), true),
+        (right.clone(), Rect::new(1536, 0, 1920, 1080), false),
+    ];
+    let root = Rect::new(0, 0, 3456, 1080);
+    let (outputs, _, _) = normalize_outputs(&raw, root, 1.0);
+
+    assert_eq!(outputs[0].1, Rect::new(0, 0, 1536, 864));
+    assert_eq!(outputs[1].1, Rect::new(1536, 0, 1920, 1080));
+    assert_eq!(output_at_in(&outputs, &left, Point::new(1600, 900)), right);
 }

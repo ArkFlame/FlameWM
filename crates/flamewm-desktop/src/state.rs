@@ -189,6 +189,9 @@ pub(crate) struct DesktopState {
     pub(crate) menu: Option<MenuState>,
     /// Rects of the menus and confirm currently shown (logical px); empty when none is open.
     pub(crate) menu_rects: Vec<Rect>,
+    /// Device scale the current output layout was resolved at. A live scale that differs from it
+    /// re-runs the layout; it is a change detector, not a value read at startup.
+    pub(crate) layout_device_scale: f64,
     /// Popup window hosting the blank desktop menu; `None` only in headless tests.
     pub(crate) menu_popup: Option<super::menu_popup::MenuPopup>,
     pub(crate) wheel_hover: Option<usize>,

@@ -5,6 +5,7 @@
 //! and can be exercised without a running window manager.
 
 pub mod atomic_file;
+pub mod device_space;
 pub mod file_actions;
 pub mod layout;
 pub mod model;
