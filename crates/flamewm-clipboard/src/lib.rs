@@ -499,6 +499,8 @@ impl Requester {
                 refused = true;
                 discard(std::mem::take(&mut data));
             }
+            // The chunk's bytes were copied into `data` or are refused; wipe the transient copy too.
+            discard(chunk);
         }
     }
 
