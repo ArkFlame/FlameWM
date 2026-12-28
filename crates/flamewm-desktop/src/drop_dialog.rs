@@ -690,9 +690,20 @@ fn sync(state: &mut DesktopState) -> Result<(), String> {
     state.drop_dialog.rect = Some(rect);
     let backdrop = popup_backdrop(&state.settings);
     let settings = &state.settings;
+    // `rect` is device px (hit tests and the grid work area); the popup window is placed in logical
+    // px, so convert once here at the device scale read now.
+    let logical = flamewm_desktop_core::device_space::logical_rect(
+        rect,
+        flamewm_ui_x11::device_scale(),
+    );
     if let Some(window) = state.drop_dialog.window.as_mut() {
         window.show(
-            (rect.x, rect.y, rect.width as u32, rect.height as u32),
+            (
+                logical.x,
+                logical.y,
+                logical.width as u32,
+                logical.height as u32,
+            ),
             scale,
             backdrop,
             |document| project(document, &view, settings, size),

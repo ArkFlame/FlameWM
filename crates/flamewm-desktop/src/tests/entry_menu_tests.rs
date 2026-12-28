@@ -275,3 +275,41 @@ fn right_click_keeps_a_selected_group_and_selects_an_unselected_entry_alone() {
     let alone: Vec<&str> = selection.selected().iter().map(String::as_str).collect();
     assert_eq!(alone, ["c.txt"]);
 }
+
+/// The entry menu's rect is logical (`move_resize`, `menu_rects`) while its anchor and work area
+/// are device px. At 125% a device anchor must map to the same logical point, not be scaled twice.
+#[test]
+fn entry_menu_at_125_places_logical_rect_under_device_anchor() {
+    let device = 1.25;
+    let area = Rect::new(0, 0, 1920, 1080);
+    let anchor = Point::new(1500, 600);
+    let plan = crate::menus::plan_entry_menu_at(device, area, anchor, false, false, 100);
+    assert_eq!(plan.rect.x, 1200);
+    assert_eq!(plan.rect.y, 480);
+    assert_eq!(plan.rect.width, plan.logical.width);
+    assert_eq!(plan.rect.height, plan.logical.height);
+    assert!(plan.rect.right() <= 1536 && plan.rect.bottom() <= 864);
+}
+
+/// Second monitor at a nonzero device origin (x 1920), primary at 125%: a right-click at device
+/// x 2400 is logical x 1920 on the second monitor's logical rect (1536..3072), clamped inside it.
+#[test]
+fn entry_menu_on_second_monitor_at_nonzero_origin_stays_on_that_monitor() {
+    let device = 1.25;
+    let second_px = Rect::new(1920, 0, 1920, 1080);
+    let anchor = Point::new(2400, 540);
+    let plan = crate::menus::plan_entry_menu_at(device, second_px, anchor, false, false, 100);
+    let second_logical = Rect::new(1536, 0, 1536, 864);
+    assert_eq!(plan.rect.x, 1920);
+    assert_eq!(plan.rect.y, 432);
+    assert!(second_logical.contains(Point::new(plan.rect.x, plan.rect.y)));
+    assert!(plan.rect.right() <= second_logical.right());
+}
+
+/// Unit scale keeps the device anchor as the logical anchor.
+#[test]
+fn entry_menu_at_unit_scale_keeps_anchor() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let plan = crate::menus::plan_entry_menu_at(1.0, area, Point::new(300, 200), false, false, 100);
+    assert_eq!((plan.rect.x, plan.rect.y), (300, 200));
+}

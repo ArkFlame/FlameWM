@@ -1,5 +1,6 @@
 use super::menu_popup::{MenuPopup, popup_backdrop, with_popup_document};
 use super::*;
+use flamewm_desktop_core::device_space::{logical_point, logical_rect};
 
 pub(crate) fn hide_menus(
     document: &mut impl UiDocumentAccess,
@@ -364,9 +365,10 @@ pub(crate) fn sync_menu(
             // is applied once, by the compositor to the whole window, so it must not size it here.
             let logical = convert_wheel::WHEEL_SIZE as i32;
             let window = scale_menu_px(logical, menu_grid.entry_scale_percent);
-            let placed = clamp_menu_anchor(
+            let placed = menu_placement_logical(
+                flamewm_ui_x11::device_scale(),
                 menu_bounds,
-                Rect::new(menu_anchor.x, menu_anchor.y, window, window),
+                menu_anchor,
                 (window, window),
             );
             let scale = menu_document_scale(
@@ -552,17 +554,49 @@ fn scaled_menu_geometry(
     parts: &[flamewm_ui_core::context_menu::MenuPart],
     percent: u16,
 ) -> (flamewm_api::Size, Rect) {
+    scaled_menu_geometry_at(
+        flamewm_ui_x11::device_scale(),
+        work_area,
+        anchor,
+        parts,
+        percent,
+    )
+}
+
+/// [`scaled_menu_geometry`] at an explicit device scale. `work_area` and `anchor` are device px
+/// (the desktop surface's pointer and grid space); the returned size and placement are logical,
+/// the units `move_resize` and `menu_rects` use.
+fn scaled_menu_geometry_at(
+    device: f64,
+    work_area: Rect,
+    anchor: Point,
+    parts: &[flamewm_ui_core::context_menu::MenuPart],
+    percent: u16,
+) -> (flamewm_api::Size, Rect) {
     let logical = context_menu_size(parts, flamewm_ui_core::context_menu::MIN_ROW_WIDTH);
-    let physical = (
+    let size = (
         scale_menu_px(logical.width, percent),
         scale_menu_px(logical.height, percent),
     );
-    let placed = clamp_menu_anchor(
-        work_area,
-        Rect::new(anchor.x, anchor.y, physical.0, physical.1),
-        physical,
-    );
+    let placed = menu_placement_logical(device, work_area, anchor, size);
     (logical, placed)
+}
+
+/// Logical rect for a `size` logical-px window anchored at a device-px `anchor` and kept inside the
+/// device-px `work_area`. Converting both inputs once here keeps the placement in the logical space
+/// the menus are shown in; mixing device-px anchors with logical sizes offset the menu at scale.
+pub(crate) fn menu_placement_logical(
+    device: f64,
+    work_area: Rect,
+    anchor: Point,
+    size: (i32, i32),
+) -> Rect {
+    let anchor = logical_point(anchor, device);
+    clamp_menu_anchor(
+        logical_rect(work_area, device),
+        Rect::new(anchor.x, anchor.y, size.0, size.1),
+        size,
+    )
 }
 
 /// What one entry-menu open shows, computed without a window: the rows (`entry_context_menu`)
@@ -581,9 +615,33 @@ pub(crate) fn plan_entry_menu(
     convertible: bool,
     percent: u16,
 ) -> EntryMenuPlan {
+    plan_entry_menu_at(
+        flamewm_ui_x11::device_scale(),
+        work_area,
+        anchor,
+        is_trash,
+        convertible,
+        percent,
+    )
+}
+
+/// [`plan_entry_menu`] at an explicit device scale; `work_area` and `anchor` are device px.
+pub(crate) fn plan_entry_menu_at(
+    device: f64,
+    work_area: Rect,
+    anchor: Point,
+    is_trash: bool,
+    convertible: bool,
+    percent: u16,
+) -> EntryMenuPlan {
     let rows = entry_context_menu(is_trash, convertible);
-    let (logical, rect) =
-        scaled_menu_geometry(work_area, anchor, &entry_menu_parts(rows.len()), percent);
+    let (logical, rect) = scaled_menu_geometry_at(
+        device,
+        work_area,
+        anchor,
+        &entry_menu_parts(rows.len()),
+        percent,
+    );
     EntryMenuPlan {
         rows,
         rect,

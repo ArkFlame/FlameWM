@@ -3,6 +3,7 @@
 
 use super::*;
 use flamewm_api::panels::{PanelEdge, PanelsSnapshot};
+use flamewm_desktop_core::device_space::px_rect;
 use std::borrow::Cow;
 
 /// Root geometry comes from the actual X root through the X11 runtime owner.
@@ -62,7 +63,10 @@ pub(super) fn resolve_output_layout(
         .iter()
         .map(|output| (output.id.clone(), output.geometry, output.primary))
         .collect::<Vec<_>>();
-    let (mut geometries, origin_x, origin_y) = normalize_outputs(&raw, surface);
+    // Read live on every layout; the compositor republishes the scale on change and the layout is
+    // rebuilt from the root configure path.
+    let device = flamewm_ui_x11::device_scale();
+    let (mut geometries, origin_x, origin_y) = normalize_outputs(&raw, surface, device);
     let default_output = outputs
         .iter()
         .find(|output| output.primary && geometries.iter().any(|(id, _)| id == &output.id))
@@ -81,9 +85,11 @@ pub(super) fn resolve_output_layout(
             Vec::new()
         }
     };
+    // Panel strips are logical like the outputs they sit on; convert them with the same factor.
     let panels = panels
         .into_iter()
         .map(|(id, rect)| {
+            let rect = px_rect(rect, device);
             (
                 id,
                 Rect::new(
@@ -126,43 +132,17 @@ pub(super) fn grids_for_outputs(
         .collect()
 }
 
-/// Factor from monitor units to surface pixels. A scaled Wayland session reports monitors in
-/// logical units while this XWayland surface spans device pixels; on X11 both already match.
-fn surface_factor(raw: &[(OutputId, Rect, bool)], surface: Rect) -> f64 {
-    let left = raw.iter().map(|(_, rect, _)| rect.x).min().unwrap_or(0);
-    let top = raw.iter().map(|(_, rect, _)| rect.y).min().unwrap_or(0);
-    let right = raw
-        .iter()
-        .map(|(_, rect, _)| rect.right())
-        .max()
-        .unwrap_or(0);
-    let bottom = raw
-        .iter()
-        .map(|(_, rect, _)| rect.bottom())
-        .max()
-        .unwrap_or(0);
-    let x = f64::from(surface.width) / f64::from(right.saturating_sub(left).max(1));
-    let y = f64::from(surface.height) / f64::from(bottom.saturating_sub(top).max(1));
-    if x > 1.01 && (x - y).abs() < 0.01 {
-        x
-    } else {
-        1.0
-    }
-}
-
+/// Monitor geometry is logical; the desktop surface spans device pixels. `device` is the root's
+/// `_FLAMEWM_DEVICE_SCALE` at the time of this layout (1.0 when monitor scales differ). Each output
+/// is converted with the same factor the pointer and menus use, so they stay in one space.
 pub(super) fn normalize_outputs(
     raw: &[(OutputId, Rect, bool)],
     surface: Rect,
+    device: f64,
 ) -> (Vec<(OutputId, Rect)>, i32, i32) {
-    let factor = surface_factor(raw, surface);
-    let px = |value: i32| (f64::from(value) * factor).round() as i32;
     let raw = raw
         .iter()
-        .map(|(id, r, primary)| {
-            let (x, y) = (px(r.x), px(r.y));
-            let rect = Rect::new(x, y, px(r.right()) - x, px(r.bottom()) - y);
-            (id.clone(), rect, *primary)
-        })
+        .map(|(id, r, primary)| (id.clone(), px_rect(*r, device), *primary))
         .collect::<Vec<_>>();
     let origin_x = raw.iter().map(|(_, rect, _)| rect.x).min().unwrap_or(0);
     let origin_y = raw.iter().map(|(_, rect, _)| rect.y).min().unwrap_or(0);

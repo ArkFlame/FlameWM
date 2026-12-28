@@ -1,6 +1,7 @@
 use super::drop_confirm;
 use super::*;
 use flamewm_conversion_core::conversion::Tool;
+use flamewm_desktop_core::device_space::px_rect;
 use flamewm_ui_x11::{DropPayload, UiDragAction, UiDragEvent};
 
 std::thread_local! {
@@ -222,24 +223,30 @@ pub(crate) fn wheel_bounds(state: &DesktopState) -> Option<Rect> {
         .as_ref()
         .filter(|menu| menu.kind == MenuKind::ConvertWheel)?;
     let grid = grid_for_output(state, &menu.output);
-    // Logical px, like every desktop menu window (`menu_rects`, pointer coordinates).
+    let device = flamewm_ui_x11::device_scale();
     let size = scale_menu_px(convert_wheel::WHEEL_SIZE as i32, grid.entry_scale_percent);
-    Some(clamp_menu_anchor(
+    // The window is placed in logical px; pointer actions arrive in device px, so the hit bounds
+    // are returned in device px.
+    let logical = crate::menus::menu_placement_logical(
+        device,
         grid.work_area,
-        Rect::new(menu.anchor.x, menu.anchor.y, size, size),
+        menu.anchor,
         (size, size),
-    ))
+    );
+    Some(px_rect(logical, device))
 }
 
-/// Maps a logical-px point inside the wheel window into the css wheel space the sector and hub
-/// tests use. The document is drawn at device x entry, so one css px is `entry / 100` logical px.
+/// Maps a device-px point (pointer action) inside the wheel window into the css wheel space the
+/// sector and hub tests use. The document is drawn at device x entry, so one css px is
+/// `entry / 100` logical px, which is `entry / 100 * device` device px.
 pub(crate) fn wheel_local(state: &DesktopState, bounds: Rect, x: f32, y: f32) -> (f32, f32) {
     let percent = state.menu.as_ref().map_or(100, |menu| {
         grid_for_output(state, &menu.output).entry_scale_percent
     });
+    let device = flamewm_ui_x11::device_scale() as f32;
     (
-        wheel_css_px(x - bounds.x as f32, percent),
-        wheel_css_px(y - bounds.y as f32, percent),
+        wheel_css_px((x - bounds.x as f32) / device, percent),
+        wheel_css_px((y - bounds.y as f32) / device, percent),
     )
 }
 
