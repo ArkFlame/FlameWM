@@ -12,8 +12,9 @@
 //! sandboxed clients are kept out by the same list as the other output-control globals.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 
 use smithay::output::Output;
 use smithay::reexports::wayland_server::backend::{ClientId, GlobalId, ObjectId};
@@ -50,11 +51,27 @@ impl<H> Default for GammaHolders<H> {
 impl<H: PartialEq> GammaHolders<H> {
     /// Gives `holder` the control of `output`, unless another object already holds that output.
     pub fn claim(&mut self, output: &str, holder: H) -> bool {
-        if self.holders.iter().any(|(name, _)| name.as_str() == output) {
+        if self.output_held(output) {
             return false;
         }
         self.holders.push((output.to_owned(), holder));
         true
+    }
+
+    /// Whether a live control holds `output`. The compositor's built-in Night Light table checks this
+    /// and stays out of the output while it is `true`.
+    pub fn output_held(&self, output: &str) -> bool {
+        self.holders.iter().any(|(name, _)| name.as_str() == output)
+    }
+
+    /// Drops the control held for `output` (the output was unplugged) and returns its holder, so the
+    /// caller can send `failed` to it. Returns `None` when nothing holds the output.
+    pub fn remove_output(&mut self, output: &str) -> Option<H> {
+        let index = self
+            .holders
+            .iter()
+            .position(|(name, _)| name.as_str() == output)?;
+        Some(self.holders.swap_remove(index).1)
     }
 
     /// Whether `holder` currently holds a control.
@@ -117,19 +134,45 @@ where
     )
 }
 
-/// Reads the `set_gamma` payload from `fd`. The read stops one byte past the expected length, so an
-/// oversized file is refused without being read to its end.
+/// Reads the `set_gamma` payload from `fd`.
+///
+/// The table is read on the compositor thread, so only a regular file (plain or memfd) is accepted:
+/// a pipe, socket or device with no writer would block the whole desktop. The data is read with
+/// `pread` from offset 0, as the protocol maps the fd from its start, and never past one byte beyond
+/// the expected length, so an oversized file is refused without being read to its end.
 fn read_ramp(fd: OwnedFd, size: usize) -> Option<GammaRamp> {
     if size == 0 {
         return None;
     }
     let expected = size.checked_mul(6)?;
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .take(expected as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let file = File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = vec![0u8; expected + 1];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match file.read_at(&mut bytes[filled..], filled as u64) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    bytes.truncate(filled);
     ramp_from_bytes(&bytes, size)
+}
+
+/// Output `output` was unplugged. Its live control, if any, is sent `failed` and forgotten: a later
+/// `set_gamma` from that client is ignored, and its destroy finds no holder and does not touch the
+/// vanished output. No baseline is restored, because the output no longer exists.
+pub fn output_removed(state: &mut impl GammaControlHandler, display: &DisplayHandle, output: &str) {
+    let Some(holder) = state.gamma_controls().remove_output(output) else {
+        return;
+    };
+    if let Ok(control) = ZwlrGammaControlV1::from_id(display, holder) {
+        control.failed();
+    }
 }
 
 impl<D> GlobalDispatch<ZwlrGammaControlManagerV1, GammaGlobalData, D> for GammaControlDispatch
@@ -178,7 +221,11 @@ where
                     output: name.clone(),
                 },
             );
-            match state.gamma_ramp_size(&name) {
+            // The protocol advertises `gamma_size` as a u32 and a zero-length ramp is unusable.
+            let size = state
+                .gamma_ramp_size(&name)
+                .filter(|size| (1..=u32::MAX as usize).contains(size));
+            match size {
                 Some(size) if state.gamma_controls().claim(&name, obj.id()) => {
                     obj.gamma_size(size as u32);
                 }
@@ -252,5 +299,18 @@ mod tests {
         assert!(!holders.holds(&1));
         assert_eq!(holders.release(&1), None);
         assert!(holders.claim("DP-1", 3));
+    }
+
+    #[test]
+    fn an_unplugged_output_gives_up_its_holder_once() {
+        let mut holders = GammaHolders::<u32>::default();
+        assert!(holders.claim("DP-1", 1));
+        assert!(holders.output_held("DP-1"));
+        assert_eq!(holders.remove_output("DP-1"), Some(1));
+        assert!(!holders.output_held("DP-1"));
+        assert_eq!(holders.remove_output("DP-1"), None);
+        // The destroy that follows finds nothing to restore.
+        assert_eq!(holders.release(&1), None);
+        assert!(holders.claim("DP-1", 2));
     }
 }
