@@ -9,7 +9,7 @@ use smithay::utils::{Logical, Point};
 
 use flamewm_window_core::desktop_edge::{
     Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_point,
-    drag_edge_ready, far_edge_arrival, grid_target, neighbour_edge_in_layout, output_at,
+    drag_edge_ready_at, far_edge_arrival, grid_target, neighbour_edge_in_layout, output_at,
 };
 
 use super::deadline_timer::DeadlineTimer;
@@ -65,7 +65,9 @@ impl State {
             return None;
         };
         let now = Instant::now();
-        let (pending, ready) = drag_edge_ready(self.desktop_edge.pending, id, side, now);
+        // The pointer keeps the dwell alive only while it stays within the reset distance of where
+        // the dwell began, as KWin does; a position-less step would never reset it.
+        let (pending, ready) = drag_edge_ready_at(self.desktop_edge.pending, id, side, (x, y), now);
         self.desktop_edge.pending = pending;
         let mut arrival = None;
         if ready
@@ -173,4 +175,53 @@ impl State {
 fn desktop_edge_timer_fired(state: &mut State) {
     state.desktop_edge.timer.fired();
     state.desktop_edge_sample();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: WindowId = 42;
+
+    fn dwell() -> Duration {
+        Duration::from_millis(u64::from(DRAG_EDGE_DWELL_MS))
+    }
+
+    #[test]
+    fn pointer_drift_beyond_reset_restarts_the_dwell() {
+        let t0 = Instant::now();
+        let (pending, ready) = drag_edge_ready_at(None, WINDOW, DragEdge::Left, (0, 400), t0);
+        assert!(!ready);
+        // 31 px away when the original dwell would have completed: the dwell starts over here.
+        let drift_at = t0 + dwell();
+        let (pending, ready) =
+            drag_edge_ready_at(pending, WINDOW, DragEdge::Left, (31, 400), drift_at);
+        assert!(!ready);
+        let (pending, ready) = drag_edge_ready_at(
+            pending,
+            WINDOW,
+            DragEdge::Left,
+            (31, 400),
+            drift_at + dwell() - Duration::from_millis(1),
+        );
+        assert!(!ready);
+        let (_, ready) = drag_edge_ready_at(
+            pending,
+            WINDOW,
+            DragEdge::Left,
+            (31, 400),
+            drift_at + dwell(),
+        );
+        assert!(ready);
+    }
+
+    #[test]
+    fn pointer_within_reset_distance_keeps_the_dwell() {
+        let t0 = Instant::now();
+        let (pending, _) = drag_edge_ready_at(None, WINDOW, DragEdge::Left, (0, 400), t0);
+        // Exactly 30 px away is still the same dwell, so it completes on schedule.
+        let (_, ready) =
+            drag_edge_ready_at(pending, WINDOW, DragEdge::Left, (0, 430), t0 + dwell());
+        assert!(ready);
+    }
 }
