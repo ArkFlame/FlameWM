@@ -57,6 +57,13 @@ impl State {
         };
         let location = event.position_transformed(self.output_size);
         let target = self.pointer_target(location);
+        // A touch press follows the pointer press rules (`buttons.rs`): an outside press ends an open
+        // popup chain and closes Start, and an on-demand or exclusive layer takes the keyboard. These run
+        // before the window focus below, so a dismissed menu restores focus and the press then moves it.
+        let press_focus = target.focus.as_ref().map(|(surface, _)| surface);
+        self.popup_grab_on_button(true, press_focus);
+        self.note_shell_dismiss_press(true, press_focus);
+        self.focus_layer_on_press(press_focus);
         self.press_focus_at(target.managed_hit, target.scene_hit);
         handle.down(
             self,
