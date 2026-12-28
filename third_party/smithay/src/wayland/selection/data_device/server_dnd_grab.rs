@@ -44,6 +44,8 @@ pub struct ServerDnDGrab<D: SeatHandler> {
     pending_offers: Vec<wl_data_offer::WlDataOffer>,
     offer_data: Option<Arc<Mutex<ServerDndOfferData>>>,
     seat: Seat<D>,
+    /// Set once the drag has ended, by release or by cancel, so the end runs exactly once.
+    ended: bool,
 }
 
 impl<D: SeatHandler + 'static> fmt::Debug for ServerDnDGrab<D> {
@@ -57,6 +59,7 @@ impl<D: SeatHandler + 'static> fmt::Debug for ServerDnDGrab<D> {
             .field("pending_offers", &self.pending_offers)
             .field("offer_data", &self.offer_data)
             .field("seat", &self.seat)
+            .field("ended", &self.ended)
             .finish()
     }
 }
@@ -77,6 +80,7 @@ impl<D: SeatHandler> ServerDnDGrab<D> {
             pending_offers: Vec::with_capacity(1),
             offer_data: None,
             seat,
+            ended: false,
         }
     }
 
@@ -95,6 +99,7 @@ impl<D: SeatHandler> ServerDnDGrab<D> {
             pending_offers: Vec::with_capacity(1),
             offer_data: None,
             seat,
+            ended: false,
         }
     }
 }
@@ -197,20 +202,27 @@ where
         }
     }
 
-    fn drop(&mut self, data: &mut D) {
-        // the user dropped, proceed to the drop
+    /// Ends the drag once. `released` is true when the user let go, which offers a drop to the target
+    /// if it accepted. Otherwise the drag is cancelled: the target gets `leave`, the source gets
+    /// `cancelled`, and no drop is sent whatever the target accepted.
+    fn end(&mut self, data: &mut D, released: bool) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
         let seat_data = self
             .seat
             .user_data()
             .get::<RefCell<SeatData<D::SelectionUserData>>>()
             .unwrap()
             .borrow_mut();
-        let validated = if let Some(ref data) = self.offer_data {
+        let offered = if let Some(ref data) = self.offer_data {
             let data = data.lock().unwrap();
             data.accepted && (!data.chosen_action.is_empty())
         } else {
             false
         };
+        let validated = released && offered;
         if let Some(ref surface) = self.current_focus {
             for device in seat_data.known_data_devices() {
                 if device.id().same_client_as(&surface.id()) && validated {
@@ -282,7 +294,8 @@ where
         let time = event.time;
 
         if handle.current_pressed().is_empty() {
-            // the user dropped, proceed to the drop
+            // the user dropped, proceed to the drop; the unset that follows is then a no-op
+            self.end(data, true);
             handle.unset_grab(self, data, serial, time, true);
         }
     }
@@ -373,7 +386,9 @@ where
     }
 
     fn unset(&mut self, data: &mut D) {
-        self.drop(data);
+        // Any unset not preceded by a release (lock, grab replacement, touch cancel, vanished origin)
+        // cancels the drag; only `button` and touch `up` offer a drop.
+        self.end(data, false);
     }
 }
 
@@ -406,7 +421,8 @@ where
             return;
         }
 
-        // the user dropped, proceed to the drop
+        // the user dropped, proceed to the drop; the unset that follows is then a no-op
+        self.end(data, true);
         handle.unset_grab(self, data);
     }
 
@@ -442,7 +458,7 @@ where
         handle: &mut crate::input::touch::TouchInnerHandle<'_, D>,
         _seq: Serial,
     ) {
-        // TODO: should we cancel something here?
+        // A touch cancel ends the drag without a drop: the unset below cancels it.
         handle.unset_grab(self, data);
     }
 
@@ -469,7 +485,9 @@ where
     }
 
     fn unset(&mut self, data: &mut D) {
-        self.drop(data);
+        // Any unset not preceded by a release (lock, grab replacement, touch cancel, vanished origin)
+        // cancels the drag; only `button` and touch `up` offer a drop.
+        self.end(data, false);
     }
 }
 
