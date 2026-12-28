@@ -11,8 +11,8 @@ use std::os::fd::RawFd;
 
 use flamewm_api::{FlameError, FlameResult};
 
-use crate::blob::{PublishedState, encode_blob, next_publication};
-use crate::{XSETTINGS_SELECTION, XSettingsInput, XSettingsValue, published_settings};
+use crate::blob::{encode_blob, next_publication, PublishedState};
+use crate::{published_settings, XSettingsInput, XSettingsValue, XSETTINGS_SELECTION};
 
 pub const MANAGER_MESSAGE_ATOM: &str = "MANAGER";
 pub const SETTINGS_PROPERTY_ATOM: &str = "_XSETTINGS_SETTINGS";
@@ -59,6 +59,9 @@ pub trait ManagerPort {
     fn selection_owner(&mut self, selection: &str) -> FlameResult<u32>;
     /// Create the (unmapped) manager window that will own the selection.
     fn create_manager_window(&mut self) -> FlameResult<u32>;
+    /// Destroy a window made by [`Self::create_manager_window`]. Destroying the owner
+    /// window also releases any selection it still holds.
+    fn destroy_manager_window(&mut self, window: u32) -> FlameResult<()>;
     /// Obtain a real server timestamp by generating a property change on `window`.
     fn acquire_timestamp(&mut self, window: u32) -> FlameResult<u32>;
     /// Take ownership of `selection` for `window` at `timestamp`.
@@ -70,7 +73,7 @@ pub trait ManagerPort {
     ) -> FlameResult<()>;
     /// Send the `XSettings` `MANAGER` client message to the root window.
     fn announce_manager(&mut self, timestamp: u32, selection: &str, window: u32)
-    -> FlameResult<()>;
+        -> FlameResult<()>;
     /// Replace the `_XSETTINGS_SETTINGS` property on the manager window.
     fn write_settings(&mut self, window: u32, blob: &[u8]) -> FlameResult<()>;
     /// Return the next pending `SelectionClear` on the manager connection, or
@@ -197,8 +200,12 @@ impl<P: ManagerPort> XSettingsManager<P> {
     }
 }
 
-/// Claim `_XSETTINGS_S0` and publish `desired`. Refuses to run when any other
-/// owner exists; never steals ownership.
+/// Claim `_XSETTINGS_S0` and publish `desired`.
+///
+/// Refuses when an owner is visible at the first check and never replaces a visible owner.
+/// The check and the claim are separate X11 requests, so another client can take the selection
+/// between them; the ownership check after the claim refuses that case. Every failure after the
+/// manager window exists destroys that window, which also releases a selection it already holds.
 pub fn acquire_manager<P: ManagerPort>(
     mut port: P,
     selection: &str,
@@ -210,14 +217,10 @@ pub fn acquire_manager<P: ManagerPort>(
         ));
     }
     let window = port.create_manager_window()?;
-    let timestamp = port.acquire_timestamp(window)?;
-    port.set_selection_owner(selection, window, timestamp)?;
-    if port.selection_owner(selection)? != window {
-        return Err(FlameError::unavailable(
-            "XSettings selection ownership was not granted to FlameWM",
-        ));
+    if let Err(error) = claim_selection(&mut port, selection, window) {
+        discard_manager_window(&mut port, window);
+        return Err(error);
     }
-    port.announce_manager(timestamp, selection, window)?;
     let mut manager = XSettingsManager {
         port,
         window,
@@ -225,14 +228,39 @@ pub fn acquire_manager<P: ManagerPort>(
         ownership: ManagerOwnership::Owned,
         last_input: None,
     };
-    manager.publish(desired)?;
+    if let Err(error) = manager.publish(desired) {
+        discard_manager_window(&mut manager.port, window);
+        return Err(error);
+    }
     Ok(manager)
+}
+
+/// Take the selection for `window` and announce it. Fails when the server does not
+/// grant ownership to `window`.
+fn claim_selection<P: ManagerPort>(port: &mut P, selection: &str, window: u32) -> FlameResult<()> {
+    let timestamp = port.acquire_timestamp(window)?;
+    port.set_selection_owner(selection, window, timestamp)?;
+    if port.selection_owner(selection)? != window {
+        return Err(FlameError::unavailable(
+            "XSettings selection ownership was not granted to FlameWM",
+        ));
+    }
+    port.announce_manager(timestamp, selection, window)
+}
+
+/// Destroy the manager window on a failed acquire. The acquire error is the one the caller
+/// needs, so a failed destroy is dropped here.
+fn discard_manager_window<P: ManagerPort>(port: &mut P, window: u32) {
+    let _ = port.destroy_manager_window(window);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::XSETTINGS_SELECTION;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use flamewm_api::ErrorCode;
 
     const FOREIGN_OWNER: u32 = 0x0900_0001;
@@ -251,8 +279,12 @@ mod tests {
     struct FakePort {
         owner: u32,
         set_owner_grants: bool,
+        /// A rival client takes the selection right after our claim.
+        rival_after_set: bool,
         calls: Vec<Call>,
         pending_clears: Vec<SelectionClear>,
+        /// Windows passed to `destroy_manager_window`, shared so a test can read them after the port moves.
+        destroyed: Rc<RefCell<Vec<u32>>>,
     }
 
     impl FakePort {
@@ -275,10 +307,21 @@ mod tests {
     impl ManagerPort for FakePort {
         fn selection_owner(&mut self, selection: &str) -> FlameResult<u32> {
             assert_eq!(selection, XSETTINGS_SELECTION);
+            let claimed = self
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::SetOwner { .. }));
+            if self.rival_after_set && claimed {
+                return Ok(FOREIGN_OWNER);
+            }
             Ok(self.owner)
         }
         fn create_manager_window(&mut self) -> FlameResult<u32> {
             Ok(WINDOW)
+        }
+        fn destroy_manager_window(&mut self, window: u32) -> FlameResult<()> {
+            self.destroyed.borrow_mut().push(window);
+            Ok(())
         }
         fn acquire_timestamp(&mut self, window: u32) -> FlameResult<u32> {
             assert_eq!(window, WINDOW);
@@ -385,6 +428,34 @@ mod tests {
     }
 
     #[test]
+    fn rival_claim_after_our_set_destroys_our_window() {
+        let destroyed = Rc::new(RefCell::new(Vec::new()));
+        let port = FakePort {
+            set_owner_grants: true,
+            rival_after_set: true,
+            destroyed: Rc::clone(&destroyed),
+            ..Default::default()
+        };
+        let error = acquire_manager(port, XSETTINGS_SELECTION, &settings())
+            .expect_err("rival owner must be detected after our claim");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(*destroyed.borrow(), vec![WINDOW]);
+    }
+
+    #[test]
+    fn successful_claim_keeps_the_manager_window() {
+        let destroyed = Rc::new(RefCell::new(Vec::new()));
+        let port = FakePort {
+            destroyed: Rc::clone(&destroyed),
+            ..FakePort::free()
+        };
+        let manager = acquire_manager(port, XSETTINGS_SELECTION, &settings())
+            .expect("free selection is claimed");
+        assert_eq!(manager.window(), WINDOW);
+        assert!(destroyed.borrow().is_empty());
+    }
+
+    #[test]
     fn publish_writes_only_on_change_and_bumps_serial() {
         let mut manager =
             acquire_manager(FakePort::free(), XSETTINGS_SELECTION, &settings()).expect("claim");
@@ -415,17 +486,13 @@ mod tests {
         assert_eq!(manager.port().calls.len(), calls);
 
         let changed = light_input();
-        assert!(
-            manager
-                .republish(&changed)
-                .expect("changed input publishes")
-        );
+        assert!(manager
+            .republish(&changed)
+            .expect("changed input publishes"));
         assert_eq!(manager.state().serial, serial + 1);
-        assert!(
-            !manager
-                .republish(&changed)
-                .expect("changed input is now current")
-        );
+        assert!(!manager
+            .republish(&changed)
+            .expect("changed input is now current"));
     }
 
     fn claimed() -> XSettingsManager<FakePort> {
@@ -497,11 +564,9 @@ mod tests {
     fn republish_identical_input_writes_nothing() {
         let mut manager = claimed();
         let calls_before = manager.port().calls.len();
-        assert!(
-            !manager
-                .republish(&XSettingsInput::default())
-                .expect("republish")
-        );
+        assert!(!manager
+            .republish(&XSettingsInput::default())
+            .expect("republish"));
         assert_eq!(manager.port().calls.len(), calls_before);
         assert_eq!(manager.state().serial, 1);
     }

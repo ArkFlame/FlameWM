@@ -76,16 +76,62 @@ impl Default for XSettingsInput {
 /// Appearance policy for published `XSettings`.
 ///
 /// Only an explicit `Dark` publishes the dark theme (`Flame-Dark`,
-/// `Gtk/PreferDarkTheme` = 1). `Light` publishes the light theme. `System` has
-/// no OS appearance query on this path, so it is published as `Light`; it is
-/// deliberately not resolved to a real system preference here. A future
-/// resolver must replace this function rather than patch its callers.
+/// `Gtk/PreferDarkTheme` = 1). `Light` publishes the light theme. `System` must
+/// be resolved first with [`resolve_system`]; unresolved, it publishes `Light`.
 #[must_use]
 pub fn published_appearance(mode: AppearanceMode) -> AppearanceMode {
     match mode {
         AppearanceMode::Dark => AppearanceMode::Dark,
         AppearanceMode::Light | AppearanceMode::System => AppearanceMode::Light,
     }
+}
+
+/// The host desktop's colour preference, as read by [`host_scheme_from_kdeglobals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostScheme {
+    Dark,
+    Light,
+    /// No source answered; `System` then resolves to light.
+    Unknown,
+}
+
+/// Concrete mode for `AppearanceMode::System`: the host preference, or light when
+/// it is unknown. The result is `Dark` or `Light`, never `System`.
+#[must_use]
+pub const fn resolve_system(host: HostScheme) -> AppearanceMode {
+    match host {
+        HostScheme::Dark => AppearanceMode::Dark,
+        HostScheme::Light | HostScheme::Unknown => AppearanceMode::Light,
+    }
+}
+
+/// Reads `ColorScheme=` from the `[General]` group of a `kdeglobals` body. A name
+/// containing "dark" (any case) is dark, any other name is light. An absent or
+/// empty key is `Unknown`. Pure: the caller supplies the file contents.
+#[must_use]
+pub fn host_scheme_from_kdeglobals(contents: &str) -> HostScheme {
+    let mut in_general = false;
+    for line in contents.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[') {
+            in_general = section.trim_end_matches(']').trim() == "General";
+            continue;
+        }
+        if !in_general {
+            continue;
+        }
+        let Some(name) = line.strip_prefix("ColorScheme=").map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() {
+            return HostScheme::Unknown;
+        }
+        return if name.to_ascii_lowercase().contains("dark") {
+            HostScheme::Dark
+        } else {
+            HostScheme::Light
+        };
+    }
+    HostScheme::Unknown
 }
 
 #[must_use]
@@ -173,24 +219,22 @@ pub fn build_settings(input: &XSettingsInput) -> XSettingsSnapshot {
     }
 }
 
-/// String table published alongside the integer settings above. `XSettings`
-/// strings (theme names) travel in the settings blob; keep them next to the
-/// builder so producers cannot drift from `build_settings` keys.
+/// The text-valued entries of [`published_settings`]. It is derived from that table, so a
+/// name or value here cannot differ from what is published.
 #[must_use]
 pub fn string_table(input: &XSettingsInput) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("Net/ThemeName".to_owned(), gtk3_theme_for(input).to_owned()),
-        ("Net/IconThemeName".to_owned(), input.icon_theme.clone()),
-        ("Xft/HintStyle".to_owned(), input.hint_style.clone()),
-        ("Xft/RGBA".to_owned(), input.rgba_order.clone()),
-        ("Gtk/FontName".to_owned(), gtk_font_name(input)),
-        ("Xft/CursorTheme".to_owned(), input.cursor_theme.clone()),
-    ])
+    published_settings(input)
+        .into_iter()
+        .filter_map(|(name, value)| match value {
+            XSettingsValue::Text(text) => Some((name, text)),
+            XSettingsValue::Integer(_) => None,
+        })
+        .collect()
 }
 
 /// Full published setting table: the integer/theme keys from `build_settings`
-/// plus the canonical GTK font and cursor keys. `Xft/CursorTheme` from
-/// `string_table` is intentionally not published (not a canonical `XSettings` key).
+/// plus the canonical GTK font and cursor keys. The cursor theme is published
+/// as `Gtk/CursorThemeName`; there is no `Xft/CursorTheme` key.
 #[must_use]
 pub fn published_settings(input: &XSettingsInput) -> BTreeMap<String, XSettingsValue> {
     let mut settings = build_settings(input).settings;
@@ -213,12 +257,12 @@ pub mod blob;
 pub mod manager;
 mod x11;
 
-pub use blob::{PublishedSetting, PublishedState, encode_blob, next_publication};
+pub use blob::{encode_blob, next_publication, PublishedSetting, PublishedState};
 pub use manager::{
-    ManagerOwnership, ManagerPort, SelectionClear, XSettingsManager, acquire_manager,
-    ownership_after_clear,
+    acquire_manager, ownership_after_clear, ManagerOwnership, ManagerPort, SelectionClear,
+    XSettingsManager,
 };
-pub use x11::{X11ManagerPort, X11XSettingsManager, claim_x11_manager};
+pub use x11::{claim_x11_manager, X11ManagerPort, X11XSettingsManager};
 
 #[cfg(test)]
 mod tests {
@@ -382,5 +426,63 @@ mod tests {
             published_settings(&input).get("Xft/DPI"),
             Some(&XSettingsValue::Integer(192 * 1024))
         );
+    }
+
+    #[test]
+    fn system_resolves_to_the_host_scheme_before_publishing() {
+        assert_eq!(resolve_system(HostScheme::Dark), AppearanceMode::Dark);
+        assert_eq!(resolve_system(HostScheme::Light), AppearanceMode::Light);
+        assert_eq!(resolve_system(HostScheme::Unknown), AppearanceMode::Light);
+        let input = XSettingsInput {
+            appearance: resolve_system(HostScheme::Dark),
+            ..XSettingsInput::default()
+        };
+        assert_eq!(theme_name_for(input.appearance), "Flame-Dark");
+        assert_eq!(
+            build_settings(&input).get("Gtk/PreferDarkTheme"),
+            Some(XSettingsValue::Integer(1))
+        );
+    }
+
+    #[test]
+    fn kdeglobals_color_scheme_is_read_from_the_general_group_only() {
+        let general = |scheme: &str| format!("[General]\nColorScheme={scheme}\n");
+        assert_eq!(
+            host_scheme_from_kdeglobals(&general("BreezeDark")),
+            HostScheme::Dark
+        );
+        assert_eq!(
+            host_scheme_from_kdeglobals(&general("BreezeLight")),
+            HostScheme::Light
+        );
+        assert_eq!(
+            host_scheme_from_kdeglobals("[Colors:Window]\nColorScheme=BreezeDark\n"),
+            HostScheme::Unknown
+        );
+        assert_eq!(
+            host_scheme_from_kdeglobals(&general("")),
+            HostScheme::Unknown
+        );
+        assert_eq!(host_scheme_from_kdeglobals(""), HostScheme::Unknown);
+    }
+
+    #[test]
+    fn string_table_is_exactly_the_published_text_entries() {
+        let input = XSettingsInput::default();
+        let published = published_settings(&input);
+        let strings = string_table(&input);
+        for (name, text) in &strings {
+            assert_eq!(
+                published.get(name),
+                Some(&XSettingsValue::Text(text.clone())),
+                "{name} must match the published value"
+            );
+        }
+        let text_count = published
+            .values()
+            .filter(|value| matches!(value, XSettingsValue::Text(_)))
+            .count();
+        assert_eq!(strings.len(), text_count);
+        assert!(!strings.contains_key("Xft/CursorTheme"));
     }
 }

@@ -21,7 +21,8 @@ use flamewm_wm::{
     persisted_cursor_theme, run_with_settings_observer,
 };
 use flamewm_xsettings::{
-    X11XSettingsManager, XSettingsInput, claim_x11_manager, published_settings,
+    HostScheme, X11XSettingsManager, XSettingsInput, claim_x11_manager,
+    host_scheme_from_kdeglobals, published_settings,
 };
 
 pub fn main() {
@@ -312,22 +313,39 @@ impl AppearanceSync {
 /// Map WM settings-snapshot values onto the `XSettings` input. Absent or
 /// unusable values fall back to `XSettingsInput::default()`.
 ///
-/// `appearance: system` is intentionally NOT resolved to light or dark here:
-/// no OS appearance query exists on this path, and the startup path has always
-/// passed `System` through unchanged (publishes the light GTK theme). Live
-/// updates follow the same rule.
+/// `appearance: system` is resolved to the concrete host preference (read-only
+/// `kdeglobals`), so the published theme matches the session plan. Unknown host
+/// preference resolves to light. Startup and live updates both come through here.
 #[must_use]
 pub fn xsettings_input_from_snapshot(snapshot: &SettingsSnapshot) -> XSettingsInput {
     let session_theme = env::var("XCURSOR_THEME").unwrap_or_default();
     let search_path = env::var("XCURSOR_PATH").unwrap_or_default();
     let mut input = xsettings_input_with_cursor_env(snapshot, &session_theme, &search_path);
-    // Installed GTK3 theme for the requested mode; absent themes keep the
-    // Flame-* name so no dark request silently maps to a light theme.
     let inherited: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
+    if input.appearance == AppearanceMode::System {
+        input.appearance = flamewm_xsettings::resolve_system(host_scheme(&inherited));
+    }
+    // Installed GTK3 theme for the requested mode; absent themes keep the
+    // Flame-* name so no dark request silently maps to a light theme.
     input.gtk3_theme = gtk3_theme_name(input.appearance, &inherited).map(str::to_owned);
     input
+}
+
+/// Host colour preference from `[General] ColorScheme=` in `kdeglobals` under the
+/// XDG config dir. Read only: this never opens the file for writing.
+fn host_scheme(inherited: &BTreeMap<String, String>) -> HostScheme {
+    let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
+        inherited.get(key).map(std::ffi::OsString::from)
+    });
+    let Some(config) = xdg.config_dir() else {
+        return HostScheme::Unknown;
+    };
+    flamewm_api::safe_config::read_text(&config.join("kdeglobals")).map_or(
+        HostScheme::Unknown,
+        |text| host_scheme_from_kdeglobals(&text),
+    )
 }
 
 /// Pure core of [`xsettings_input_from_snapshot`]: the published cursor theme is
@@ -727,7 +745,13 @@ mod tests {
             xsettings_input_from_snapshot(&light).appearance,
             AppearanceMode::Light
         );
+        // The snapshot mapping keeps System; resolution to the host preference happens after it.
         assert_eq!(
+            xsettings_input_with_cursor_env(&system, "", "").appearance,
+            AppearanceMode::System
+        );
+        // Host-dependent, so only the outcome is fixed: a concrete mode, never System.
+        assert_ne!(
             xsettings_input_from_snapshot(&system).appearance,
             AppearanceMode::System
         );
@@ -765,13 +789,16 @@ mod tests {
 
     #[test]
     fn published_icon_theme_is_resolved_not_raw() {
+        let text_value = |value: &str| flamewm_xsettings::XSettingsValue::Text(value.to_owned());
         let blank = snapshot_with(&[("iconTheme", text("")), ("appearance", text("light"))]);
-        let published = flamewm_xsettings::string_table(&xsettings_input_from_snapshot(&blank));
-        assert_eq!(published["Net/IconThemeName"], "breeze");
+        let published =
+            flamewm_xsettings::published_settings(&xsettings_input_from_snapshot(&blank));
+        assert_eq!(published["Net/IconThemeName"], text_value("breeze"));
 
         let dark = snapshot_with(&[("iconTheme", text("breeze")), ("appearance", text("dark"))]);
-        let published = flamewm_xsettings::string_table(&xsettings_input_from_snapshot(&dark));
-        assert_eq!(published["Net/IconThemeName"], "breeze-dark");
+        let published =
+            flamewm_xsettings::published_settings(&xsettings_input_from_snapshot(&dark));
+        assert_eq!(published["Net/IconThemeName"], text_value("breeze-dark"));
     }
 
     #[test]

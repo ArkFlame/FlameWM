@@ -10,7 +10,7 @@ pub enum NightLightSchedule {
     SunsetToSunrise,
 }
 
-/// A local time of day, measured in minutes after midnight.
+/// A local time of day, measured in minutes after midnight (`0..MINUTES_PER_DAY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NightLightMinute(u16);
 
@@ -21,11 +21,14 @@ impl NightLightMinute {
     }
 }
 
+/// Minutes in a local day; valid times are `0..MINUTES_PER_DAY`.
+const MINUTES_PER_DAY: u16 = 1440;
+
 impl NightLightSchedule {
     /// Construct a manual schedule, rejecting times outside a local day.
     #[must_use]
     pub const fn manual(start_minute: u16, end_minute: u16) -> Option<Self> {
-        if start_minute < 1440 && end_minute < 1440 {
+        if start_minute < MINUTES_PER_DAY && end_minute < MINUTES_PER_DAY {
             Some(Self::Manual {
                 start: NightLightMinute(start_minute),
                 end: NightLightMinute(end_minute),
@@ -43,7 +46,8 @@ pub struct NightLightTemperature(u16);
 impl NightLightTemperature {
     #[must_use]
     pub const fn new(kelvin: u16) -> Option<Self> {
-        if kelvin >= 1000 && kelvin <= 6500 {
+        // `matches!` rather than `RangeInclusive::contains`: the latter is not `const`.
+        if matches!(kelvin, 1000..=6500) {
             Some(Self(kelvin))
         } else {
             None

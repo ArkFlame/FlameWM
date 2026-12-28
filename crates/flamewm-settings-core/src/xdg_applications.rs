@@ -129,33 +129,30 @@ impl ApplicationSettings {
     }
 
     /// Override an existing autostart entry in the user config directory.
+    ///
+    /// Only FlameWM's own show-in lists change. `Hidden` and `X-GNOME-Autostart-enabled` belong to
+    /// the host desktop (KDE reads the same directory), so they are never written here.
     pub fn set_startup_enabled(&self, id: &str, enabled: bool) -> io::Result<()> {
-        let entry = self
+        let not_found =
+            || io::Error::new(io::ErrorKind::NotFound, "autostart entry not found");
+        // Checked before the lock so an unknown ID creates no lock file.
+        if !self.startup_entries()?.iter().any(|entry| entry.id == id) {
+            return Err(not_found());
+        }
+        let path = self.config_home()?.join("autostart").join(id);
+        let _lock = lock_for_update(&path)?;
+        // Re-resolved under the lock: a concurrent remove_startup may have deleted the user copy after
+        // the check above, and the earlier listing text must not be written back as a resurrected entry.
+        let current = self
             .startup_entries()?
             .into_iter()
             .find(|entry| entry.id == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "autostart entry not found"))?;
-        let path = self.config_home()?.join("autostart").join(id);
-        let _lock = lock_for_update(&path)?;
-        let base = locked_base_text(&path, &entry.text)?;
-        let text = set_value(
-            &base,
-            "Desktop Entry",
-            "Hidden",
-            if enabled { "false" } else { "true" },
-        )
-        .map_err(invalid)?;
-        let text = set_value(
-            &text,
-            "Desktop Entry",
-            "X-GNOME-Autostart-enabled",
-            if enabled { "true" } else { "false" },
-        )
-        .map_err(invalid)?;
+            .ok_or_else(not_found)?;
+        let base = locked_base_text(&path, &current.text)?;
         let text = if enabled {
-            allow_flamewm_autostart(&text).map_err(invalid)?
+            allow_flamewm_autostart(&base).map_err(invalid)?
         } else {
-            text
+            set_flamewm_not_show_in(&base, true).map_err(invalid)?
         };
         atomic_write(&path, &text)
     }
@@ -199,6 +196,10 @@ impl ApplicationSettings {
         {
             return self.set_startup_enabled(id, false);
         }
+        // Held across the delete, the same lock every toggle and add takes; a toggle that already
+        // holds it finishes first, and any later toggle re-resolves under the lock and cannot
+        // write the removed copy back.
+        let _lock = lock_for_update(&user_file)?;
         fs::remove_file(user_file)
     }
 
@@ -1155,20 +1156,29 @@ fn allow_flamewm_autostart(text: &str) -> Result<String, &'static str> {
         let joined = format!("{};{AUTOSTART_DESKTOP_NAME};", only.join(";"));
         text = set_value(&text, "Desktop Entry", "OnlyShowIn", &joined)?;
     }
-    let not = desktop_list(&text, "NotShowIn");
-    if list_names_flamewm(&not) {
-        let kept: Vec<&str> = not
-            .into_iter()
-            .filter(|name| !name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
-            .collect();
-        let joined = if kept.is_empty() {
-            String::new()
-        } else {
-            format!("{};", kept.join(";"))
-        };
-        text = set_value(&text, "Desktop Entry", "NotShowIn", &joined)?;
+    set_flamewm_not_show_in(&text, false)
+}
+
+/// Adds (`excluded = true`) or removes `FlameWM` from `NotShowIn`. Other desktop names keep their
+/// order, and no other key changes. Returns the text unchanged when the list already matches.
+fn set_flamewm_not_show_in(text: &str, excluded: bool) -> Result<String, &'static str> {
+    let not = desktop_list(text, "NotShowIn");
+    if list_names_flamewm(&not) == excluded {
+        return Ok(text.to_owned());
     }
-    Ok(text)
+    let mut names: Vec<&str> = not
+        .into_iter()
+        .filter(|name| !name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
+        .collect();
+    if excluded {
+        names.push(AUTOSTART_DESKTOP_NAME);
+    }
+    let joined = if names.is_empty() {
+        String::new()
+    } else {
+        format!("{};", names.join(";"))
+    };
+    set_value(text, "Desktop Entry", "NotShowIn", &joined)
 }
 
 /// Upper bound on `xdg-mime` stdout; a real MIME type is a few dozen bytes.
@@ -1496,6 +1506,84 @@ mod tests {
         assert!(autostart_enabled(&format!(
             "{base}Hidden=false\nX-GNOME-Autostart-enabled=True\n"
         )));
+    }
+
+    #[test]
+    fn startup_toggle_changes_only_flamewm_show_in_lists() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-xdg-toggle-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user = root.join("home/.config");
+        let system = root.join("etc/xdg");
+        fs::create_dir_all(user.join("autostart")).unwrap();
+        fs::create_dir_all(system.join("autostart")).unwrap();
+        let entry = "[Desktop Entry]\nType=Application\nName=Demo\nExec=/bin/true\n";
+        fs::write(system.join("autostart/demo.desktop"), entry).unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![user.clone(), system.clone()],
+            data_dirs: vec![],
+            desktops: vec!["test".into()],
+        };
+        let user_copy = user.join("autostart/demo.desktop");
+
+        // Disabled in Plasma: Hidden=true and a KDE-only list. A FlameWM toggle must leave Hidden alone.
+        fs::write(&user_copy, format!("{entry}Hidden=true\nOnlyShowIn=KDE;\n")).unwrap();
+        settings.set_startup_enabled("demo.desktop", true).unwrap();
+        let text = fs::read_to_string(&user_copy).unwrap();
+        assert!(text.contains("Hidden=true"));
+        assert!(text.contains("OnlyShowIn=KDE;FlameWM;"));
+        assert!(!text.contains("X-GNOME-Autostart-enabled"));
+        settings.set_startup_enabled("demo.desktop", false).unwrap();
+        let text = fs::read_to_string(&user_copy).unwrap();
+        assert!(text.contains("Hidden=true"));
+        assert!(text.contains("NotShowIn=FlameWM;"));
+
+        // Plain system entry: a FlameWM disable writes NotShowIn only, and enable clears it.
+        fs::remove_file(&user_copy).unwrap();
+        settings.set_startup_enabled("demo.desktop", false).unwrap();
+        let text = fs::read_to_string(&user_copy).unwrap();
+        assert!(!text.contains("Hidden="));
+        assert!(text.contains("NotShowIn=FlameWM;"));
+        assert!(!settings.startup_entries().unwrap()[0].enabled);
+        settings.set_startup_enabled("demo.desktop", true).unwrap();
+        assert!(settings.startup_entries().unwrap()[0].enabled);
+        assert_eq!(
+            fs::read_to_string(system.join("autostart/demo.desktop")).unwrap(),
+            entry
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn toggle_after_remove_does_not_recreate_the_user_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-xdg-remove-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user = root.join("home/.config");
+        fs::create_dir_all(user.join("autostart")).unwrap();
+        let user_copy = user.join("autostart/demo.desktop");
+        fs::write(
+            &user_copy,
+            "[Desktop Entry]\nType=Application\nName=Demo\nExec=/bin/true\n",
+        )
+        .unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![user.clone()],
+            data_dirs: vec![],
+            desktops: vec!["test".into()],
+        };
+        settings.remove_startup("demo.desktop").unwrap();
+        // A toggle whose listing predates the remove must not write the removed copy back.
+        let err = settings
+            .set_startup_enabled("demo.desktop", false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!user_copy.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

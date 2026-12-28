@@ -7,18 +7,18 @@ use std::os::fd::{AsRawFd, RawFd};
 
 use flamewm_api::{FlameError, FlameResult};
 use x11rb::connection::Connection;
-use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, PropMode, Window,
     WindowClass,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::manager::{
-    MANAGER_MESSAGE_ATOM, ManagerPort, SETTINGS_PROPERTY_ATOM, SelectionClear, XSettingsManager,
-    acquire_manager,
+    acquire_manager, ManagerPort, SelectionClear, XSettingsManager, MANAGER_MESSAGE_ATOM,
+    SETTINGS_PROPERTY_ATOM,
 };
-use crate::{XSETTINGS_SELECTION, XSettingsValue};
+use crate::{XSettingsValue, XSETTINGS_SELECTION};
 
 const TIMESTAMP_ATOM: &str = "_FLAMEWM_XSETTINGS_TIMESTAMP";
 const MAX_TIMESTAMP_EVENTS: usize = 64;
@@ -126,6 +126,14 @@ impl ManagerPort for X11ManagerPort {
             .check()
             .map_err(x11_error)?;
         Ok(window)
+    }
+
+    fn destroy_manager_window(&mut self, window: u32) -> FlameResult<()> {
+        self.conn
+            .destroy_window(window)
+            .map_err(x11_error)?
+            .check()
+            .map_err(x11_error)
     }
 
     fn acquire_timestamp(&mut self, window: u32) -> FlameResult<u32> {
