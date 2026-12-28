@@ -137,6 +137,7 @@ ui/
 @exec scripts/proc-smaps-top
 @exec scripts/pool-run
 @exec scripts/perf-loop
+@exec scripts/prune-branches
 @exec scripts/v41-xephyr-repro
 @exec scripts/v41-wayland-repro
 @exec scripts/perf-compose
