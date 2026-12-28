@@ -1583,6 +1583,28 @@ fn panel_pointer_converts_ui_scale_to_desktop_coordinates() {
 }
 
 #[test]
+fn panel_on_hidpi_secondary_maps_native_origin_to_logical_root() {
+    // Root device scale 2.0: a 1x-logical secondary at x=1920 has native origin x=3840.
+    let window = Rect::new(3840, 0, 3840, 88);
+    let surface = Some(flamewm_api::Point::new(3840, 0));
+    let origin = panels::panel_desktop_origin(surface, window, 2000);
+    assert_eq!(origin, flamewm_api::Point::new(1920, 0));
+    // Device-local (80, 40) at 100% UI is logical (40, 20) at a 2.0 root scale.
+    let pointer = panels::root_pointer_from_panel(origin, 80.0, 40.0, 100, 2.0);
+    assert_eq!(pointer, flamewm_api::Point::new(1960, 20));
+}
+
+#[test]
+fn panel_origin_surface_and_window_fallback_agree() {
+    let window = Rect::new(3840, 0, 3840, 88);
+    let from_surface =
+        panels::panel_desktop_origin(Some(flamewm_api::Point::new(3840, 0)), window, 2000);
+    let from_window = panels::panel_desktop_origin(None, window, 2000);
+    assert_eq!(from_surface, from_window);
+    assert_eq!(from_window, flamewm_api::Point::new(1920, 0));
+}
+
+#[test]
 fn secondary_monitor_swap_with_unchanged_generation_is_detected() {
     let previous = two_output_snapshot();
     let contexts = panel_contexts_for_snapshot(&previous, PanelEdge::Bottom);

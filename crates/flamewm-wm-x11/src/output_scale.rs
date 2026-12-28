@@ -32,6 +32,8 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(true) };
     /// The scale the root and the CRTC currently realise.
     static APPLIED: RefCell<Option<Applied>> = const { RefCell::new(None) };
+    /// The refusal last reported, so a standing refusal is logged once, not every turn.
+    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// A scale realised on the server: the output it covers, its percent and plan, and the physical
@@ -48,6 +50,22 @@ struct Applied {
 struct SingleOutput {
     name: String,
     physical: (u16, u16),
+}
+
+/// Whether the root scale applies for the current CRTC layout, and why it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScaleDecision {
+    /// One active output carries a saved scale, which is realised on it.
+    Applied {
+        name: String,
+        percent: u16,
+        plan: ScalePlan,
+    },
+    /// Nothing to realise: no active output, no saved scale, or a saved 100%.
+    NoScale,
+    /// More than one CRTC is active, so the single-output framebuffer scale cannot apply.
+    /// `scaled` names the first saved non-100% output, the one the user asked to scale.
+    MultipleOutputs { scaled: Option<String> },
 }
 
 /// Pure `RandR` scale plan for one output. Contains no native handles.
@@ -215,6 +233,59 @@ pub(crate) fn release(conn: &RustConnection, root: Window) -> Result<(), ReplyEr
     realise(conn, root, &BTreeMap::new())
 }
 
+/// Pure decision for the framebuffer scale: `crtc_count` active CRTCs, `single` the output of the
+/// only one (`None` when it drives nothing), and the saved per-output scales.
+#[must_use]
+fn scan_decision(
+    crtc_count: usize,
+    single: Option<&SingleOutput>,
+    scales: &BTreeMap<String, u16>,
+) -> ScaleDecision {
+    if crtc_count > 1 {
+        let scaled = scales
+            .iter()
+            .find(|(_, percent)| **percent != 100)
+            .map(|(name, _)| name.clone());
+        return ScaleDecision::MultipleOutputs { scaled };
+    }
+    let Some(output) = single else {
+        return ScaleDecision::NoScale;
+    };
+    let Some(&percent) = scales.get(&output.name) else {
+        return ScaleDecision::NoScale;
+    };
+    match plan_output_scale(scales, &output.name, output.physical.0, output.physical.1) {
+        Some(plan) => ScaleDecision::Applied {
+            name: output.name.clone(),
+            percent,
+            plan,
+        },
+        None => ScaleDecision::NoScale,
+    }
+}
+
+/// Logs a refusal once when it starts. A refusal that persists across turns stays silent, and a
+/// later layout that clears it resets the record so the next refusal is reported again.
+fn report_refusal(decision: &ScaleDecision) {
+    let reason = match decision {
+        ScaleDecision::MultipleOutputs { scaled: Some(name) } => Some(format!(
+            "flamewm: saved scale for {name} is not applied: more than one output is active \
+             and the RandR framebuffer scale covers a single output"
+        )),
+        _ => None,
+    };
+    REFUSED.with(|last| {
+        let mut last = last.borrow_mut();
+        if *last == reason {
+            return;
+        }
+        if let Some(line) = &reason {
+            eprintln!("{line}");
+        }
+        *last = reason;
+    });
+}
+
 /// Realises `scales` on `root`: the root grows, the rest transform is sent, then the root settles
 /// on its final size. The magnifier view is re-sent against the settled root in the same turn.
 fn realise(
@@ -227,6 +298,8 @@ fn realise(
         [crtc] => single_output(conn, *crtc)?,
         _ => None,
     };
+    let decision = scan_decision(crtcs.len(), single.as_ref(), scales);
+    report_refusal(&decision);
     let previous = APPLIED.with(|slot| slot.borrow().clone());
     let current = root_size(conn, root)?;
     // The physical root to return to: the one captured when the scale began, unless the scanned
@@ -237,16 +310,19 @@ fn realise(
         (_, Some(output)) => output.physical,
         (None, None) => current,
     };
-    let next = single.as_ref().and_then(|output| {
-        let percent = *scales.get(&output.name)?;
-        let plan = plan_output_scale(scales, &output.name, output.physical.0, output.physical.1)?;
-        Some(Applied {
-            output: output.name.clone(),
+    let next = match decision {
+        ScaleDecision::Applied {
+            name,
+            percent,
+            plan,
+        } => Some(Applied {
+            output: name,
             percent,
             plan,
             root_before,
-        })
-    });
+        }),
+        ScaleDecision::NoScale | ScaleDecision::MultipleOutputs { .. } => None,
+    };
     let target = next.as_ref().map_or(root_before, |applied| {
         (applied.plan.logical_width, applied.plan.logical_height)
     });
@@ -435,5 +511,70 @@ mod tests {
             composed,
             [inverse, 0, 6_553_600, 0, inverse, 0, 0, 0, FIXED_ONE]
         );
+    }
+
+    fn one_output(name: &str) -> SingleOutput {
+        SingleOutput {
+            name: name.to_owned(),
+            physical: (1920, 1080),
+        }
+    }
+
+    #[test]
+    fn scan_decision_follows_the_crtc_layout() {
+        let saved = BTreeMap::from([("HDMI-1".to_owned(), 125_u16)]);
+        let unity = BTreeMap::from([("HDMI-1".to_owned(), 100_u16)]);
+        let none = BTreeMap::new();
+        let hdmi = one_output("HDMI-1");
+
+        assert_eq!(scan_decision(0, None, &saved), ScaleDecision::NoScale);
+        assert_eq!(
+            scan_decision(1, Some(&hdmi), &saved),
+            ScaleDecision::Applied {
+                name: "HDMI-1".to_owned(),
+                percent: 125,
+                plan: plan_scale(125, 1920, 1080).unwrap(),
+            }
+        );
+        assert_eq!(
+            scan_decision(1, Some(&hdmi), &unity),
+            ScaleDecision::NoScale
+        );
+        assert_eq!(scan_decision(1, Some(&hdmi), &none), ScaleDecision::NoScale);
+        assert_eq!(scan_decision(1, None, &saved), ScaleDecision::NoScale);
+        assert_eq!(
+            scan_decision(2, None, &saved),
+            ScaleDecision::MultipleOutputs {
+                scaled: Some("HDMI-1".to_owned())
+            }
+        );
+        assert_eq!(
+            scan_decision(2, None, &none),
+            ScaleDecision::MultipleOutputs { scaled: None }
+        );
+    }
+
+    #[test]
+    fn refusal_names_the_first_non_unity_output() {
+        let scales = BTreeMap::from([("DP-1".to_owned(), 100_u16), ("HDMI-1".to_owned(), 150_u16)]);
+        assert_eq!(
+            scan_decision(2, None, &scales),
+            ScaleDecision::MultipleOutputs {
+                scaled: Some("HDMI-1".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn refusal_record_clears_when_the_layout_recovers() {
+        let refused = ScaleDecision::MultipleOutputs {
+            scaled: Some("HDMI-1".to_owned()),
+        };
+        report_refusal(&refused);
+        assert!(REFUSED.with(|last| last.borrow().is_some()));
+        report_refusal(&refused);
+        assert!(REFUSED.with(|last| last.borrow().is_some()));
+        report_refusal(&ScaleDecision::NoScale);
+        assert!(REFUSED.with(|last| last.borrow().is_none()));
     }
 }

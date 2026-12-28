@@ -110,6 +110,26 @@ pub(crate) fn show_downloads_notice(
     document.visible("downloads-notice", true)
 }
 
+/// The output a pending confirm names: that of its first item, while the item is still listed.
+/// Covers the delete confirm and the multi-select open confirm.
+fn confirm_item_output(state: &DesktopState) -> Option<OutputId> {
+    let path = state
+        .pending_delete
+        .as_ref()
+        .and_then(|paths| paths.first())
+        .or_else(|| {
+            state
+                .pending_open_batch
+                .as_ref()
+                .and_then(|items| items.first().map(|(_, path)| path))
+        })?;
+    state
+        .model
+        .items()
+        .find(|item| &item.path == path)
+        .map(|item| item.output.clone())
+}
+
 pub(crate) fn show_confirm(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
@@ -117,14 +137,9 @@ pub(crate) fn show_confirm(
     let parts = confirm_menu_parts();
     let measured = context_menu_size(&parts, flamewm_ui_core::context_menu::MIN_ROW_WIDTH);
     let size = (measured.width, measured.height);
-    let bounds = state
-        .pending_delete
-        .as_ref()
-        .and_then(|paths| paths.first())
-        .and_then(|path| state.model.items().find(|item| &item.path == path))
-        .map_or(state.grid.work_area, |item| {
-            grid_for_output(state, &item.output).work_area
-        });
+    let bounds = confirm_item_output(state).map_or(state.grid.work_area, |output| {
+        grid_for_output(state, &live_output(state, &output)).work_area
+    });
     let center = Point::new(
         bounds.x + (bounds.width - size.0) / 2,
         bounds.y + (bounds.height - size.1) / 2,

@@ -882,12 +882,12 @@ fn root_pointer_for_panel(
     y: f32,
 ) -> flamewm_api::Point {
     // The native window can include the floating margin outside the painted bar.
-    let window = panel_native_logical_rect(panel.placement.panel.window);
-    let origin = runtime
+    let window = panel.placement.panel.window;
+    let surface_origin = runtime
         .surface_device_rect(panel.panel)
-        .map_or(flamewm_api::Point::new(window.x, window.y), |rect| {
-            flamewm_api::Point::new(rect.x as i32, rect.y as i32)
-        });
+        .ok()
+        .map(|rect| flamewm_api::Point::new(rect.x as i32, rect.y as i32));
+    let origin = panel_desktop_origin(surface_origin, window, native_device_scale_thousandths());
     root_pointer_from_panel(
         origin,
         x,
@@ -895,6 +895,22 @@ fn root_pointer_for_panel(
         panel.placement.output.shell_scale_percent,
         flamewm_ui_x11::device_scale() as f32,
     )
+}
+
+/// Desktop-layout origin of a panel. The retained surface origin and the placement window are both
+/// native X pixels, so both take the same device-scale conversion. `window` is the fallback when
+/// the surface has no device rect.
+pub(super) fn panel_desktop_origin(
+    surface_origin: Option<flamewm_api::Point>,
+    window: flamewm_api::Rect,
+    device_scale_thousandths: u32,
+) -> flamewm_api::Point {
+    let native = surface_origin.unwrap_or(flamewm_api::Point::new(window.x, window.y));
+    let logical = panel_logical_rect_at(
+        flamewm_api::Rect::new(native.x, native.y, 0, 0),
+        device_scale_thousandths,
+    );
+    flamewm_api::Point::new(logical.x, logical.y)
 }
 
 /// Convert UI-local pointer coordinates to desktop-layout coordinates. The
