@@ -1899,6 +1899,14 @@ fn scene_elements_with(
                     crate::marquee::desktop_origin(state),
                 ));
             }
+            if crate::marquee::trace_on() {
+                flamewm_api::diag_eprintln!(
+                    "flamewm: marquee-trace walk shown={marquee_shown} at={start} elems={} rect={:?} origin={:?} scale={scale}",
+                    out.len() - start,
+                    state.desktop_marquee.shown_rect(),
+                    crate::marquee::desktop_origin(state)
+                );
+            }
             note_ring(start, out.len());
         };
         let mut slot_pending = true;

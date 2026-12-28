@@ -344,6 +344,58 @@ mod tests {
         );
     }
 
+    /// A band dragged on the second output (layout origin x=1536, logical 1280x800) at scale 1.25 is
+    /// drawn in that output's own pixels: its clipped pieces map to local physical px, the band's
+    /// top-left lands at `(x - origin) * 1.25`, and the primary output (0..1536) receives none of it.
+    #[test]
+    fn the_band_lands_in_the_output_it_is_dragged_on_at_scale_125() {
+        const SCALE: f64 = 1.25;
+        let primary: OutputRect = (0, 0, 1536, 864);
+        let virt: OutputRect = (1536, 0, 1280, 800);
+        let band = Rect {
+            x: 1685,
+            y: 149,
+            w: 300,
+            h: 200,
+        };
+        let mut layer = MarqueeLayer::default();
+        assert!(layer.show(band));
+        let ring = layer.ring_rects((0, 0));
+        assert!(!ring.is_empty(), "the band is drawn");
+
+        let local = |piece: Piece, out: OutputRect| {
+            let clipped = clip_piece(piece, out)?;
+            let x0 = ((f64::from(clipped.0 - out.0)) * SCALE).round() as i32;
+            let y0 = ((f64::from(clipped.1 - out.1)) * SCALE).round() as i32;
+            let x1 = ((f64::from(clipped.0 + clipped.2 - out.0)) * SCALE).round() as i32;
+            let y1 = ((f64::from(clipped.1 + clipped.3 - out.1)) * SCALE).round() as i32;
+            Some((x0, y0, x1, y1))
+        };
+        let on_primary: Vec<_> = ring.iter().filter_map(|&p| local(p, primary)).collect();
+        let on_virt: Vec<_> = ring.iter().filter_map(|&p| local(p, virt)).collect();
+        assert!(on_primary.is_empty(), "nothing lands on the primary output");
+        assert!(!on_virt.is_empty(), "the band lands on the second output");
+
+        let top_left = (
+            on_virt.iter().map(|r| r.0).min().unwrap(),
+            on_virt.iter().map(|r| r.1).min().unwrap(),
+        );
+        assert_eq!(
+            top_left,
+            (186, 186),
+            "(1685-1536, 149) at 1.25 is (186, 186)"
+        );
+        let far = (
+            on_virt.iter().map(|r| r.2).max().unwrap(),
+            on_virt.iter().map(|r| r.3).max().unwrap(),
+        );
+        assert!(
+            far.0 <= (1280.0 * SCALE) as i32 && far.1 <= (800.0 * SCALE) as i32,
+            "the band stays inside the output's 1600x1000 physical px, got {far:?}"
+        );
+        assert_eq!(far.0, ((1685 + 300 - 1536) as f64 * SCALE).round() as i32);
+    }
+
     #[test]
     fn live_accent_rebuilds_the_visible_ring_once() {
         let mut layer = MarqueeLayer::default();
