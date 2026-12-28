@@ -309,9 +309,10 @@ impl<R: IconResolve> IconService<R> {
             self.shared.theme_epoch.fetch_add(1, Ordering::Release);
             // Negative and fallback results were decided against the old theme
             // tree; forget them so a newly installed icon is resolved again.
-            if let Ok(mut cache) = self.result_cache.lock() {
-                cache.drop_unresolved();
-            }
+            self.result_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drop_unresolved();
         }
         generation
     }
@@ -333,13 +334,18 @@ impl<R: IconResolve> IconService<R> {
     pub fn result_cache_len(&self) -> usize {
         self.result_cache
             .lock()
-            .map_or(0, |cache| cache.entries.len())
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
     }
 
     /// Live shared result cache byte total (bounded by `RESULT_CACHE_BYTES`).
     #[must_use]
     pub fn result_cache_bytes(&self) -> usize {
-        self.result_cache.lock().map_or(0, |cache| cache.bytes)
+        self.result_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
     }
 
     /// Raw FD readable whenever a result completes (edge: drain `wake_drain`).
@@ -360,7 +366,10 @@ impl<R: IconResolve> IconService<R> {
     #[must_use]
     pub fn cached(&self, key: &IconKey) -> Option<Result<Rgba8Raster, IconError>> {
         // Takes the same lock as `finish`; a hit refreshes LRU recency.
-        self.result_cache.lock().ok()?.get(key)
+        self.result_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
     }
 }
 
@@ -368,7 +377,12 @@ impl<R: IconResolve> IconService<R> {
     /// Emits a 5000ms-cooldown service summary from existing counters.
     fn emit_service_summary(&self, context: &str) {
         let (submitted, completed, coalesced, dropped_low) = self.counters();
-        let queue_len = self.shared.queue.lock().map_or(0, |queue| queue.len());
+        let queue_len = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         flamewm_debug::emit(
             flamewm_debug::ICON_SERVICE_SUMMARY,
             flamewm_debug::ICON_SERVICE_SUMMARY_COOLDOWN,
@@ -458,28 +472,30 @@ impl<R: IconResolve> IconService<R> {
             .unwrap_or_else(PoisonError::into_inner)
             .pending
             .remove(&result.key);
-        if let Ok(mut cache) = self.result_cache.lock() {
-            // An unresolved result from before the current theme epoch was
-            // decided against a replaced theme tree: hand it back, don't cache it.
-            if !is_non_fallback(&result.result)
-                && result.theme_epoch < self.shared.theme_epoch.load(Ordering::Acquire)
-            {
-                return;
-            }
-            // Final shared result cache: bounded by entries and bytes.
-            let cost = result_memory(&result.result);
-            // A single decoded result larger than the whole budget is handed
-            // back to the caller but never retained, so the bound is absolute.
-            if cost > RESULT_CACHE_BYTES {
-                return;
-            }
-            // Least recently used first (see `ResultCache`), not HashMap order.
-            while (cache.entries.len() >= RESULT_CACHE_ENTRIES
-                || cache.bytes + cost > RESULT_CACHE_BYTES)
-                && cache.evict_least_recent()
-            {}
-            cache.insert(result.key.clone(), result.result.clone());
+        let mut cache = self
+            .result_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // An unresolved result from before the current theme epoch was
+        // decided against a replaced theme tree: hand it back, don't cache it.
+        if !is_non_fallback(&result.result)
+            && result.theme_epoch < self.shared.theme_epoch.load(Ordering::Acquire)
+        {
+            return;
         }
+        // Final shared result cache: bounded by entries and bytes.
+        let cost = result_memory(&result.result);
+        // A single decoded result larger than the whole budget is handed
+        // back to the caller but never retained, so the bound is absolute.
+        if cost > RESULT_CACHE_BYTES {
+            return;
+        }
+        // Least recently used first (see `ResultCache`), not HashMap order.
+        while (cache.entries.len() >= RESULT_CACHE_ENTRIES
+            || cache.bytes + cost > RESULT_CACHE_BYTES)
+            && cache.evict_least_recent()
+        {}
+        cache.insert(result.key.clone(), result.result.clone());
     }
 }
 
@@ -833,5 +849,27 @@ mod tests {
             }),
             Ok(IconSubmit::Enqueued)
         );
+    }
+
+    #[test]
+    fn poisoned_result_cache_lock_keeps_reads_and_finish_working() {
+        let (mut service, _calls) = fake_service(1);
+        let cache = Arc::clone(&service.result_cache);
+        let poisoner = thread::spawn(move || {
+            let _guard = cache.lock().expect("fresh result cache lock");
+            panic!("poison the icon result cache");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(service.result_cache.is_poisoned());
+        assert_eq!(service.result_cache_bytes(), 0);
+        assert_eq!(
+            service.submit(IconJob {
+                key: key("poisoned-cache"),
+                priority: IconPriority::High,
+            }),
+            Ok(IconSubmit::Enqueued)
+        );
+        service.take_ready().expect("job completes after poison");
+        assert!(service.cached(&key("poisoned-cache")).is_some());
     }
 }

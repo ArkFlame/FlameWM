@@ -14,7 +14,9 @@
 //! carries a new buffer supersedes, because otherwise the older buffer would survive the merge and
 //! be displayed without waiting on its own acquire point.
 
-#![cfg_attr(not(feature = "drm"), allow(dead_code))]
+// The gate is attached only by the DRM syncobj pre-commit hook (`drm/sync.rs`); the test harness
+// drives the same `pre_commit` core. Without either, nothing in this module is reachable.
+#![cfg(any(feature = "drm", test))]
 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{
@@ -22,7 +24,7 @@ use smithay::wayland::compositor::{
     get_parent, with_states,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// The blocker of one gated commit. `superseded` cancels it when a newer buffer replaces the
 /// commit before it applied. `released` is the failure-path override for a source that could not
@@ -59,6 +61,13 @@ pub(crate) fn gated_state(superseded: bool, released: bool, inner: BlockerState)
 #[derive(Default)]
 struct OutstandingBlockers(Mutex<Vec<Weak<AtomicBool>>>);
 
+impl OutstandingBlockers {
+    /// A poisoned list still holds valid weak flags, so the lock is recovered instead of unwrapped.
+    fn list(&self) -> MutexGuard<'_, Vec<Weak<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A surface whose transaction holds only its own state. A subsurface or a surface with children
 /// can carry state in another surface's transaction, and cancelling that would strand the other
 /// surface's frame callbacks until its next commit.
@@ -76,7 +85,7 @@ fn pending_has_new_buffer(surface: &WlSurface) -> bool {
 fn supersede_outstanding(surface: &WlSurface) {
     with_states(surface, |states| {
         if let Some(outstanding) = states.data_map.get::<OutstandingBlockers>() {
-            let mut list = outstanding.0.lock().unwrap();
+            let mut list = outstanding.list();
             for flag in list.drain(..).filter_map(|flag| flag.upgrade()) {
                 flag.store(true, Ordering::SeqCst);
             }
@@ -90,7 +99,7 @@ fn track_outstanding(surface: &WlSurface, superseded: &Arc<AtomicBool>) {
             .data_map
             .insert_if_missing(OutstandingBlockers::default);
         if let Some(outstanding) = states.data_map.get::<OutstandingBlockers>() {
-            let mut list = outstanding.0.lock().unwrap();
+            let mut list = outstanding.list();
             list.retain(|flag| flag.strong_count() > 0);
             list.push(Arc::downgrade(superseded));
         }
