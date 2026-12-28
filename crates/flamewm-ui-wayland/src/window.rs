@@ -12,7 +12,7 @@ use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
+use wayland_client::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
@@ -39,12 +39,12 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::keyboard::{
-    CapabilityChange, Key, Keyboard, UiKeys, advertises_keyboard, capability_change,
+    CapabilityChange, Key, Keyboard, UiKeys, advertises_keyboard, capability_change, repeats,
 };
 use crate::shm::{BufferCache, paintable};
 use crate::{
     ClickFn, Frame, HitFn, KeyFlow, KeyFn, OutputId, OutputPaintFn, OutputWindowOptions,
-    PointerPoint, ReleaseFn, Tick, TimerFn, WindowError, WindowSpec,
+    PointerPoint, ReleaseFn, ScrollDelta, ScrollFn, Tick, TimerFn, WindowError, WindowSpec,
 };
 
 /// `wp_fractional_scale_v1` sends scales in 120ths: 120 is 1x, 180 is 1.5x.
@@ -55,6 +55,12 @@ const SINGLE_KEY: OutputId = 0;
 
 /// `BTN_LEFT` from linux/input-event-codes.h: the only button the window reports.
 const BTN_LEFT: u32 = 0x110;
+
+/// Logical pixels one wheel notch scrolls. The X11 window uses the same step.
+const WHEEL_SCROLL_STEP: f64 = 72.0;
+
+/// `axis_value120` counts 120 per notch, so a value of 120 is one detent.
+const VALUE120_PER_NOTCH: f64 = 120.0;
 
 /// The globals every window is built from, bound once when the connection starts.
 struct Globals {
@@ -73,6 +79,24 @@ struct Hover {
     key: OutputId,
     x: f64,
     y: f64,
+}
+
+/// One axis's scroll within the pointer frame being collected.
+#[derive(Clone, Copy, Default)]
+struct AxisScroll {
+    /// Smooth distance from the `axis` event, in logical pixels.
+    pixels: f64,
+    /// Detents from `axis_value120`, 120 per notch (version 8 and later).
+    value120: Option<i32>,
+    /// Detents from the older `axis_discrete`, used only when no `value120` came.
+    discrete: Option<i32>,
+}
+
+/// The vertical and horizontal scroll collected until the pointer frame ends.
+#[derive(Clone, Copy, Default)]
+struct PointerScroll {
+    vertical: AxisScroll,
+    horizontal: AxisScroll,
 }
 
 /// Protocol state for the connection. Owned by the event loop.
@@ -112,6 +136,11 @@ pub(crate) struct Client {
     pending_clicks: Vec<PointerPoint>,
     /// Left-button releases and touch-ups since the last turn, handed to `on_release` by the loop.
     pending_releases: u32,
+    /// Wheel scrolls completed by a pointer frame, handed to `on_scroll` by the loop, with the point
+    /// they happened at.
+    pending_scrolls: Vec<(PointerPoint, ScrollDelta)>,
+    /// The scroll the current pointer frame has collected so far.
+    scroll: PointerScroll,
     /// The seat's touch device, acquired when advertised like the pointer.
     touch: Option<WlTouch>,
     /// When `on_timer` next needs a call, as its last [`Tick`] said.
@@ -119,6 +148,7 @@ pub(crate) struct Client {
     on_key: Option<KeyFn>,
     on_click: Option<ClickFn>,
     on_release: Option<ReleaseFn>,
+    on_scroll: Option<ScrollFn>,
     on_timer: Option<TimerFn>,
     is_clickable: Option<HitFn>,
 }
@@ -161,6 +191,7 @@ impl Client {
             on_key,
             on_click,
             on_release,
+            on_scroll,
             on_timer,
             is_clickable,
         } = options;
@@ -202,11 +233,14 @@ impl Client {
             repeat: (25, 600),
             pending_clicks: Vec::new(),
             pending_releases: 0,
+            pending_scrolls: Vec::new(),
+            scroll: PointerScroll::default(),
             touch: None,
             timer_next: None,
             on_key,
             on_click,
             on_release,
+            on_scroll,
             on_timer,
             is_clickable,
         };
@@ -283,6 +317,7 @@ impl Client {
             self.hand_cursor = false;
         }
         self.pending_clicks.retain(|click| click.output != name);
+        self.pending_scrolls.retain(|(point, _)| point.output != name);
     }
 
     /// Hands the key presses and clicks queued since the last turn to the owner, in order, then marks
@@ -291,6 +326,7 @@ impl Client {
         let keys = std::mem::take(&mut self.pending_keys);
         let clicks = std::mem::take(&mut self.pending_clicks);
         let releases = std::mem::take(&mut self.pending_releases);
+        let scrolls = std::mem::take(&mut self.pending_scrolls);
         let mut delivered = false;
         if let Some(on_key) = self.on_key.as_mut()
             && !keys.is_empty()
@@ -321,6 +357,14 @@ impl Client {
             delivered = true;
             for _ in 0..releases {
                 on_release();
+            }
+        }
+        if let Some(on_scroll) = self.on_scroll.as_mut()
+            && !scrolls.is_empty()
+        {
+            delivered = true;
+            for (point, delta) in scrolls {
+                on_scroll(point, delta);
             }
         }
         if delivered {
@@ -418,6 +462,33 @@ impl Client {
         }
         self.hover = None;
         self.hand_cursor = false;
+        self.scroll = PointerScroll::default();
+    }
+
+    /// Ends a pointer frame: turns the scroll it collected into one delta at the pointer's position,
+    /// queued for `on_scroll` when the owner takes scrolls.
+    fn finish_pointer_frame(&mut self) {
+        let scroll = std::mem::take(&mut self.scroll);
+        if self.on_scroll.is_none() {
+            return;
+        }
+        let dx = axis_to_delta(scroll.horizontal);
+        let dy = axis_to_delta(scroll.vertical);
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        if let Some(point) = self.hover_point() {
+            self.pending_scrolls.push((point, ScrollDelta { dx, dy }));
+        }
+    }
+
+    /// The scroll slot for one axis of the pointer frame.
+    fn axis_scroll(&mut self, axis: Axis) -> Option<&mut AxisScroll> {
+        match axis {
+            Axis::VerticalScroll => Some(&mut self.scroll.vertical),
+            Axis::HorizontalScroll => Some(&mut self.scroll.horizontal),
+            _ => None,
+        }
     }
 
     /// The pointer's position over its window in device pixels, or `None` off every window.
@@ -590,6 +661,18 @@ impl Window {
         }
         self.surface.destroy();
     }
+}
+
+/// The pixels one axis moved in a pointer frame. Detents win over the smooth distance: a wheel sends
+/// both for the same motion, and counting both would scroll twice.
+#[must_use]
+fn axis_to_delta(axis: AxisScroll) -> f32 {
+    let notches = match (axis.value120, axis.discrete) {
+        (Some(value120), _) => f64::from(value120) / VALUE120_PER_NOTCH,
+        (None, Some(discrete)) => f64::from(discrete),
+        (None, None) => return axis.pixels as f32,
+    };
+    (notches * WHEEL_SCROLL_STEP) as f32
 }
 
 /// A logical length in device pixels at `scale_120`, rounded to nearest.
@@ -827,9 +910,9 @@ impl Dispatch<WlKeyboard, ()> for Client {
         let (rate, delay) = state.repeat;
         state.keyboard.handle(event, |key| {
             pending.push(key);
-            // Only editing keys repeat: a held Enter or Escape must act once.
+            // A held key repeats, except Enter and Escape, which must act once.
             if let Some(code) = pressed {
-                *held = (rate > 0 && matches!(key, Key::Char(_) | Key::Backspace)).then(|| {
+                *held = (rate > 0 && repeats(key)).then(|| {
                     let wait = Duration::from_millis(u64::from(delay.unsigned_abs()));
                     (code, key, Instant::now() + wait)
                 });
@@ -904,6 +987,32 @@ impl Dispatch<WlPointer, ()> for Client {
                     state.pending_releases += 1;
                 }
             }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                if let Some(slot) = state.axis_scroll(axis) {
+                    slot.pixels += value;
+                }
+            }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => {
+                if let Some(slot) = state.axis_scroll(axis) {
+                    slot.value120 = Some(slot.value120.unwrap_or(0).saturating_add(value120));
+                }
+            }
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } => {
+                if let Some(slot) = state.axis_scroll(axis) {
+                    slot.discrete = Some(slot.discrete.unwrap_or(0).saturating_add(discrete));
+                }
+            }
+            wl_pointer::Event::Frame => state.finish_pointer_frame(),
             _ => {}
         }
     }
@@ -946,5 +1055,59 @@ impl Dispatch<WlTouch, ()> for Client {
             wl_touch::Event::Up { .. } | wl_touch::Event::Cancel => state.pending_releases += 1,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wheel(value120: i32) -> AxisScroll {
+        AxisScroll {
+            value120: Some(value120),
+            ..AxisScroll::default()
+        }
+    }
+
+    #[test]
+    fn one_wheel_notch_scrolls_one_step() {
+        assert_eq!(axis_to_delta(wheel(120)), 72.0);
+    }
+
+    #[test]
+    fn a_one_and_a_half_notch_scroll_is_108_pixels() {
+        assert_eq!(axis_to_delta(wheel(180)), 108.0);
+    }
+
+    #[test]
+    fn a_negative_detent_scrolls_the_other_way() {
+        assert_eq!(axis_to_delta(wheel(-120)), -72.0);
+    }
+
+    #[test]
+    fn a_wheel_is_counted_once_even_with_its_smooth_distance() {
+        let both = AxisScroll {
+            pixels: 10.0,
+            ..wheel(120)
+        };
+        assert_eq!(axis_to_delta(both), 72.0);
+    }
+
+    #[test]
+    fn a_smooth_scroll_without_detents_is_its_distance() {
+        let smooth = AxisScroll {
+            pixels: 13.5,
+            ..AxisScroll::default()
+        };
+        assert_eq!(axis_to_delta(smooth), 13.5);
+    }
+
+    #[test]
+    fn older_discrete_steps_count_when_no_value120_came() {
+        let discrete = AxisScroll {
+            discrete: Some(2),
+            ..AxisScroll::default()
+        };
+        assert_eq!(axis_to_delta(discrete), 144.0);
     }
 }

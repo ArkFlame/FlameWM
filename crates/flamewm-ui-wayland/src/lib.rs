@@ -12,11 +12,12 @@
 //!
 //! [`run_per_output`] opens one fullscreen window per connected output, each painted at its own size
 //! and scale, and follows outputs as they are plugged in and removed. Its pointer input is the left
-//! button and touch, with a hand cursor over the spots the owner names clickable. Releases and a
+//! button, the wheel and touch, with a hand cursor over the spots the owner names clickable. Releases and a
 //! per-turn timer let the owner end a press and time a hold, such as a key that repeats.
 //!
-//! Not here yet: right and middle buttons, scrolling, text input (IME), drag and drop, popups, layer
-//! shell, key repeat, and cursor themes (cursor-shape only).
+//! Wheel scrolling reaches the owner through its scroll callback. Not here yet: right and middle
+//! buttons, text input (IME), drag and drop, popups, layer shell, and cursor themes (cursor-shape
+//! only).
 
 pub mod keyboard;
 pub mod paint;
@@ -25,6 +26,7 @@ pub mod shm;
 mod conn;
 mod window;
 
+pub use flamewm_render_core::ScrollDelta;
 pub use keyboard::Key;
 pub use paint::Frame;
 pub use shm::ShmError;
@@ -128,6 +130,10 @@ pub type HitFn = Box<dyn FnMut(PointerPoint) -> bool>;
 /// [`ClickFn`] answered, so the owner can stop a hold it started.
 pub type ReleaseFn = Box<dyn FnMut()>;
 
+/// Receives each wheel scroll over an output's window, with the pointer's position at the time. The
+/// delta is in logical pixels: one wheel notch is 72, and a positive `dy` scrolls down.
+pub type ScrollFn = Box<dyn FnMut(PointerPoint, ScrollDelta)>;
+
 /// What a [`TimerFn`] call reports: when the window should call again, and whether the owner's
 /// state changed, so every window repaints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,6 +159,8 @@ pub struct OutputWindowOptions {
     pub on_click: Option<ClickFn>,
     /// Where left-button releases and touch-ups go, shared by every window.
     pub on_release: Option<ReleaseFn>,
+    /// Where wheel scrolls go, shared by every window.
+    pub on_scroll: Option<ScrollFn>,
     /// Advances timed state once per loop turn, shared by every window.
     pub on_timer: Option<TimerFn>,
     /// Decides the cursor shape over a window. Without it the cursor stays the default arrow.

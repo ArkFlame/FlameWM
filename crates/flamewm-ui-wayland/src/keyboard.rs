@@ -24,12 +24,25 @@ pub enum Key {
     Backspace,
     Enter,
     Escape,
+    Tab,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
     Left,
     Right,
     Up,
     Down,
-    /// Function keys F1 to F4.
+    /// Function keys F1 to F12.
     Function(u8),
+}
+
+/// Whether a held press of `key` repeats. Editing and movement keys do; Enter and Escape act once, so
+/// a held Enter cannot submit twice.
+#[must_use]
+pub fn repeats(key: Key) -> bool {
+    !matches!(key, Key::Enter | Key::Escape)
 }
 
 /// Keeps the compiled keymap and the modifier state the compositor last reported.
@@ -55,10 +68,17 @@ impl KeyMapper {
         })
     }
 
-    /// Applies the modifier mask the compositor sent, so `Shift` and `AltGr` affect the keysym.
-    pub fn update_mods(&mut self, mods_depressed: u32, mods_latched: u32, mods_locked: u32) {
+    /// Applies the modifier mask the compositor sent, so `Shift` and `AltGr` affect the keysym. The
+    /// effective layout (`group`) is the locked one: `wl_keyboard` reports no latched or depressed group.
+    pub fn update_mods(
+        &mut self,
+        mods_depressed: u32,
+        mods_latched: u32,
+        mods_locked: u32,
+        group: u32,
+    ) {
         self.state
-            .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, 0);
+            .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
     }
 
     /// The character a press of `keycode` produces, if it produces exactly one.
@@ -112,10 +132,25 @@ pub fn decode(mapper: &KeyMapper, keycode: u32) -> Option<Key> {
         Keysym::Right => Some(Key::Right),
         Keysym::Up => Some(Key::Up),
         Keysym::Down => Some(Key::Down),
+        // Shift+Tab arrives as ISO_Left_Tab; the owner sees one Tab either way.
+        Keysym::Tab | Keysym::ISO_Left_Tab => Some(Key::Tab),
+        Keysym::Delete => Some(Key::Delete),
+        Keysym::Home => Some(Key::Home),
+        Keysym::End => Some(Key::End),
+        Keysym::Page_Up => Some(Key::PageUp),
+        Keysym::Page_Down => Some(Key::PageDown),
         Keysym::F1 => Some(Key::Function(1)),
         Keysym::F2 => Some(Key::Function(2)),
         Keysym::F3 => Some(Key::Function(3)),
         Keysym::F4 => Some(Key::Function(4)),
+        Keysym::F5 => Some(Key::Function(5)),
+        Keysym::F6 => Some(Key::Function(6)),
+        Keysym::F7 => Some(Key::Function(7)),
+        Keysym::F8 => Some(Key::Function(8)),
+        Keysym::F9 => Some(Key::Function(9)),
+        Keysym::F10 => Some(Key::Function(10)),
+        Keysym::F11 => Some(Key::Function(11)),
+        Keysym::F12 => Some(Key::Function(12)),
         _ => mapper.character(keycode).map(Key::Char),
     }
 }
@@ -151,8 +186,8 @@ pub struct Keyboard<T: KeyTranslate> {
     mapper: Option<KeyMapper>,
     /// The keymap arrived but did not compile: every keystroke would be lost.
     pub keymap_failed: bool,
-    /// Modifier mask the compositor last reported, applied to the next key.
-    mods: (u32, u32, u32),
+    /// Modifier mask and layout group the compositor last reported, applied to the next key.
+    mods: (u32, u32, u32, u32),
     translate: PhantomData<fn() -> T>,
 }
 
@@ -162,7 +197,7 @@ impl<T: KeyTranslate> Default for Keyboard<T> {
             keyboard: None,
             mapper: None,
             keymap_failed: false,
-            mods: (0, 0, 0),
+            mods: (0, 0, 0, 0),
             translate: PhantomData,
         }
     }
@@ -189,16 +224,17 @@ impl<T: KeyTranslate> Keyboard<T> {
             return None;
         }
         let mapper = self.mapper.as_mut()?;
-        mapper.update_mods(self.mods.0, self.mods.1, self.mods.2);
+        let (depressed, latched, locked, group) = self.mods;
+        mapper.update_mods(depressed, latched, locked, group);
         // `wl_keyboard` carries evdev keycodes; xkb keycodes are those plus 8.
         T::translate(mapper, keycode.saturating_add(EVDEV_TO_XKB))
     }
 
-    /// Records the modifier mask the compositor reported.
-    pub fn set_mods(&mut self, depressed: u32, latched: u32, locked: u32) {
-        self.mods = (depressed, latched, locked);
+    /// Records the modifier mask and layout group the compositor reported.
+    pub fn set_mods(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.mods = (depressed, latched, locked, group);
         if let Some(mapper) = self.mapper.as_mut() {
-            mapper.update_mods(depressed, latched, locked);
+            mapper.update_mods(depressed, latched, locked, group);
         }
     }
 
@@ -211,7 +247,7 @@ impl<T: KeyTranslate> Keyboard<T> {
     /// Forgets the keyboard the seat withdrew, with the keymap and modifiers it was decoded with,
     /// and hands the object back so the caller can release it.
     pub fn drop_keyboard(&mut self) -> Option<WlKeyboard> {
-        self.set_mods(0, 0, 0);
+        self.set_mods(0, 0, 0, 0);
         self.mapper = None;
         self.keymap_failed = false;
         self.keyboard.take()
@@ -219,10 +255,10 @@ impl<T: KeyTranslate> Keyboard<T> {
 
     /// Forgets depressed and latched modifiers when keyboard focus leaves. Their releases go only to
     /// the focused client, so they would stay held. Locked state (Caps Lock) belongs to the keyboard,
-    /// not to focus, and is kept.
+    /// not to focus, and is kept. The layout group is keyboard state too, so it is kept as well.
     pub fn release_transient_modifiers(&mut self) {
-        let (_, _, locked) = self.mods;
-        self.set_mods(0, 0, locked);
+        let (_, _, locked, group) = self.mods;
+        self.set_mods(0, 0, locked, group);
     }
 
     /// Feeds a `wl_keyboard` event to `on_key` for every key the owner understands.
@@ -239,8 +275,9 @@ impl<T: KeyTranslate> Keyboard<T> {
                 mods_depressed,
                 mods_latched,
                 mods_locked,
+                group,
                 ..
-            } => self.set_mods(mods_depressed, mods_latched, mods_locked),
+            } => self.set_mods(mods_depressed, mods_latched, mods_locked, group),
             KeyboardEvent::Leave { .. } => self.release_transient_modifiers(),
             KeyboardEvent::Key { key, state, .. } => {
                 let WEnum::Value(state) = state else {
@@ -329,6 +366,8 @@ mod tests {
             minimum = 8; maximum = 255;
             <AC01> = 38; <RTRN> = 36; <BKSP> = 22; <CAPS> = 66;
             <LEFT> = 113; <RGHT> = 114;
+            <TAB> = 23; <DELE> = 119; <HOME> = 110; <END> = 115;
+            <PGUP> = 112; <PGDN> = 117; <FK12> = 96;
         };
         xkb_types "minimal" {
             type "ALPHABETIC" {
@@ -339,7 +378,14 @@ mod tests {
         };
         xkb_compat "minimal" { };
         xkb_symbols "minimal" {
-            key <AC01> { [ a, A ] };
+            key <AC01> { [ a, A ], [ eacute, Eacute ] };
+            key <TAB> { [ Tab ] };
+            key <DELE> { [ Delete ] };
+            key <HOME> { [ Home ] };
+            key <END> { [ End ] };
+            key <PGUP> { [ Page_Up ] };
+            key <PGDN> { [ Page_Down ] };
+            key <FK12> { [ F12 ] };
             key <RTRN> { [ Return ] };
             key <BKSP> { [ BackSpace ] };
             key <CAPS> { [ Caps_Lock ] };
@@ -396,7 +442,7 @@ mod tests {
         let mut input = Input::default();
         input.set_keymap(KEYMAP);
         assert!(!input.caps_lock());
-        input.set_mods(0, 0, 2);
+        input.set_mods(0, 0, 2, 0);
         assert!(input.caps_lock());
     }
 
@@ -404,7 +450,7 @@ mod tests {
     fn shift_reaches_the_decoder() {
         let mut input = Input::default();
         input.set_keymap(KEYMAP);
-        input.set_mods(1, 0, 0);
+        input.set_mods(1, 0, 0, 0);
         assert_eq!(
             input.key(38 - EVDEV_TO_XKB, KeyState::Pressed),
             Some(Key::Char('A'))
@@ -474,7 +520,7 @@ mod tests {
     fn dropping_the_keyboard_forgets_its_keymap_and_modifiers() {
         let mut input = Input::default();
         input.set_keymap(KEYMAP);
-        input.set_mods(1, 0, 2);
+        input.set_mods(1, 0, 2, 0);
         assert!(input.caps_lock());
         assert!(
             input.drop_keyboard().is_none(),
@@ -484,7 +530,7 @@ mod tests {
             !input.caps_lock(),
             "the withdrawn keyboard's Caps Lock is gone"
         );
-        assert_eq!(input.mods, (0, 0, 0));
+        assert_eq!(input.mods, (0, 0, 0, 0));
         assert_eq!(
             input.key(38 - EVDEV_TO_XKB, KeyState::Pressed),
             None,
@@ -502,12 +548,79 @@ mod tests {
     fn leaving_focus_releases_held_modifiers_but_keeps_caps_lock() {
         let mut input = Input::default();
         input.set_keymap(KEYMAP);
-        input.set_mods(1, 4, 2);
+        input.set_mods(1, 4, 2, 1);
         input.release_transient_modifiers();
-        assert_eq!(input.mods, (0, 0, 2), "depressed and latched are released");
+        assert_eq!(
+            input.mods,
+            (0, 0, 2, 1),
+            "depressed and latched are released; locked and the layout group stay"
+        );
         assert!(
             input.caps_lock(),
             "Caps Lock is keyboard state and survives focus loss"
         );
+    }
+
+    #[test]
+    fn a_second_layout_group_types_its_characters() {
+        let mut input = Input::default();
+        input.set_keymap(KEYMAP);
+        input.set_mods(0, 0, 0, 1);
+        assert_eq!(
+            input.key(38 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('é')),
+            "the locked group 1 selects the second layout"
+        );
+    }
+
+    #[test]
+    fn modifiers_event_carries_the_layout_group() {
+        let mut input = Input::default();
+        input.set_keymap(KEYMAP);
+        let mut seen = Vec::new();
+        input.handle(
+            Event::Modifiers {
+                serial: 1,
+                mods_depressed: 0,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 1,
+            },
+            |key| seen.push(key),
+        );
+        input.handle(
+            Event::Key {
+                serial: 1,
+                time: 0,
+                key: 38 - EVDEV_TO_XKB,
+                state: WEnum::Value(KeyState::Pressed),
+            },
+            |key| seen.push(key),
+        );
+        assert_eq!(seen, vec![Key::Char('é')]);
+    }
+
+    #[test]
+    fn held_editing_and_arrow_keys_repeat_but_enter_and_escape_do_not() {
+        assert!(repeats(Key::Char('a')));
+        assert!(repeats(Key::Backspace));
+        assert!(repeats(Key::Right));
+        assert!(repeats(Key::Delete));
+        assert!(!repeats(Key::Enter));
+        assert!(!repeats(Key::Escape));
+    }
+
+    #[test]
+    fn editing_and_navigation_keys_decode() {
+        let mut input = Input::default();
+        input.set_keymap(KEYMAP);
+        // Keycodes below are xkb codes; the tests pass evdev codes, which are xkb minus 8.
+        assert_eq!(input.key(23 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Tab));
+        assert_eq!(input.key(119 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Delete));
+        assert_eq!(input.key(110 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Home));
+        assert_eq!(input.key(115 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::End));
+        assert_eq!(input.key(112 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::PageUp));
+        assert_eq!(input.key(117 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::PageDown));
+        assert_eq!(input.key(96 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Function(12)));
     }
 }
