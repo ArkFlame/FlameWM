@@ -7,6 +7,7 @@
 //! carries its device name, or the reason GL could not start.
 
 use super::*;
+use flamewm_api::child_wait;
 use flamewm_render_core::{PixelBackend, PixelOp, RoundedRect};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_int, c_short, c_ulong};
@@ -31,6 +32,12 @@ const MAX_HELPER_MESSAGE: usize = 1 << 30;
 /// The error text of a helper exchange that missed its deadline. `device.rs` matches it to retry
 /// a hardware start that was only slow.
 pub(super) const REPLY_TIMEOUT: &str = "helper reply timed out";
+/// Longest the drop path waits for a killed child to exit. A child in uninterruptible sleep (a GPU
+/// driver lock) ignores SIGKILL until the kernel releases it, and the drop runs on the quick-control
+/// host's thread, so it must not wait for that. Past this bound the child goes to a reaper thread.
+const REAP_WAIT_LIMIT: Duration = Duration::from_millis(100);
+const REAP_FIRST_PAUSE: Duration = Duration::from_millis(2);
+const REAP_MAX_PAUSE: Duration = Duration::from_millis(20);
 
 /// Which GL device the helper child opens. Only hardware GL is started: a software rasteriser
 /// (llvmpipe) is never used, so the child never runs a second software context.
@@ -48,7 +55,8 @@ const TAG_FILL_CLIPPED: u8 = 5;
 
 /// A GPU slot whose device lives in a child process. Dropping it kills the child.
 pub(super) struct RemoteGpu {
-    child: Child,
+    /// `None` only after `Drop` has taken the child to reap it.
+    child: Option<Child>,
     stdin: ChildStdin,
     stdout: ChildStdout,
     device: String,
@@ -71,7 +79,7 @@ impl RemoteGpu {
         let stdin = child.stdin.take().ok_or("helper stdin is missing")?;
         let stdout = child.stdout.take().ok_or("helper stdout is missing")?;
         let mut remote = Self {
-            child,
+            child: Some(child),
             stdin,
             stdout,
             device: String::new(),
@@ -80,7 +88,7 @@ impl RemoteGpu {
         };
         let started = Instant::now();
         pipe_exchange_with_deadline(
-            &mut remote.child,
+            remote.child.as_mut(),
             None,
             &mut remote.stdout,
             &mut remote.reply,
@@ -99,7 +107,7 @@ impl RemoteGpu {
     /// A reply longer than `max_reply` bytes is rejected before its buffer is sized.
     fn exchange(&mut self, max_reply: usize) -> Result<(), String> {
         pipe_exchange_with_deadline(
-            &mut self.child,
+            self.child.as_mut(),
             Some((&mut self.stdin, self.request.as_slice())),
             &mut self.stdout,
             &mut self.reply,
@@ -113,7 +121,7 @@ impl RemoteGpu {
 /// deadline. A child that stops reading stdin or stops replying is killed on timeout, and the
 /// caller turns the error into `FallbackReason::DeviceLost` and paints the frame on the CPU raster.
 fn pipe_exchange_with_deadline(
-    child: &mut Child,
+    child: Option<&mut Child>,
     send: Option<(&mut ChildStdin, &[u8])>,
     stdout: &mut ChildStdout,
     reply: &mut Vec<u8>,
@@ -122,7 +130,10 @@ fn pipe_exchange_with_deadline(
 ) -> Result<(), String> {
     let until = Instant::now() + deadline;
     let outcome = exchange_until(send, stdout, reply, max_reply, until);
-    if matches!(&outcome, Err(error) if error == REPLY_TIMEOUT) {
+    if let Err(error) = &outcome
+        && error == REPLY_TIMEOUT
+        && let Some(child) = child
+    {
         let _ = child.kill();
     }
     outcome
@@ -248,9 +259,24 @@ fn write_frame_until(
 
 impl Drop for RemoteGpu {
     fn drop(&mut self) {
-        // The driver lives only in the child, so killing it is what frees the device memory.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The driver lives only in the child, so killing it is what frees the device memory. A child
+        // stuck in uninterruptible sleep ignores the kill until the kernel releases it, so the drop
+        // waits only a short bounded time and then hands the child to a detached reaper thread.
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        let exited = child_wait::wait_until(
+            &mut child,
+            REAP_WAIT_LIMIT,
+            REAP_FIRST_PAUSE,
+            REAP_MAX_PAUSE,
+        );
+        if matches!(exited, Ok(Some(_))) {
+            return;
+        }
+        // A failed reaper spawn drops the child unreaped; that leaves at most one zombie, never a hang.
+        let _ = child_wait::reap_on_thread(child, "flamewm-gpu-reap".to_owned());
     }
 }
 
@@ -837,7 +863,7 @@ mod tests {
         let mut stdout = child.stdout.take().unwrap();
         let mut reply = Vec::new();
         let outcome = pipe_exchange_with_deadline(
-            &mut child,
+            Some(&mut child),
             Some((&mut stdin, b"exchange")),
             &mut stdout,
             &mut reply,
@@ -857,7 +883,7 @@ mod tests {
         let mut stdout = child.stdout.take().unwrap();
         let mut reply = Vec::new();
         let outcome = pipe_exchange_with_deadline(
-            &mut child,
+            Some(&mut child),
             Some((&mut stdin, b"exchange")),
             &mut stdout,
             &mut reply,
@@ -881,7 +907,7 @@ mod tests {
         let mut reply = Vec::new();
         let started = Instant::now();
         let outcome = pipe_exchange_with_deadline(
-            &mut child,
+            Some(&mut child),
             Some((&mut stdin, b"ping")),
             &mut stdout,
             &mut reply,
@@ -900,7 +926,7 @@ mod tests {
         let mut stdout = child.stdout.take().unwrap();
         let mut reply = Vec::new();
         let outcome = pipe_exchange_with_deadline(
-            &mut child,
+            Some(&mut child),
             None,
             &mut stdout,
             &mut reply,
