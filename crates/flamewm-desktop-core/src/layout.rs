@@ -77,8 +77,14 @@ impl GridConfig {
     #[must_use]
     pub fn pixel_to_cell(self, point: Point) -> Cell {
         self.clamp_cell(Cell::new(
-            (point.x - self.work_area.x).div_euclid(self.cell_width),
-            (point.y - self.work_area.y).div_euclid(self.cell_height),
+            point
+                .x
+                .saturating_sub(self.work_area.x)
+                .div_euclid(self.cell_width),
+            point
+                .y
+                .saturating_sub(self.work_area.y)
+                .div_euclid(self.cell_height),
         ))
     }
 
@@ -132,6 +138,7 @@ pub enum GroupDragError {
 
 /// Move a selected group as one transaction. Relative offsets are preserved, the *whole* bounding
 /// rectangle is clamped into the grid, collision with unselected cells rejects the entire move.
+/// A group whose bounding rectangle cannot fit in the grid is refused as `InvalidGrid`.
 pub fn group_drag_transaction(
     selected: &[DragItem],
     unselected_occupied: &BTreeSet<Cell>,
@@ -170,6 +177,12 @@ pub fn group_drag_transaction(
     }
     if max_row.saturating_add(d_row) >= grid.rows {
         d_row = (grid.rows - 1).saturating_sub(max_row);
+    }
+    // A group wider than the grid, or one holding a cell past its edge, cannot fit after the
+    // clamp above: its leading edge lands below zero. Refuse the move rather than store negative
+    // cells, which the layout loader rejects, so one such drag resets every icon on the next login.
+    if min_column.saturating_add(d_column) < 0 || min_row.saturating_add(d_row) < 0 {
+        return Err(GroupDragError::InvalidGrid);
     }
 
     let mut result = BTreeMap::new();
@@ -346,6 +359,31 @@ mod tests {
         assert_eq!(
             group_drag_transaction(&selected, &occupied, Cell::new(1, 0), grid),
             Err(GroupDragError::Occupied(Cell::new(1, 0)))
+        );
+    }
+
+    #[test]
+    fn group_wider_than_grid_is_refused_instead_of_negative_cells() {
+        // 288 px wide at a 96 px cell: 3 columns. The second item sits past the last column.
+        let grid = GridConfig::compute(Rect::new(0, 0, 288, 480), 100);
+        assert_eq!(grid.columns, 3);
+        let selected = vec![
+            DragItem {
+                id: "a".to_owned(),
+                cell: Cell::new(0, 0),
+            },
+            DragItem {
+                id: "b".to_owned(),
+                cell: Cell::new(3, 0),
+            },
+        ];
+        assert_eq!(
+            group_drag_transaction(&selected, &BTreeSet::new(), Cell::new(0, 0), grid),
+            Err(GroupDragError::InvalidGrid)
+        );
+        assert_eq!(
+            group_drag_transaction(&selected, &BTreeSet::new(), Cell::new(2, 1), grid),
+            Err(GroupDragError::InvalidGrid)
         );
     }
 

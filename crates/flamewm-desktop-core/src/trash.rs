@@ -282,21 +282,26 @@ fn ensure_location(location: &TrashLocation) -> FlameResult<()> {
 }
 
 fn ensure_private_dir(path: &Path) -> FlameResult<()> {
-    if path.exists() {
-        let metadata =
-            fs::symlink_metadata(path).map_err(|error| io_error("stat Trash directory", error))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(FlameError::new(
-                ErrorCode::PermissionDenied,
-                "Trash path is not a safe directory",
-            ));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(FlameError::new(
+                    ErrorCode::PermissionDenied,
+                    "Trash path is not a safe directory",
+                ));
+            }
+            // Every move and empty runs this check: skip the chmod when the folder is already private.
+            if metadata.permissions().mode() & 0o7777 == 0o700 {
+                return Ok(());
+            }
         }
-    } else {
-        fs::create_dir_all(path).map_err(|error| io_error("create Trash directory", error))?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|error| io_error("create Trash directory", error))?;
+        }
+        Err(error) => return Err(io_error("stat Trash directory", error)),
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| io_error("chmod Trash directory", error))?;
-    Ok(())
+        .map_err(|error| io_error("chmod Trash directory", error))
 }
 
 /// Claims a unique Trash name. The `.trashinfo` file is created with `create_new`
