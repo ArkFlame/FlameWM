@@ -27,7 +27,7 @@ impl SharedDisplay {
     pub fn root_geometry(&self) -> Result<(u32, u32), String> {
         unsafe {
             let screen = XDefaultScreen(self.display);
-            crate::device_scale::refresh(self.display);
+            self.refresh_device_scale();
             let width = XDisplayWidth(self.display, screen).max(0) as u32;
             let height = XDisplayHeight(self.display, screen).max(0) as u32;
             if width == 0 || height == 0 {
@@ -38,6 +38,13 @@ impl SharedDisplay {
                 crate::device_scale::from_x_u(height),
             ))
         }
+    }
+
+    /// Re-reads the compositor's `_FLAMEWM_DEVICE_SCALE` from the root window into the cache the
+    /// geometry conversions read. One property round trip.
+    pub fn refresh_device_scale(&self) {
+        // SAFETY: `self.display` is a live connection until `Drop`.
+        unsafe { crate::device_scale::refresh(self.display) };
     }
 
     /// Hands the connection to the caller, who now owns it and must close it with `XCloseDisplay`.

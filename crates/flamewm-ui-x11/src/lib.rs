@@ -471,7 +471,16 @@ where
     R: for<'a> FnMut(&mut UiDocumentView<'a>) -> Result<(), String>,
 {
     install_default_layout_measure();
-    let (runtime, backdrop, drop_target, keyboard_focus, keyboard_capture) = document.into_parts();
+    display.refresh_device_scale();
+    let (mut runtime, backdrop, drop_target, keyboard_focus, keyboard_capture) =
+        document.into_parts();
+    // Window geometry crosses the Xlib boundary in device pixels while this document lays out in
+    // logical pixels (issue #501): rasterise at the XWayland device scale so the logical viewport
+    // and pointer coordinates match the window size. The desktop document works in device pixels
+    // itself and keeps scale 1.0.
+    if !matches!(role, UiWindowRole::Desktop) {
+        runtime.set_ui_scale(flamewm_render_x11::device_scale() as f32)?;
+    }
     let file_drag = drop_target.then(flamewm_render_x11::FileDragSlot::default);
     let mut x11 = x11_config(config, role);
     x11.backdrop = backdrop;
