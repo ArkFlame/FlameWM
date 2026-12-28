@@ -128,7 +128,6 @@ impl Mirror {
     }
 }
 
-/// Writes queued by the engine during a D-Bus turn and applied to `State` afterwards.
 /// What the compositor reports for a queued native display command. `Rejected` keeps the reason,
 /// so the keep error can say why the layout was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +164,7 @@ impl PendingChange {
     }
 }
 
+/// Writes queued by the engine during a D-Bus turn and applied to `State` afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Activate(WindowId),
@@ -318,8 +318,6 @@ pub struct Service {
     network_wake: std::cell::Cell<Option<(Instant, RegistrationToken)>>,
 }
 
-/// The product settings file. The precedence rule is shared with the X11 window manager in
-/// `flamewm_api::paths::settings_path`, so the two sessions cannot resolve different files.
 /// The saved scale of the primary output, read from disk now. `XWayland` clients spawned at `Ready`
 /// must see it before the settings poll runs (issue #501). `None` when no settings file is saved.
 pub(crate) fn saved_primary_scale_percent(
@@ -335,6 +333,8 @@ pub(crate) fn saved_primary_scale_percent(
     Some(settings::scale_or_default(&scales, &key))
 }
 
+/// The product settings file. The precedence rule is shared with the X11 window manager in
+/// `flamewm_api::paths::settings_path`, so the two sessions cannot resolve different files.
 pub(crate) fn settings_path() -> PathBuf {
     flamewm_api::paths::settings_path().0
 }

@@ -272,7 +272,8 @@ impl WorkAreaPort for WaylandDesktop {
     }
 
     /// Panels reserve space through layer-shell and `_NET_WM_STRUT*`, which the compositor already
-    /// folds into the work area. The shell's own reservations are kept so they can be reported back.
+    /// folds into the work area. The shell's reservations are accepted and not stored: work areas
+    /// come from the compositor's own layout.
     fn apply_flame_reservations(&mut self, _reservations: &[(OutputId, Rect)]) -> FlameResult<()> {
         Ok(())
     }
@@ -368,16 +369,15 @@ fn lock_launch_command() -> Option<crate::session_lock::LockCommand> {
 impl SessionPort for WaylandDesktop {
     fn session_capabilities(&self) -> SessionCapabilities {
         let can = |verb| flamewm_api::session::power_command(verb).is_some();
-        let power = |verb| can(verb);
         SessionCapabilities {
             // A compositor-owned `ext-session-lock` exists, but only a lock client that actually
             // launches can secure it: without one the session would be locked with no way back.
             lock: lock_launch_command().is_some(),
             logout: logout_supported(),
-            suspend: power(flamewm_api::session::PowerVerb::Suspend),
+            suspend: can(flamewm_api::session::PowerVerb::Suspend),
             hibernate: hibernate_supported(),
-            reboot: power(flamewm_api::session::PowerVerb::Reboot),
-            shutdown: power(flamewm_api::session::PowerVerb::Poweroff),
+            reboot: can(flamewm_api::session::PowerVerb::Reboot),
+            shutdown: can(flamewm_api::session::PowerVerb::Poweroff),
         }
     }
 

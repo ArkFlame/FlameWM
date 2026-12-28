@@ -548,20 +548,23 @@ impl Service {
         };
         let thumbs = self.thumbs.borrow();
         let highlighted = switcher.order.get(switcher.selected).copied();
-        // Pop in place instead of `mem::take`: that allocated a fresh Vec on every run just to
-        // move the one surviving highlighted id back.
-        while let Some(id) = switcher.dirty.pop() {
+        let Switcher { dirty, pending, .. } = switcher;
+        // `retain` keeps the refreshes still waiting for their due time and moves the due ones to the
+        // capture queue in one pass. A not-yet-due id stays in `dirty` without being revisited.
+        dirty.retain(|id| {
             // A window that is no longer highlighted drops its refresh; highlight queues it again.
-            if Some(id) != highlighted {
-                continue;
+            if Some(*id) != highlighted {
+                return false;
             }
-            if !thumbs.refresh_due(id, now) {
-                switcher.dirty.push(id);
-            } else if !switcher.pending.contains(&id) {
-                switcher.pending.push_back(id);
+            if !thumbs.refresh_due(*id, now) {
+                return true;
             }
-        }
-        !switcher.dirty.is_empty()
+            if !pending.contains(id) {
+                pending.push_back(*id);
+            }
+            false
+        });
+        !dirty.is_empty()
     }
 
     /// Drops listed windows the model no longer holds and republishes only when the list changed.

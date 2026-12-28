@@ -415,7 +415,11 @@ impl Service {
                 let mut slot = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                slot.busy = None;
+                // Clear only this parse's flag: a newer stamp may have claimed the slot while this one
+                // ran, and its busy flag must stay set until that parse finishes.
+                if slot.busy == Some(stamp) {
+                    slot.busy = None;
+                }
                 slot.done = Some((stamp, scales));
             });
         if spawned.is_ok() {

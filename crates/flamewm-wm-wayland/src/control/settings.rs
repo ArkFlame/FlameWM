@@ -329,7 +329,7 @@ pub(super) fn volume_cap(snapshot: &flamewm_api::settings::SettingsSnapshot) -> 
 
 /// The per-output shell scales saved in the `FlameWM` settings file.
 ///
-/// Entries that are not a supported scale are dropped rather than reported, so a corrupt or
+/// A file that fails validation yields no scales at all (see `shell_scales_from`), so a corrupt or
 /// hand-edited value cannot present a scale the rest of the product would reject.
 pub(super) fn saved_shell_scales() -> BTreeMap<String, u16> {
     shell_scales_at(&settings_path())
