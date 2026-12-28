@@ -215,6 +215,12 @@ fn read_entries(dir: &Path) -> Vec<Entry> {
         .filter_map(|item| {
             let item = item.ok()?;
             let name = item.file_name().into_string().ok()?;
+            // An accepted suggestion is sent to the child as typed bytes, and escaping does not neutralise a control
+            // character: a newline would submit the line and an escape or ^C would reach the program. Such names are
+            // never offered, as `drop_text` never pastes them.
+            if name.chars().any(char::is_control) {
+                return None;
+            }
             // The file type comes from the directory read itself; only a symlink needs a stat, to see whether it
             // points at a directory. A symlink to a directory completes with a slash too.
             let is_dir = match item.file_type() {
@@ -528,6 +534,17 @@ mod completion_tests {
         let mut completion = Completion::default();
         let suffix = completion.suffix(1, "sudo apt install ./my", || Some(dir.clone()), &history);
         assert_eq!(suffix, "\\ file.deb");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_with_control_characters_are_never_offered() {
+        // The suffix is written to the child as typed bytes on Tab, so a newline or escape in a name must not be offered.
+        let dir = dir_with("control", &["c\nd"]);
+        let history = empty_history();
+        let mut completion = Completion::default();
+        let suffix = completion.suffix(1, "cat c", || Some(dir.clone()), &history);
+        assert_eq!(suffix, "");
         let _ = fs::remove_dir_all(&dir);
     }
 

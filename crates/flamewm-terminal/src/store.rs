@@ -392,11 +392,20 @@ impl ThemeStore {
 
     /// Copies any theme into a new user theme with a unique name, e.g. `Dark+ copy` or `Dark+ copy 2`.
     pub fn copy_of(&self, source: &Theme) -> io::Result<Theme> {
-        let existing: Vec<String> = self.all_themes().into_iter().map(|t| t.name).collect();
+        let existing = self.all_themes();
+        // User themes are stored under their slug, so a name is free only when no listed theme or file already
+        // uses its stem. Comparing display names alone let `Dark+ copy` collide with a stored `Dark copy`: the save
+        // then refused on every retry, because the counter never moved past that name.
+        let free = |name: &str| {
+            !existing
+                .iter()
+                .any(|t| t.name == name || (!t.builtin && slug(&t.name) == slug(name)))
+                && !self.path_for(name).exists()
+        };
         let base = format!("{} copy", source.name);
         let mut name = base.clone();
         let mut counter = 2;
-        while existing.contains(&name) {
+        while !free(&name) {
             name = format!("{base} {counter}");
             counter += 1;
         }
@@ -444,6 +453,14 @@ impl ThemeStore {
                 "no such user theme",
             ));
         };
+        // A file the listing skipped (unreadable or over the size cap) still owns its stem; writing over it would
+        // destroy a file the user may be repairing by hand.
+        if slug(old) != slug(new) && self.path_for(new).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a theme file already uses this name",
+            ));
+        }
         new.clone_into(&mut theme.name);
         self.write_theme(&theme)?;
         if slug(old) != slug(new) {
@@ -569,6 +586,45 @@ mod tests {
 
         store.delete("Ocean").unwrap();
         assert_eq!(store.user_themes().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_moves_past_a_name_whose_file_stem_is_taken() {
+        let dir = scratch("copy-stem");
+        let store = ThemeStore::new(&dir);
+        let builtins = builtin_themes();
+        let mut taken = builtins[0].clone();
+        taken.name = "Dark copy".into();
+        taken.builtin = false;
+        store.save(&taken).unwrap();
+        // `Dark+ copy` and `Dark copy` both map to the file stem `dark-copy`, so the copy takes the next name.
+        let copy = store.copy_of(&builtins[0]).unwrap();
+        assert_eq!(copy.name, "Dark+ copy 2");
+        assert_eq!(store.user_themes().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_theme_file_is_never_overwritten() {
+        let dir = scratch("copy-corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dark-copy.toml"), "not = [valid").unwrap();
+        let store = ThemeStore::new(&dir);
+        let copy = store.copy_of(&builtin_themes()[0]).unwrap();
+        assert_eq!(copy.name, "Dark+ copy 2");
+        let mut ocean = builtin_themes()[0].clone();
+        ocean.name = "Ocean".into();
+        ocean.builtin = false;
+        store.save(&ocean).unwrap();
+        assert!(
+            store.rename("Ocean", "dark copy").is_err(),
+            "the name's file stem is held by the unreadable file"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("dark-copy.toml")).unwrap(),
+            "not = [valid"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
