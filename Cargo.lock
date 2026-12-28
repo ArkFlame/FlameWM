@@ -877,6 +877,7 @@ dependencies = [
 name = "flamewm-desktop-core"
 version = "0.2.85"
 dependencies = [
+ "chrono",
  "flamewm-api",
  "flamewm-applications",
  "flamewm-ui-core",
@@ -1053,6 +1054,7 @@ dependencies = [
  "flamewm-ui-wayland",
  "rustix 1.1.6",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "xkbcommon",
