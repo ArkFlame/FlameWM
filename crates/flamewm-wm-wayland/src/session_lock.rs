@@ -55,11 +55,11 @@ fn set_session_lock_held(held: bool) {
 }
 
 thread_local! {
-    /// The `ext_session_lock_v1` that owns the confirmed lock. smithay hands every lock request to
-    /// the handler and does not refuse a second one: `SessionLocker::lock` overwrites the owner. So
-    /// the handler must refuse a request while this holder is alive, or any client that can bind the
-    /// global could take over a held session and unlock it. A dead holder (disconnected, so the
-    /// object is gone) is cleared by the next request, which is the crash-recovery takeover.
+    /// The `ext_session_lock_v1` that owns the confirmed lock, mirrored here so the handler can also
+    /// refuse a request while a confirmation is still pending. The vendored smithay already refuses
+    /// a request while its own recorded holder is alive (third_party/smithay FLAMEWM-PATCH, second
+    /// patch); that check runs before the handler and cannot see a pending request. A dead holder
+    /// (disconnected, so the object is gone) does not block, which is the crash-recovery takeover.
     static LOCK_HOLDER: RefCell<Option<ExtSessionLockV1>> = const { RefCell::new(None) };
 }
 

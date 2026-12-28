@@ -234,7 +234,9 @@ fn route_focus_with(
     let routed = if traversal {
         owner.handle_key_in_order(&key.key, shift, order.order(document))
     } else {
-        owner.handle_key_where(document.compiled(), &key.key, shift, |_| true)
+        owner.handle_key_where(document.compiled(), &key.key, shift, |index| {
+            document.is_effectively_visible(index)
+        })
     };
     match routed {
         FocusKey::Moved => {
