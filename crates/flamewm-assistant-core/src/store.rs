@@ -457,13 +457,30 @@ fn read_session(dir: &Path) -> SessionState {
 
 /// Tightens an existing path from a looser mode (an upgrading user) to `mode`.
 ///
+/// Only a regular file or a directory is changed. The change is made on a handle opened without
+/// following links, so a symlink planted at a store name keeps its target's mode.
+///
 /// Best effort: the store stays usable when the chmod is refused.
 fn tighten_mode(path: &Path, mode: u32) {
-    let Ok(meta) = fs::metadata(path) else {
+    // The link check comes first: opening a FIFO would block the caller.
+    let Ok(link) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !(link.is_file() || link.is_dir()) {
+        return;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
         return;
     };
     if meta.permissions().mode() & 0o777 != mode {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
     }
 }
 
@@ -587,6 +604,21 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join(HISTORY_FILE)).unwrap();
         assert!(ChatStore::open(&dir).is_err());
         assert_eq!(fs::read(&outside).unwrap(), b"not a history line");
+    }
+
+    #[test]
+    fn tighten_mode_never_chmods_through_a_symlink() {
+        let dir = test_dir("store-symlink-mode");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        tighten_mode(&link, 0o600);
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]

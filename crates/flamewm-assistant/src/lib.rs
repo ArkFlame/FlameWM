@@ -105,6 +105,48 @@ fn spawn_session_saver(
     (tx, handle)
 }
 
+/// The saves still in flight when the window closes. They are waited for by [`Finish::run`],
+/// after the window is gone and before the instance claim is released, so a new instance never
+/// opens the store while these still write to it.
+struct Finish {
+    store: Arc<Mutex<ChatStore>>,
+    state_dir: PathBuf,
+    writer: Option<thread::JoinHandle<Option<Unsaved>>>,
+    saver: Option<thread::JoinHandle<()>>,
+    /// Taken so that dropping it ends the saver once its queue is written.
+    session_saver: Option<Sender<SessionState>>,
+    unsaved: Option<Unsaved>,
+}
+
+impl Finish {
+    /// Waits for the saves in flight, then makes one last attempt at a refused reply. A reply the
+    /// writer refused comes back from it and takes the place of any other.
+    fn run(mut self) {
+        if let Some(writer) = self.writer.take()
+            && let Ok(Some(kept)) = writer.join()
+        {
+            self.unsaved = Some(kept);
+        }
+        // Dropping the last sender ends the saver after it writes the choices still queued.
+        self.session_saver = None;
+        if let Some(saver) = self.saver.take() {
+            let _ = saver.join();
+        }
+        if let Some(unsaved) = self.unsaved.take() {
+            save_refused_reply(&self.store, &self.state_dir, unsaved);
+        }
+    }
+}
+
+/// One more attempt to save a refused reply before the process exits. The window is gone by
+/// then, so the fsync holds up nothing on screen. A second refusal goes to stderr, because the
+/// notice is no longer shown.
+fn save_refused_reply(store: &Mutex<ChatStore>, dir: &Path, unsaved: Unsaved) {
+    if let Err(error) = append_message(store, dir, unsaved.role, &unsaved.text, unsaved.state) {
+        eprintln!("flamewm-assistant: could not save the reply: {error}");
+    }
+}
+
 /// The pager used while the store lock is busy: it loads nothing, so a scroll moves only within the
 /// messages already on screen or in memory.
 struct NoLoad;
@@ -646,41 +688,20 @@ impl Assistant {
 
     /// The window is closing. Its only speech stop control is the OSD, which closes with it, so
     /// speech stops here; the running turn is cancelled and the working ticker retires.
-    fn close(&mut self) {
+    /// The saves still in flight are handed back as a [`Finish`] rather than waited for here, so
+    /// the window's event loop does not wait on an fsync.
+    fn close(&mut self) -> Finish {
         self.cancel.cancel();
         self.stop_ticker();
         self.stop_speech();
         self.stop_transcription();
-        // The send's writer may still be saving. Joining it makes its outcome final, and a reply it
-        // refused comes back here for the last attempt below.
-        if let Some(writer) = self.writer.take()
-            && let Ok(Some(kept)) = writer.join()
-        {
-            self.unsaved = Some(kept);
-        }
-        // Dropping the last sender ends the saver after it writes the choices still queued.
-        self.session_saver = None;
-        if let Some(saver) = self.saver.take() {
-            let _ = saver.join();
-        }
-        self.save_unsaved_reply();
-    }
-
-    /// One more attempt to save a refused reply before the process exits. The window is gone by
-    /// then, so the fsync holds up nothing on screen. A second refusal goes to stderr, because the
-    /// notice is no longer shown.
-    fn save_unsaved_reply(&mut self) {
-        let Some(unsaved) = self.unsaved.take() else {
-            return;
-        };
-        if let Err(error) = append_message(
-            &self.store,
-            &self.state_dir,
-            unsaved.role,
-            &unsaved.text,
-            unsaved.state,
-        ) {
-            eprintln!("flamewm-assistant: could not save the reply: {error}");
+        Finish {
+            store: Arc::clone(&self.store),
+            state_dir: self.state_dir.clone(),
+            writer: self.writer.take(),
+            saver: self.saver.take(),
+            session_saver: self.session_saver.take(),
+            unsaved: self.unsaved.take(),
         }
     }
 
@@ -1072,7 +1093,9 @@ pub fn run() -> Result<(), String> {
     if instance::claim(&pid_file, Path::new("/proc")) == instance::Claim::Toggled {
         return Ok(());
     }
-    let result = show(state_dir, None);
+    let mut finish = None;
+    let result = show(state_dir, None, &mut finish);
+    finish_saves(finish);
     instance::release(&pid_file);
     result
 }
@@ -1092,7 +1115,9 @@ pub fn run_popover(anchor: popover::Anchor) -> Result<(), String> {
     if instance::claim(&pid_file, Path::new("/proc")) == instance::Claim::Toggled {
         return Ok(());
     }
-    let result = show(state_dir, Some(anchor));
+    let mut finish = None;
+    let result = show(state_dir, Some(anchor), &mut finish);
+    finish_saves(finish);
     instance::release(&pid_file);
     match result {
         Err(error) if error == popover::DISMISSED => Ok(()),
@@ -1113,7 +1138,21 @@ fn default_geometry(area: Rect) -> Rect {
     )
 }
 
-fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), String> {
+/// Waits for the saves a closed window left in flight. Called by the entry points before the
+/// instance claim is released.
+fn finish_saves(finish: Option<Finish>) {
+    if let Some(finish) = finish {
+        finish.run();
+    }
+}
+
+/// Runs the window. Once the loop ends, `finish` holds the saves still in flight; the caller
+/// completes them with [`finish_saves`].
+fn show(
+    state_dir: PathBuf,
+    anchor: Option<popover::Anchor>,
+    finish: &mut Option<Finish>,
+) -> Result<(), String> {
     let theme = initial_settings();
     // Speech on but voice not set up (first run, a restart, or an earlier failure): resume the
     // background setup now. The setup lock makes a second start harmless.
@@ -1282,7 +1321,7 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             Ok(())
         },
     );
-    app.borrow_mut().close();
+    *finish = Some(app.borrow_mut().close());
     result
 }
 
