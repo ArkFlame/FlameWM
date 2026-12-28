@@ -646,12 +646,12 @@ session_preflight_record() { # stage status cause code works degraded [extra]
     line="$prefix FLAMEWM-SESSION-CHAIN stage=$1 status=$2 cause=$3 code=$4 blast_radius=works:$5|degraded:$6 ms=$(chain_ms)"
     [[ -n "${7:-}" ]] && line+=" detail=$7"
     printf '%s\n' "$line" >&2
-    [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
+    [[ -n "$CHAIN_LOG" ]] && log_append "$CHAIN_LOG" "$line"
     # Read-only or absent HOME: the stderr and chain-log copies above still exist; never mkdir "/.local".
     if [[ -n "${HOME:-}${XDG_STATE_HOME:-}" ]]; then
         log_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/flamewm"
         mkdir -p "$log_dir" 2>/dev/null || :
-        printf '%s\n' "$line" >>"$log_dir/session.log" 2>/dev/null || :
+        log_append "$log_dir/session.log" "$line"
     fi
 }
 
