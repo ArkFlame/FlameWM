@@ -684,8 +684,12 @@ impl MprisProvider {
                     self.remove_player(&player);
                     return Ok(());
                 }
-                PendingRequest::Properties { player, .. } => {
-                    self.pending_players.remove(&player);
+                PendingRequest::Properties { player, owner, .. } => {
+                    // Only the owner this request was sent to may free the slot. A late error from a
+                    // replaced owner must not drop the slot the new owner's requests are filling.
+                    if self.owners.get(&player) == Some(&owner) {
+                        self.pending_players.remove(&player);
+                    }
                     return Ok(());
                 }
                 PendingRequest::Action => return Ok(()),
@@ -1187,6 +1191,69 @@ mod tests {
         assert!(!provider.is_connected());
         assert_eq!(provider.players.len(), 0);
         assert_eq!(provider.next_retry_in(Instant::now()), None);
+    }
+
+    #[test]
+    fn stale_properties_error_from_replaced_owner_keeps_new_owner_slot() {
+        let mut provider = offline_provider_for_test();
+        let bus = "org.mpris.MediaPlayer2.restarted";
+        provider.owners.insert(bus.to_owned(), ":1.2".to_owned());
+        provider.pending_players.insert(
+            bus.to_owned(),
+            PendingPlayer {
+                since: Some(Instant::now()),
+                ..PendingPlayer::default()
+            },
+        );
+        provider.pending.insert(
+            7,
+            PendingRequest::Properties {
+                player: bus.to_owned(),
+                interface: MPRIS_ROOT_INTERFACE,
+                owner: ":1.1".to_owned(),
+            },
+        );
+        provider
+            .apply(Incoming::Reply {
+                serial: 7,
+                is_error: true,
+                items: Vec::new(),
+            })
+            .expect("error reply applies");
+        assert!(
+            !provider.pending.contains_key(&7),
+            "the answered serial must be forgotten"
+        );
+        assert!(
+            provider.pending_players.contains_key(bus),
+            "the replaced owner's error must not free the new owner's slot"
+        );
+    }
+
+    #[test]
+    fn properties_error_from_current_owner_frees_its_slot() {
+        let mut provider = offline_provider_for_test();
+        let bus = "org.mpris.MediaPlayer2.current";
+        provider.owners.insert(bus.to_owned(), ":1.3".to_owned());
+        provider
+            .pending_players
+            .insert(bus.to_owned(), PendingPlayer::default());
+        provider.pending.insert(
+            8,
+            PendingRequest::Properties {
+                player: bus.to_owned(),
+                interface: MPRIS_PLAYER_INTERFACE,
+                owner: ":1.3".to_owned(),
+            },
+        );
+        provider
+            .apply(Incoming::Reply {
+                serial: 8,
+                is_error: true,
+                items: Vec::new(),
+            })
+            .expect("error reply applies");
+        assert!(!provider.pending_players.contains_key(bus));
     }
 
     const OFFLINE_CHILD_ENV: &str = "FLAMEWM_MPRIS_ABSENT_BUS_CHILD";
