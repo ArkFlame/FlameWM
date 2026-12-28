@@ -1,12 +1,17 @@
 # Night board
 
-Unit specs: /run/media/linsaftw/SDD/flamewm-targets/night-units/ (kept outside git: some are private).
+## Done
+Wave 1 (about 45 units, all crates) landed, reviewed once, 0.2.85 merged in. Not compiled.
 
-## Running (wave 1)
-wl-input wl-drm wl-blur wl-xwayland wl-protocols wm-x11 window-core shell-start shell-taskbar shell-perf desktop explorer-ops explorer-ui lock session audio netpower platform reactor control api settings settings-core terminal terminal-perf render-core x11-app x11-scroll x11-paint ui-wayland screenshot image archiver finder clipboard assistant widgets osk-ui gpu ui-style packaging docs keyboard-a11y portals-mime startup x11-desktop taskmanager
+## Running
+- XWayland non-blocking start + blur trace: smithay xwm, wm-wayland xwayland.rs, model.rs
+- Blur follows the client (KWin): dock_backdrop.rs, render/mod.rs
+- Per-output frame pacing: resize_pacing.rs, redraw.rs, drm/events.rs, desktop rubber.rs
+- HiDPI popups/dialogs/scale: shell runtime/panels.rs, desktop menus.rs, output_scale.rs
+- Desktop exit flush: desktop main.rs, Cargo.toml
+- Splits: wm-wayland state/, render-x11 app/; settings app_impl, explorer jobs, shell projection/panel
+- Scouts: keyboard a11y, KDE features, CPU/memory
 
 ## Queued
-wl-split split2 integrations-split dedupe panics blocking same-bug kde-parity
-
-## Held until 0.2.85 is committed
-files in that change (blur, Meta key, pointer, menu css)
+- Splits of desktop rubber.rs (after pacing lands)
+- XWayland startup check script run (needs a live session)
