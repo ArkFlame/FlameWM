@@ -61,6 +61,25 @@ pub(crate) fn capture_drawable_rect(
     drawable: u64,
     rect: (i32, i32, u32, u32),
 ) -> Result<BackdropCapture, String> {
+    let mut pixels = Vec::new();
+    let (width, height) = capture_drawable_rect_into(display, drawable, rect, &mut pixels)?;
+    Ok(BackdropCapture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// [`capture_drawable_rect`] into `pixels`, reusing its allocation. A caller that captures the same
+/// rect on every check keeps one buffer, so its pages are not faulted in again each time. Returns the
+/// captured `(width, height)`; on success `pixels` holds `width * height` RGBA8 pixels, and on error
+/// its contents are unspecified.
+pub(crate) fn capture_drawable_rect_into(
+    display: *mut Display,
+    drawable: u64,
+    rect: (i32, i32, u32, u32),
+    pixels: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
     use std::os::raw::{c_int, c_uint, c_ulong};
     let (x, y, width, height) = rect;
     if width == 0 || height == 0 {
@@ -179,7 +198,11 @@ pub(crate) fn capture_drawable_rect(
             return Err("backdrop capture output size overflow".to_string());
         }
     };
-    let mut pixels = vec![0u8; out_len];
+    // Both paths below write every byte of the output, so a buffer of the right length is reused
+    // with its old contents and needs no zeroing.
+    if pixels.len() != out_len {
+        pixels.resize(out_len, 0);
+    }
     let plain_bgrx = bytes_per_pixel == 4
         && byte_order == 0
         && (red_mask, green_mask, blue_mask) == (0xff_0000, 0xff_00, 0xff)
@@ -198,11 +221,7 @@ pub(crate) fn capture_drawable_rect(
             }
         }
         unsafe { XDestroyImage(image) };
-        return Ok(BackdropCapture {
-            width: width_px,
-            height: height_px,
-            pixels,
-        });
+        return Ok((width_px, height_px));
     }
     for (row, out_row) in pixels.chunks_exact_mut(row_out_len).enumerate() {
         let row_base = row.saturating_mul(bytes_per_line);
@@ -239,9 +258,5 @@ pub(crate) fn capture_drawable_rect(
         }
     }
     unsafe { XDestroyImage(image) };
-    Ok(BackdropCapture {
-        width: width_px,
-        height: height_px,
-        pixels,
-    })
+    Ok((width_px, height_px))
 }

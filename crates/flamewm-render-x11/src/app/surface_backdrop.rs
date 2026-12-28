@@ -530,27 +530,34 @@ pub(crate) struct SourceDigest {
 }
 
 impl SourceDigest {
-    /// Digest of the captured `bytes`. One pass, eight bytes per step, with the trailing bytes folded
-    /// one at a time.
+    /// Digest of the captured `bytes`. Each 32-byte block feeds four independent multiply chains per
+    /// lane, so the multiplies pipeline instead of queueing behind one latency-bound chain; the trailing
+    /// bytes fold into the first chain one at a time. Each chain is a bijection of its state for a fixed
+    /// input, and the final `mix64` folds keep that, so any single changed byte changes the digest.
     pub(crate) fn of(bytes: &[u8]) -> Self {
         // Lane 0: FNV-1a 64 prime. Lane 1: golden-ratio multiplier with a rotation after each step.
         const PRIME_A: u64 = 0x0000_0100_0000_01b3;
         const PRIME_B: u64 = 0x9e37_79b9_7f4a_7c15;
-        let (blocks, tail) = bytes.as_chunks::<8>();
-        let mut a = 0xcbf2_9ce4_8422_2325_u64;
-        let mut b = 0x243f_6a88_85a3_08d3_u64;
-        for chunk in blocks {
-            let word = u64::from_le_bytes(*chunk);
-            a = (a ^ word).wrapping_mul(PRIME_A);
-            b = (b ^ word).wrapping_mul(PRIME_B).rotate_left(29);
+        let (blocks, tail) = bytes.as_chunks::<32>();
+        let mut a = [0xcbf2_9ce4_8422_2325_u64; 4];
+        let mut b = [0x243f_6a88_85a3_08d3_u64; 4];
+        for block in blocks {
+            for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+                let word = u64::from_le_bytes(*chunk);
+                a[i] = (a[i] ^ word).wrapping_mul(PRIME_A);
+                b[i] = (b[i] ^ word).wrapping_mul(PRIME_B).rotate_left(29);
+            }
         }
         for &byte in tail {
-            a = (a ^ u64::from(byte)).wrapping_mul(PRIME_A);
-            b = (b ^ u64::from(byte)).wrapping_mul(PRIME_B).rotate_left(29);
+            a[0] = (a[0] ^ u64::from(byte)).wrapping_mul(PRIME_A);
+            b[0] = (b[0] ^ u64::from(byte)).wrapping_mul(PRIME_B).rotate_left(29);
         }
         Self {
             len: bytes.len(),
-            lanes: [mix64(a), mix64(b)],
+            lanes: [
+                a.into_iter().fold(0, |h, s| mix64(h ^ s)),
+                b.into_iter().fold(0, |h, s| mix64(h ^ s)),
+            ],
         }
     }
 }
@@ -580,6 +587,8 @@ pub(crate) struct NodeBackdropCache {
     used: HashSet<u32>,
     /// Scratch for pixmaps freed by the last `finish_frame` / `drain`; reused across frames.
     freed: Vec<Pixmap>,
+    /// Capture buffer for `paint_node_backdrop`: each check refills it, and it is kept between frames.
+    scratch: Vec<u8>,
     /// Set by the planner for one full paint whose command diff proves the backdrops unchanged
     /// (`node_backdrops_proven`). Cleared when that paint ends.
     pub(crate) reuse: bool,
@@ -795,19 +804,24 @@ impl X11App {
         let pixmap = match self.node_backdrops.reused(node, key) {
             Some(pixmap) => pixmap,
             None => {
-                let Ok(capture) = crate::backdrop::capture_drawable_rect(
+                // The readback lands in the cache's scratch buffer, so a check on an unchanged backdrop
+                // allocates nothing and pays only the readback and the digest.
+                if crate::backdrop::capture_drawable_rect_into(
                     self.display,
                     u64::from(self.backbuffer),
                     clip,
-                ) else {
+                    &mut self.node_backdrops.scratch,
+                )
+                .is_err()
+                {
                     return Ok(());
-                };
-                let source = SourceDigest::of(&capture.pixels);
+                }
+                let source = SourceDigest::of(&self.node_backdrops.scratch);
                 match self.node_backdrops.hit(node, key, source) {
                     Some(pixmap) => pixmap,
                     None => {
                         let Some(words) = node_backdrop_words(
-                            &capture.pixels,
+                            &self.node_backdrops.scratch,
                             clip,
                             rect,
                             radius,
@@ -1092,11 +1106,12 @@ mod tests {
     #[test]
     fn source_digest_separates_length_and_any_single_byte_change() {
         // Two lanes plus length: a one-byte change, a changed tail byte and a length change must all
-        // give different digests, and identical bytes must give identical ones.
+        // give different digests, and identical bytes must give identical ones. The indices reach each
+        // of the four sub-chains of the first block, the block boundaries, a middle block and the tail.
         let base: Vec<u8> = (0..1000_u32).map(|i| (i * 31 % 251) as u8).collect();
         let digest = SourceDigest::of(&base);
         assert_eq!(digest, SourceDigest::of(&base));
-        for index in [0, 7, 8, 500, 999] {
+        for index in [0, 7, 8, 16, 24, 31, 32, 500, 991, 999] {
             let mut changed = base.clone();
             changed[index] ^= 0x01;
             assert_ne!(digest, SourceDigest::of(&changed), "byte {index} changed");
