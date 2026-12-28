@@ -500,6 +500,11 @@ fn scanout_one_to_one(state: &State, id: Option<crate::model::WindowId>, output:
     let Some(mode) = output.current_mode() else {
         return false;
     };
+    // On a scaled output a window without a fullscreen fit stays composited: handing its buffer to the
+    // plane froze games until something else on screen redrew.
+    if state.window_fit(id).is_none() && output.current_scale().fractional_scale() != 1.0 {
+        return false;
+    }
     let whole_buffer = with_renderer_surface_state(&surface, |renderer| {
         let logical = renderer.buffer_size()?;
         let whole = smithay::utils::Rectangle::from_size(logical.to_f64());

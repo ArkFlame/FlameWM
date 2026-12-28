@@ -125,6 +125,7 @@ for source in \
     "$ROOT/packaging/icons/flamewm-archiver.svg" \
     "$ROOT/packaging/flamewm-session.desktop" \
     "$ROOT/packaging/menus/flamewm-applications.menu" \
+    "$ROOT/packaging/autostart/flamewm-xembed-tray.desktop" \
     "$ROOT/packaging/notifications/dunstrc" \
     "$ROOT/packaging/pam.d/flamewm-lock" \
     "$PAM_SOURCE" \
@@ -204,6 +205,9 @@ fi
 install -d -m 0755 "$STAGE/etc/xdg/menus"
 install -m 0644 "$ROOT/packaging/menus/flamewm-applications.menu" \
     "$STAGE/etc/xdg/menus/flamewm-applications.menu"
+# XEmbed tray bridge: without this entry apps with legacy tray icons (Steam) never appear.
+install -Dm 0644 "$ROOT/packaging/autostart/flamewm-xembed-tray.desktop" \
+    "$STAGE/etc/xdg/autostart/flamewm-xembed-tray.desktop"
 install -m 0644 "$ROOT/packaging/notifications/dunstrc" "$STAGE/usr/share/flamewm/dunstrc"
 install -d -m 0755 "$STAGE$LIBEXECDIR"
 install -m 0755 "$ROOT/scripts/flamewm-session-wrapper" "$STAGE$LIBEXECDIR/flamewm-session-wrapper"
@@ -307,7 +311,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         grep -Fq '[DEVELOPMENT FAST BUILD - NOT FOR PRODUCTION]' "$STAGE/DEBIAN/control" \
             || fail 'development package label missing from control file'
     fi
-    printf '%s\n' /etc/pam.d/flamewm-lock /etc/xdg/menus/flamewm-applications.menu > "$STAGE/DEBIAN/conffiles"
+    printf '%s\n' /etc/pam.d/flamewm-lock /etc/xdg/menus/flamewm-applications.menu \
+        /etc/xdg/autostart/flamewm-xembed-tray.desktop > "$STAGE/DEBIAN/conffiles"
     chmod 0644 "$STAGE/DEBIAN/conffiles"
     # Maintainer scripts: sources stay non-executable in git (no @exec registry
     # needed); rendered with the libexec path and installed as 0755 in DEBIAN/.
