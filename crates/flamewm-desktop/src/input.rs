@@ -73,20 +73,24 @@ pub(crate) fn handle_desktop_key(
         && state.rename.is_none()
         && state.menu.is_none()
         && state.pending_delete.is_none()
+        && state.menu_rects.is_empty()
         && !sticky::is_editing(state)
         && !state.widgets.is_editing()
     {
-        let indices: Vec<usize> = state
+        // Resolved once in model order. Past the threshold, a confirm holds the batch until accepted.
+        let items: Vec<(DesktopItemKind, PathBuf)> = state
             .model
             .items()
-            .enumerate()
-            .filter(|(_, item)| state.selection.selected().contains(&item.id))
-            .map(|(index, _)| index)
+            .filter(|item| state.selection.selected().contains(&item.id))
+            .map(|item| (item.kind, item.path.clone()))
             .collect();
-        for index in indices {
-            open_item(state, index)?;
+        if items.len() > OPEN_BATCH_CONFIRM_THRESHOLD {
+            state.pending_open_batch = Some(items);
+            state.menu = None;
+            hide_menus(document, state)?;
+            return show_confirm(document, state);
         }
-        return Ok(());
+        return open_batch(state, items);
     }
     // Escape clears the desktop selection when nothing else is editing.
     if key.phase == UiKeyPhase::Press
@@ -113,11 +117,16 @@ pub(crate) fn handle_desktop_key(
     if paths.is_empty() {
         return Ok(());
     }
+    state.pending_open_batch = None;
     state.pending_delete = Some(paths);
     state.menu = None;
     hide_menus(document, state)?;
     show_confirm(document, state)
 }
+
+/// Enter over more selected items than this asks for confirmation first (the file managers' usual
+/// prompt threshold), so one keypress cannot start dozens of applications.
+const OPEN_BATCH_CONFIRM_THRESHOLD: usize = 8;
 
 /// True while a clipboard file read is on a worker thread. A read can hold for up to 30 s (INCR)
 /// and up to 16 MiB, so a second Ctrl+V during it is dropped instead of stacking another worker.

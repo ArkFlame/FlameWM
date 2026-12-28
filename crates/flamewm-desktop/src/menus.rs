@@ -1,4 +1,4 @@
-use super::menu_popup::{MenuPopup, popup_backdrop, with_popup_document};
+use super::menu_popup::{popup_backdrop, with_popup_document, MenuPopup};
 use super::*;
 
 pub(crate) fn hide_menus(
@@ -130,21 +130,30 @@ pub(crate) fn show_confirm(
         bounds.y + (bounds.height - size.1) / 2,
     );
     let placed = clamp_menu_anchor(bounds, Rect::new(center.x, center.y, size.0, size.1), size);
-    document.text(
-        "confirm-text",
-        if state
-            .pending_delete
-            .as_ref()
-            .is_some_and(|paths| paths.len() > 1)
-        {
+    let (text, action_label) = if let Some(items) = state.pending_open_batch.as_ref() {
+        (format!("Open {} items?", items.len()), "Open All")
+    } else if state.pending_delete.as_ref().is_some_and(Vec::is_empty) {
+        (
+            "Empty the Trash? Its items cannot be restored.".to_owned(),
+            "Empty Trash",
+        )
+    } else if state
+        .pending_delete
+        .as_ref()
+        .is_some_and(|paths| paths.len() > 1)
+    {
+        (
             format!(
                 "Move {} items to Trash?",
                 state.pending_delete.as_ref().map_or(0, Vec::len)
-            )
-        } else {
-            "Move to Trash?".to_owned()
-        },
-    )?;
+            ),
+            "Move to Trash",
+        )
+    } else {
+        ("Move to Trash?".to_owned(), "Move to Trash")
+    };
+    document.text("confirm-text", text)?;
+    document.text("confirm-delete", action_label.to_owned())?;
     document.position("desktop-confirm", placed.x as f32, placed.y as f32)?;
     document.size("desktop-confirm", placed.width as f32, placed.height as f32)?;
     projection::project_menu_surface(document, "desktop-confirm", &state.settings)?;
@@ -163,7 +172,10 @@ pub(crate) fn sync_menu(
         // (and backdrop clears) on every projection sync of an ordinary desktop. An open delete
         // confirm owns those rects while the menus are already hidden, so leaving them in place
         // keeps its outside-press close path armed.
-        if state.pending_delete.is_some() || state.menu_rects.is_empty() {
+        if state.pending_delete.is_some()
+            || state.pending_open_batch.is_some()
+            || state.menu_rects.is_empty()
+        {
             return Ok(());
         }
         return hide_menus(document, state);

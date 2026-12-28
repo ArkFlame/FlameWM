@@ -117,6 +117,17 @@ pub(crate) fn empty_home_trash() -> Result<(), String> {
     Ok(())
 }
 
+/// Serialises trash mutations within this process. A move writes its `.trashinfo` before the item
+/// reaches `files/`, so an empty that runs between those steps would delete the new `.trashinfo`
+/// and strand the item. Only the trash workers take this lock; the UI turn never does.
+static TRASH_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_trash_order() -> std::sync::MutexGuard<'static, ()> {
+    TRASH_ORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One detached trash operation. Both variants are unbounded filesystem work on possibly remote
 /// storage, so neither runs on the UI turn.
 pub(crate) enum TrashWork {
@@ -175,11 +186,17 @@ impl TrashJobs {
                     "desktop-trash",
                     move || -> Vec<Result<(), String>> {
                         match work {
-                            TrashWork::MoveToTrash(paths) => paths
-                                .into_iter()
-                                .map(|path| move_entry_to_trash(&path))
-                                .collect(),
-                            TrashWork::EmptyHome => vec![empty_home_trash()],
+                            TrashWork::MoveToTrash(paths) => {
+                                let _order = lock_trash_order();
+                                paths
+                                    .into_iter()
+                                    .map(|path| move_entry_to_trash(&path))
+                                    .collect()
+                            }
+                            TrashWork::EmptyHome => {
+                                let _order = lock_trash_order();
+                                vec![empty_home_trash()]
+                            }
                             TrashWork::CreateShortcut { source, directory } => {
                                 vec![create_shortcut_entry(&source, &directory)]
                             }

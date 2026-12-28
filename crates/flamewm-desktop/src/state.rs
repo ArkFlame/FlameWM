@@ -186,7 +186,10 @@ pub(crate) struct DesktopState {
     /// Sector and accent of the highlight raster already uploaded; an equal pair reuses it.
     pub(crate) wheel_highlight: Option<(usize, [u8; 3])>,
     pub(crate) wheel_mode: WheelMode,
+    /// Paths awaiting the shared confirm. `Some` with no paths is the Empty Trash confirm.
     pub(crate) pending_delete: Option<Vec<PathBuf>>,
+    /// Resolved multi-select open awaiting the shared confirm. Cleared by every `pending_delete` set.
+    pub(crate) pending_open_batch: Option<Vec<(DesktopItemKind, PathBuf)>>,
     pub(crate) last_click: Option<ClickRecord>,
     pub(crate) dirty: Arc<AtomicBool>,
     /// Names the desktop directory watch reported since the last rescan; launcher stamps reuse

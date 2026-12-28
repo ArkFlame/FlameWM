@@ -6,13 +6,13 @@
 //! full-surface damage in the render core.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_render_core::{InteractionState, LayoutEngine, LayoutResult, RuntimeDocument};
 use flamewm_render_core::{Rect as PaintRect, SurfaceDamage};
-use flamewm_ui_document::{UiDocumentView, decode_document};
+use flamewm_ui_document::{decode_document, UiDocumentView};
 
 use super::*;
 use crate::entry::state::DesktopState;
@@ -84,6 +84,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         wheel_highlight: None,
         wheel_mode: Default::default(),
         pending_delete: None,
+        pending_open_batch: None,
         last_click: None,
         dirty: Arc::new(AtomicBool::new(false)),
         changed: Arc::new(Default::default()),

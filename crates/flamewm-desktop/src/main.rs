@@ -338,6 +338,7 @@ pub fn main() -> Result<(), String> {
             wheel_highlight: None,
             wheel_mode: WheelMode::default(),
             pending_delete: None,
+            pending_open_batch: None,
             last_click: None,
             dirty: Arc::clone(&dirty),
             changed: Arc::clone(&changed),

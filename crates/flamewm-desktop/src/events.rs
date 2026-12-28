@@ -117,9 +117,12 @@ pub(crate) fn handle_event(
         if state.widgets.is_editing() {
             return widgets::handle_text_input(action, document, state);
         }
-        if action.text.as_deref() == Some("\u{7f}") && state.pending_delete.is_none() {
+        if action.text.as_deref() == Some("\u{7f}")
+            && state.pending_delete.is_none()
+        {
             let paths = selected_deletable_paths(state);
             if !paths.is_empty() {
+                state.pending_open_batch = None;
                 state.pending_delete = Some(paths);
                 state.menu = None;
                 hide_menus(document, state)?;
@@ -547,6 +550,29 @@ pub(crate) fn open_item(state: &mut DesktopState, index: usize) -> Result<(), St
     else {
         return Ok(());
     };
+    open_entry(state, kind, path)
+}
+
+/// Opens a multi-select batch in model order, one item at a time through the single-open rules.
+/// The batch arrives already resolved, so no per-item index lookup runs.
+pub(crate) fn open_batch(
+    state: &mut DesktopState,
+    items: Vec<(DesktopItemKind, PathBuf)>,
+) -> Result<(), String> {
+    for (kind, path) in items {
+        // Each item supersedes the held open, as a sequence of single opens did.
+        state.deferred_open = None;
+        open_entry(state, kind, path)?;
+    }
+    Ok(())
+}
+
+/// Opens one resolved item; `open_item` and `open_batch` share it.
+fn open_entry(
+    state: &mut DesktopState,
+    kind: DesktopItemKind,
+    path: PathBuf,
+) -> Result<(), String> {
     // A launcher whose first read is still on the launcher worker has no cache entry yet. Hold the
     // open and run it when that read lands (`refresh_launcher_results`), instead of refusing it.
     if open_waits_for_parse(

@@ -195,11 +195,20 @@ pub(crate) fn handle_menu_action(
                 return sync_menu(document, state);
             };
             hide_menus(document, state)?;
+            state.pending_open_batch = None;
             state.pending_delete = Some(vec![path]);
             show_confirm(document, state)?;
         }
         "confirm.trash" => {
-            if let Some(paths) = state.pending_delete.take() {
+            if state.pending_delete.as_ref().is_some_and(Vec::is_empty) {
+                // The empty-trash confirm is the only one that carries no paths.
+                state.pending_delete = None;
+                if let Err(error) = state.trash.submit(TrashWork::EmptyHome) {
+                    report_action_failure("empty trash", error);
+                }
+            } else if let Some(items) = state.pending_open_batch.take() {
+                open_batch(state, items)?;
+            } else if let Some(paths) = state.pending_delete.take() {
                 // The move runs off-turn so a large selection on slow storage cannot freeze the
                 // desktop; the worker wake reports failures and arms the rescan.
                 if let Err(error) = state.trash.submit(TrashWork::MoveToTrash(paths)) {
@@ -212,6 +221,7 @@ pub(crate) fn handle_menu_action(
         }
         "confirm.cancel" => {
             state.pending_delete = None;
+            state.pending_open_batch = None;
             hide_confirm(document, &mut state.menu_rects)?;
         }
         "rename.confirm" => {
@@ -224,10 +234,12 @@ pub(crate) fn handle_menu_action(
             sync_rename_editor(document, state)?;
         }
         "entry.empty-trash" => {
-            // Emptying the trash can delete gigabytes; it never blocks the event turn.
-            state.trash.submit(TrashWork::EmptyHome)?;
+            // Emptying is irreversible: it runs only when the confirm opened here is accepted.
             state.menu = None;
-            sync_menu(document, state)?;
+            hide_menus(document, state)?;
+            state.pending_open_batch = None;
+            state.pending_delete = Some(Vec::new());
+            show_confirm(document, state)?;
         }
         "sticky.menu.delete" | "sticky.menu.yellow" | "sticky.menu.green" | "sticky.menu.pink"
         | "sticky.menu.blue" | "sticky.menu.bold" => {
