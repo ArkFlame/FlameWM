@@ -938,12 +938,19 @@ fn context_state_changed(
                 return;
             }
             if let Some(context) = context_slot.borrow_mut().as_mut() {
+                let refused_hub = hub.clone();
+                // A refused subscription leaves a Ready context that never reports a change, so the
+                // reply is checked and a refusal takes the same reconnect path as a failed context.
                 let _ = context.subscribe(
                     InterestMaskSet::SINK
                         | InterestMaskSet::SOURCE
                         | InterestMaskSet::SINK_INPUT
                         | InterestMaskSet::SERVER,
-                    |_| {},
+                    move |accepted| {
+                        if !accepted {
+                            mark_disconnected(&refused_hub, generation);
+                        }
+                    },
                 );
             }
             restart_timer(&hub.timer, RETRY_TIMER_SEED);

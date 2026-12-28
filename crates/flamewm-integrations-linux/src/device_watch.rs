@@ -102,6 +102,28 @@ pub fn stop_and_join(stop_tx: &OwnedFd, thread: Option<JoinHandle<()>>) {
     }
 }
 
+/// Pause between attempts after a failed `poll`, so a persistent error cannot spin the watch thread.
+pub const POLL_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Waits up to `pause` for the stop pipe and reports whether the watch must end. A failed wait sleeps
+/// the same pause and reports no stop, so the caller's retry loop stays paced.
+pub fn stop_requested_within(stop_rx: &OwnedFd, pause: Duration) -> bool {
+    let mut fds = [PollFd::new(stop_rx, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: pause.as_secs() as _,
+        tv_nsec: pause.subsec_nanos().into(),
+    };
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(_) => fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+        Err(_) => {
+            thread::sleep(pause);
+            false
+        }
+    }
+}
+
 /// Owns the watch thread. Dropping it writes the stop pipe and joins the thread.
 pub struct DeviceWatch {
     stop_tx: OwnedFd,
@@ -130,6 +152,7 @@ impl DeviceWatch {
                 if let Some(socket) = &uevents {
                     fds.push(PollFd::new(socket, PollFlags::IN));
                 }
+                let mut poll_failing = false;
                 loop {
                     let timeout = pending.map(|since| {
                         let left = QUIET.saturating_sub(since.elapsed());
@@ -139,14 +162,21 @@ impl DeviceWatch {
                         }
                     });
                     match poll(&mut fds, timeout.as_ref()) {
-                        Ok(_) => {}
+                        Ok(_) => poll_failing = false,
                         Err(Errno::INTR) => continue,
                         Err(error) => {
-                            // The thread ends here, so this line is the only report of the lost watch.
-                            eprintln!(
-                                "flamewm-integrations-linux: device watch stopped, poll failed: {error}"
-                            );
-                            break;
+                            // Ending the thread here left mount and device changes unseen for the rest of
+                            // the session. Retry on a pause instead, and log only the first failure of a run.
+                            if !poll_failing {
+                                eprintln!(
+                                    "flamewm-integrations-linux: device watch poll failed, retrying: {error}"
+                                );
+                                poll_failing = true;
+                            }
+                            if stop_requested_within(&stop_rx, POLL_RETRY_PAUSE) {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     if fds[0]
@@ -159,11 +189,17 @@ impl DeviceWatch {
                     if fds[1].revents().intersects(PollFlags::PRI | PollFlags::ERR) {
                         pending.get_or_insert_with(Instant::now);
                     }
-                    if let (Some(socket), Some(ready)) = (&uevents, fds.get(2))
-                        && ready.revents().intersects(PollFlags::IN)
-                        && drain_uevents(socket, &mut buffer)
-                    {
-                        pending.get_or_insert_with(Instant::now);
+                    if let (Some(socket), Some(ready)) = (&uevents, fds.get(2)) {
+                        let revents = ready.revents();
+                        // A netlink queue overrun reports ERR and drops uevents, which may have been block
+                        // ones. Draining clears the error, and the overrun itself counts as a change. Without
+                        // this, ERR alone kept `poll` returning at once and the thread spun.
+                        if revents.intersects(PollFlags::IN | PollFlags::ERR) {
+                            let block = drain_uevents(socket, &mut buffer);
+                            if block || revents.intersects(PollFlags::ERR) {
+                                pending.get_or_insert_with(Instant::now);
+                            }
+                        }
                     }
                     if pending.is_some_and(|since| since.elapsed() >= QUIET) {
                         pending = None;
@@ -208,6 +244,14 @@ mod tests {
         assert!(is_rfkill_uevent(switch));
         assert!(!is_rfkill_uevent(battery));
         assert!(!is_rfkill_uevent(b"SUBSYSTEM=rfkillx\0"));
+    }
+
+    #[test]
+    fn stop_requested_within_reports_the_stop_byte_and_otherwise_times_out() {
+        let (stop_rx, stop_tx) = rustix::pipe::pipe().expect("pipe");
+        assert!(!stop_requested_within(&stop_rx, Duration::from_millis(10)));
+        rustix::io::write(&stop_tx, &[1]).expect("write stop byte");
+        assert!(stop_requested_within(&stop_rx, Duration::from_millis(10)));
     }
 
     #[test]

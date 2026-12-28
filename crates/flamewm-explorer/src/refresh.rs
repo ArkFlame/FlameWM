@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::Entry;
 use flamewm_desktop_core::watcher::{WatchEvent, WatchEventKind, reduce};
-use flamewm_integrations_linux::device_watch::stop_and_join;
+use flamewm_integrations_linux::device_watch::{
+    POLL_RETRY_PAUSE, stop_and_join, stop_requested_within,
+};
 use inotify::{Inotify, WatchMask};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -43,6 +45,14 @@ const MASK: WatchMask = WatchMask::CREATE
     .union(WatchMask::CLOSE_WRITE)
     .union(WatchMask::DELETE_SELF)
     .union(WatchMask::MOVE_SELF);
+
+/// Opens an inotify instance and watches `dir` with [`MASK`]. Used at spawn and to re-arm after a
+/// failed read, so both paths watch the same way.
+fn open_watch(dir: &Path) -> io::Result<Inotify> {
+    let inotify = Inotify::init()?;
+    inotify.watches().add(dir, MASK)?;
+    Ok(inotify)
+}
 
 /// Pure coalescing rule: fire once there is a pending change and the quiet period has elapsed
 /// since the last drained batch.
@@ -452,14 +462,16 @@ impl DirWatch {
         notify: impl Fn(Option<Vec<OsString>>) + Send + 'static,
         wakeups: Option<Arc<AtomicUsize>>,
     ) -> io::Result<Self> {
-        let mut inotify = Inotify::init()?;
-        inotify.watches().add(dir, MASK)?;
+        let watched = dir.to_path_buf();
+        let mut inotify = open_watch(dir)?;
         let (stop_rx, stop_tx) = rustix::pipe::pipe().map_err(io::Error::from)?;
         let thread = thread::Builder::new()
             .name("explorer-refresh".into())
             .spawn(move || {
                 flamewm_integrations_linux::background::lower_current_thread();
                 let mut buffer = [0_u8; 4096];
+                // True while `poll` keeps failing; one rescan per failure run, not one per retry.
+                let mut poll_failing = false;
                 // Last drained batch: the quiet deadline counts from here.
                 let mut pending: Option<Instant> = None;
                 // First batch of the current burst: bounds how long continuous churn may defer.
@@ -478,12 +490,19 @@ impl DirWatch {
                         PollFd::new(&stop_rx, PollFlags::IN),
                     ];
                     match poll(&mut fds, timeout.as_ref()) {
-                        Ok(_) => {}
+                        Ok(_) => poll_failing = false,
                         Err(Errno::INTR) => continue,
-                        // The watch is ending: one complete listing shows the final state before it goes silent.
+                        // A failed poll must not end the watch: the listing would stop following the
+                        // directory for the rest of the session. Rescan once, then retry on a pause.
                         Err(_) => {
-                            notify(None);
-                            break;
+                            if !poll_failing {
+                                notify(None);
+                                poll_failing = true;
+                            }
+                            if stop_requested_within(&stop_rx, POLL_RETRY_PAUSE) {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     if let Some(wakeups) = &wakeups {
@@ -501,6 +520,7 @@ impl DirWatch {
                         // a burst larger than the buffer used to return to `poll` for each chunk,
                         // rebuilding the poll set and re-reading the clock every time.
                         let mut had_events = false;
+                        let mut read_failed = false;
                         for _ in 0..MAX_READS_PER_WAKE {
                             match inotify.read_events(&mut buffer) {
                                 Ok(events) => {
@@ -512,11 +532,27 @@ impl DirWatch {
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                                 Err(_) => {
-                                    // A failed read ends the watch: rescan once so the listing cannot stay stale.
-                                    notify(None);
-                                    return;
+                                    read_failed = true;
+                                    break;
                                 }
                             }
+                        }
+                        if read_failed {
+                            // The instance is unusable, so the events it held are gone. Watch again on a
+                            // fresh instance and rescan after it is armed. Only a directory that no
+                            // longer exists ends the watch, and it gets one final listing first.
+                            pending_events.clear();
+                            pending = None;
+                            burst_start = None;
+                            match open_watch(&watched) {
+                                Ok(fresh) => inotify = fresh,
+                                Err(_) => {
+                                    notify(None);
+                                    break;
+                                }
+                            }
+                            notify(None);
+                            continue;
                         }
                         cap_pending_events(&mut pending_events);
                         if had_events {
