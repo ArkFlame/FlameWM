@@ -817,8 +817,11 @@ pub fn select_region<C: Connection + EventFd>(
         u32::from(root.height_in_pixels),
     );
     let mut o = {
-        let fitted = fit(full, root_w, root_h);
-        Overlay::new(conn, screen, fitted.as_ref().unwrap_or(full), false, true)?
+        // Largest view with the frame's aspect ratio: a stretched overlay would distort the preview.
+        // The mapping back to `full` below scales each axis, so the result stays exact.
+        let (view_w, view_h) = view_size(full.width, full.height, root_w, root_h);
+        let fitted = fit(full, view_w, view_h);
+        Overlay::new(conn, screen, fitted.as_ref().unwrap_or(full), true, true)?
     };
     let pens = make_pens(conn, screen, o.win)?;
     let bounds = Rect {
@@ -969,6 +972,25 @@ fn bound_freehand(points: &mut Vec<Point>) {
 }
 
 fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
+    draw_scaled(conn, screen, dst, gc, s, 1.0)
+}
+
+/// A window-pixel size scaled by `scale`, never below one pixel.
+#[must_use]
+fn scaled_px(size: u32, scale: f64) -> u32 {
+    (f64::from(size) * scale).round().max(1.0) as u32
+}
+
+/// `draw` with the pen width, arrow head and pixelate block scaled by `scale`. The editor window
+/// draws at 1; the export passes the capture's size relative to the view.
+fn draw_scaled<C: Connection>(
+    conn: &C,
+    screen: usize,
+    dst: u32,
+    gc: u32,
+    s: &Stroke,
+    scale: f64,
+) -> Result<()> {
     let Some(first) = s.points.first() else {
         return Ok(());
     };
@@ -977,7 +999,10 @@ fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -
         gc,
         &ChangeGCAux::new()
             .foreground(if s.tool == Tool::Blackout { 0 } else { s.color })
-            .line_width(if s.tool == Tool::Blackout { 12 } else { 3 }),
+            .line_width(scaled_px(
+                if s.tool == Tool::Blackout { 12 } else { 3 },
+                scale,
+            )),
     )
     .map_err(err)?;
     match s.tool {
@@ -997,11 +1022,12 @@ fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -
                 let dx = f64::from(last.x) - f64::from(first.x);
                 let dy = f64::from(last.y) - f64::from(first.y);
                 let angle = dy.atan2(dx);
+                let head_len = f64::from(scaled_px(12, scale));
                 // Compute the head offset in i32, then convert: subtracting an i16 offset from
                 // `last` can leave the signed 16-bit range even when both operands fit.
                 let head = |spread: f64| {
-                    let ox = (12.0 * (angle + spread).cos()) as i32;
-                    let oy = (12.0 * (angle + spread).sin()) as i32;
+                    let ox = (head_len * (angle + spread).cos()) as i32;
+                    let oy = (head_len * (angle + spread).sin()) as i32;
                     Some(Point {
                         x: i16::try_from(i32::from(last.x) - ox).ok()?,
                         y: i16::try_from(i32::from(last.y) - oy).ok()?,
@@ -1034,7 +1060,7 @@ fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -
                 .map_err(err)?;
             }
         }
-        Tool::Pixelate => pixelate(conn, screen, dst, gc, s)?,
+        Tool::Pixelate => pixelate(conn, screen, dst, gc, s, scale)?,
         Tool::Ellipse => {
             let cx = f64::midpoint(f64::from(first.x), f64::from(last.x));
             let cy = f64::midpoint(f64::from(first.y), f64::from(last.y));
@@ -1060,8 +1086,8 @@ fn draw<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -
     Ok(())
 }
 
-/// Pixelate block edge, in pixels.
-const PIXEL_BLOCK: usize = 12;
+/// Pixelate block edge, in window pixels.
+const PIXEL_BLOCK: u32 = 12;
 /// Rows above this y are the instruction strip, which is never edited or pixelated.
 const STRIP_H: i32 = 36;
 
@@ -1112,7 +1138,14 @@ fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
 
 /// Reads the stroke's box from `dst`, block-averages it and writes it back. Reading from `dst`
 /// itself keeps stacked pixelation and undo replay consistent with the strokes before it.
-fn pixelate<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
+fn pixelate<C: Connection>(
+    conn: &C,
+    screen: usize,
+    dst: u32,
+    gc: u32,
+    s: &Stroke,
+    scale: f64,
+) -> Result<()> {
     let Some(area) = pixel_box(&s.points) else {
         return Ok(());
     };
@@ -1163,7 +1196,7 @@ fn pixelate<C: Connection>(conn: &C, screen: usize, dst: u32, gc: u32, s: &Strok
         &mut block.rgba,
         usize::from(box_w),
         usize::from(box_h),
-        PIXEL_BLOCK,
+        scaled_px(PIXEL_BLOCK, scale) as usize,
     );
     put_image(conn, screen, dst, gc, &block, false, (at_x, at_y))
 }
@@ -1305,6 +1338,16 @@ fn scale_coord(value: i16, from: u32, to: u32) -> i16 {
     i16::try_from(scaled).unwrap_or(i16::MAX)
 }
 
+/// Size factor from the `view` frame to the `source` frame: the mean of both axis ratios. `view`
+/// keeps the capture's aspect ratio, so the two ratios differ only by rounding.
+#[must_use]
+fn stroke_scale(view: (u32, u32), source: (u32, u32)) -> f64 {
+    if view.0 == 0 || view.1 == 0 {
+        return 1.0;
+    }
+    (f64::from(source.0) / f64::from(view.0) + f64::from(source.1) / f64::from(view.1)) / 2.0
+}
+
 /// `s` with every point moved from the `view` frame into the `source` frame.
 #[must_use]
 fn scale_stroke(s: &Stroke, view: (u32, u32), source: (u32, u32)) -> Stroke {
@@ -1324,8 +1367,8 @@ fn scale_stroke(s: &Stroke, view: (u32, u32), source: (u32, u32)) -> Stroke {
 
 /// The annotated capture at its own size. The editor works in the window that shows the capture
 /// scaled down, so each stroke is replayed here over the full frame with its points scaled from
-/// the `view` size to the source size. Line widths are not scaled: a stroke is thinner in the saved
-/// file than in the window when the capture is larger than the view.
+/// the `view` size to the source size. Pen widths, the arrow head and the pixelate block grow by the
+/// same factor (see [`stroke_scale`]), so a stroke keeps its size relative to the capture.
 fn export_annotated<'a, C: Connection>(
     conn: &C,
     screen: usize,
@@ -1351,8 +1394,16 @@ fn export_annotated<'a, C: Connection>(
         .map_err(err)?;
         put_image(conn, screen, pixmap, gc, source, false, (0, 0))?;
         let source_px = (source.width, source.height);
+        let scale = stroke_scale(view, source_px);
         for stroke in history {
-            draw(conn, screen, pixmap, gc, &scale_stroke(stroke, view, source_px))?;
+            draw_scaled(
+                conn,
+                screen,
+                pixmap,
+                gc,
+                &scale_stroke(stroke, view, source_px),
+                scale,
+            )?;
         }
         let pixels = conn
             .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, width, height, u32::MAX)
