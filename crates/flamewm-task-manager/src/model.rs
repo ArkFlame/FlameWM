@@ -82,7 +82,8 @@ pub struct Sampler {
     user_read_at: Option<Instant>,
     /// Set when a sampled pid's uid is missing from `user_cache`; cleared by the next re-read.
     user_miss: bool,
-    prev_net: Option<(u64, u64, Instant)>,
+    /// Physical-interface totals of the last good sample and when they were read.
+    prev_net: Option<(NetTotals, Instant)>,
     /// Highest-CPU processes of the last sample, ascending. Read `/proc/<pid>/stat` every tick.
     /// A sorted `Vec` is probed by the pid walk with one forward index and no hashing.
     hot: Vec<u32>,
@@ -530,17 +531,26 @@ fn memory(text: &str) -> (u64, u64, u64, u64) {
         swap_total.saturating_sub(swap_free),
     )
 }
-/// Whether an interface counts its own bytes. Wired (`eth*`, `en*`) and wireless (`wl*`) NICs do;
-/// loopback, bridges, veths and tunnels are left out because their bytes re-cross a physical NIC
-/// (or never leave the host). Virtual names outside these prefixes are excluded too.
+/// Whether an interface counts its own bytes. Wired (`eth*`, `en*`), wireless (`wl*`) and cellular
+/// modems (`ww*`: `wwan0`, predictable `wwp*`) do; loopback, bridges, veths and tunnels are left out
+/// because their bytes re-cross a physical NIC (or never leave the host). Virtual names outside
+/// these prefixes are excluded too.
 fn is_physical_interface(name: &str) -> bool {
-    ["eth", "en", "wl"]
+    ["eth", "en", "wl", "ww"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// Byte totals of the physical interfaces in `/proc/net/dev`, and how many interfaces they sum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetTotals {
+    pub rx: u64,
+    pub tx: u64,
+    pub interfaces: usize,
+}
+
 /// Received and transmitted byte totals of physical interfaces in `/proc/net/dev`.
-pub fn parse_net_dev(text: &str) -> (u64, u64) {
+pub fn parse_net_dev(text: &str) -> NetTotals {
     text.lines()
         .skip(2)
         .filter_map(|line| {
@@ -553,9 +563,26 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
             let tx = fields.nth(7)?.parse::<u64>().ok()?;
             Some((rx, tx))
         })
-        .fold((0, 0), |(rx, tx), (r, t)| {
-            (rx.saturating_add(r), tx.saturating_add(t))
+        .fold(NetTotals::default(), |totals, (rx, tx)| NetTotals {
+            rx: totals.rx.saturating_add(rx),
+            tx: totals.tx.saturating_add(tx),
+            interfaces: totals.interfaces + 1,
         })
+}
+
+/// Receive and transmit rates in bytes per second between two samples of the physical totals.
+/// `None` when the interface count changed: a NIC that appeared (dock, USB adapter, modem) carries its
+/// whole lifetime counter, which would land in one interval as a spike, and one that vanished would
+/// read as a drop. `None` too when no time passed. A counter that went backwards yields 0. A swap of
+/// one interface for another in the same tick is not detected; it is rare and only costs one spike.
+pub fn net_rates(prev: &NetTotals, now: &NetTotals, seconds: f64) -> Option<(f64, f64)> {
+    if prev.interfaces != now.interfaces || seconds <= 0.0 {
+        return None;
+    }
+    Some((
+        now.rx.saturating_sub(prev.rx) as f64 / seconds,
+        now.tx.saturating_sub(prev.tx) as f64 / seconds,
+    ))
 }
 /// Uid to name from `/etc/passwd` only. Accounts served by NSS alone (SSSD, LDAP, systemd dynamic
 /// users) are not listed here and keep showing their number: a known limit, not a retry target.
@@ -650,7 +677,7 @@ impl Sampler {
             memory(read_text(&mut self.text, "/proc/meminfo"));
         let load = load_summary(read_text(&mut self.text, "/proc/loadavg"));
         let uptime = uptime_text(read_text(&mut self.text, "/proc/uptime"));
-        let (rx, tx) = parse_net_dev(read_text(&mut self.text, "/proc/net/dev"));
+        let net = parse_net_dev(read_text(&mut self.text, "/proc/net/dev"));
         let sampled = Instant::now();
         let mut result = Snapshot {
             mem_total,
@@ -721,16 +748,17 @@ impl Sampler {
         // A failed or non-UTF-8 read yields (0, 0), and a counter that restarts from zero would be
         // diffed against the old sum: both would write a false baseline and make the next good
         // sample a spike of the whole accumulated total. Keep the old baseline instead; the same
-        // goes for the CPU counters, whose failed read has `total == 0`.
-        if rx != 0 || tx != 0 {
-            if let Some((prev_rx, prev_tx, at)) = self.prev_net {
-                let seconds = sampled.duration_since(at).as_secs_f64();
-                if seconds > 0.0 {
-                    result.net_rx = rx.saturating_sub(prev_rx) as f64 / seconds;
-                    result.net_tx = tx.saturating_sub(prev_tx) as f64 / seconds;
-                }
+        // goes for the CPU counters, whose failed read has `total == 0`. A changed interface count
+        // (see `net_rates`) also re-baselines without a rate for that one interval.
+        if net.rx != 0 || net.tx != 0 {
+            if let Some((prev, at)) = self.prev_net
+                && let Some((rx, tx)) =
+                    net_rates(&prev, &net, sampled.duration_since(at).as_secs_f64())
+            {
+                result.net_rx = rx;
+                result.net_tx = tx;
             }
-            self.prev_net = Some((rx, tx, sampled));
+            self.prev_net = Some((net, sampled));
         }
         if now.total != 0 {
             self.prev_global = Some(now);
@@ -1314,13 +1342,65 @@ mod tests {
     #[test]
     fn net_dev_totals_skip_loopback_and_header() {
         let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n  eth0: 1000 10 0 0 0 0 0 0 250 3 0 0 0 0 0 0\n wlan0: 24 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(text), (1024, 256));
-        assert_eq!(parse_net_dev(""), (0, 0));
+        assert_eq!(
+            parse_net_dev(text),
+            NetTotals {
+                rx: 1024,
+                tx: 256,
+                interfaces: 2
+            }
+        );
+        assert_eq!(parse_net_dev(""), NetTotals::default());
     }
     #[test]
     fn net_dev_totals_count_only_physical_interfaces() {
         let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n docker0: 700 7 0 0 0 0 0 0 800 8 0 0 0 0 0 0\n  br-1f2e: 300 3 0 0 0 0 0 0 300 3 0 0 0 0 0 0\n veth1a2b: 200 2 0 0 0 0 0 0 200 2 0 0 0 0 0 0\n virbr0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n     wg0: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0\n  enp3s0: 1000 10 0 0 0 0 0 0 250 3 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(text), (1000, 250));
+        assert_eq!(
+            parse_net_dev(text),
+            NetTotals {
+                rx: 1000,
+                tx: 250,
+                interfaces: 1
+            }
+        );
+    }
+    #[test]
+    fn net_dev_totals_count_cellular_modem() {
+        let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n  wwan0: 4000 4 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n wwp0s20u4: 100 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n";
+        assert_eq!(
+            parse_net_dev(text),
+            NetTotals {
+                rx: 4100,
+                tx: 2050,
+                interfaces: 2
+            }
+        );
+    }
+    #[test]
+    fn net_rates_hold_only_for_a_stable_interface_set() {
+        let before = NetTotals {
+            rx: 100,
+            tx: 10,
+            interfaces: 2,
+        };
+        let after = NetTotals {
+            rx: 300,
+            tx: 30,
+            interfaces: 2,
+        };
+        assert_eq!(net_rates(&before, &after, 2.0), Some((100.0, 10.0)));
+        // A NIC appearing brings its lifetime counter: no rate for that interval.
+        let docked = NetTotals {
+            rx: 5_000_000_000,
+            tx: 1_000_000_000,
+            interfaces: 3,
+        };
+        assert_eq!(net_rates(&after, &docked, 1.0), None);
+        // A NIC leaving changes the set too.
+        assert_eq!(net_rates(&docked, &after, 1.0), None);
+        assert_eq!(net_rates(&before, &after, 0.0), None);
+        // A counter that went backwards (driver reset) reads as zero, not a wrap.
+        assert_eq!(net_rates(&after, &before, 1.0), Some((0.0, 0.0)));
     }
     #[test]
     fn user_table_refresh_is_rate_limited_to_misses() {

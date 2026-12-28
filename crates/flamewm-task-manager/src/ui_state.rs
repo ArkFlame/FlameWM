@@ -219,14 +219,15 @@ fn scratch(args: std::fmt::Arguments<'_>) -> Option<Scratch> {
 }
 
 /// Formats a memory size into the reused buffer, returning whether the text moved; `text_ref`
-/// then skips unchanged cells. An equal rendering keeps the buffer (no clear/refill).
+/// then skips unchanged cells. An equal rendering keeps the buffer (no clear/refill). The divisors
+/// are binary (1024 and 1024²), so the unit labels are `MiB` and `GiB`, not `MB` and `GB`.
 pub(crate) fn memory_text_into(out: &mut String, kib: u64) -> bool {
-    let gb = kib as f64 / 1_048_576.0;
-    let mb = kib as f64 / 1024.0;
+    let gib = kib as f64 / 1_048_576.0;
+    let mib = kib as f64 / 1024.0;
     let args = if kib >= 1024 * 1024 {
-        format_args!("{gb:.2} GB")
+        format_args!("{gib:.2} GiB")
     } else {
-        format_args!("{mb:.1} MB")
+        format_args!("{mib:.1} MiB")
     };
     match scratch(args) {
         Some(text) if text.as_str() == out => false,
@@ -237,12 +238,32 @@ pub(crate) fn memory_text_into(out: &mut String, kib: u64) -> bool {
         }
         None => {
             out.clear();
-            if kib >= 1024 * 1024 {
-                let _ = write!(out, "{:.2} GB", kib as f64 / 1_048_576.0);
-            } else {
-                let _ = write!(out, "{:.1} MB", kib as f64 / 1024.0);
-            }
+            let _ = out.write_fmt(args);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_text_tests {
+    use super::memory_text_into;
+
+    #[test]
+    fn memory_labels_match_binary_divisors() {
+        let mut text = String::new();
+        assert!(memory_text_into(&mut text, 1536));
+        assert_eq!(text, "1.5 MiB");
+        assert!(memory_text_into(&mut text, 2 * 1024 * 1024));
+        assert_eq!(text, "2.00 GiB");
+        assert!(memory_text_into(&mut text, 0));
+        assert_eq!(text, "0.0 MiB");
+    }
+
+    #[test]
+    fn unchanged_rendering_reports_no_move() {
+        let mut text = String::new();
+        assert!(memory_text_into(&mut text, 4096));
+        assert!(!memory_text_into(&mut text, 4096));
+        assert_eq!(text, "4.0 MiB");
     }
 }
