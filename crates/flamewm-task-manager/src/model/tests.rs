@@ -95,6 +95,60 @@ fn fallback_terminate_resumes_a_stopped_child() {
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
 }
 
+#[test]
+fn pause_and_resume_refuse_stale_identity_and_protected_pids_without_signalling() {
+    use rustix::process::{WaitOptions, waitpid};
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = child_start(pid);
+    let stale_pause = pause(pid, start ^ 1);
+    let stale_resume = resume(pid, start ^ 1);
+    // A refused request sends nothing, so no stop or continue report is pending. WNOHANG keeps
+    // this check from blocking; the round-trip test below proves a delivered signal is reported.
+    let pending = waitpid(
+        Pid::from_raw(pid as i32),
+        WaitOptions::UNTRACED | WaitOptions::CONTINUED | WaitOptions::NOHANG,
+    )
+    .unwrap();
+    assert!(pending.is_none(), "a refused request must send no signal");
+    assert_eq!(stale_pause, Err("Process exited or PID changed".into()));
+    assert_eq!(stale_resume, Err("Process exited or PID changed".into()));
+    assert!(pause(std::process::id(), 0).is_err());
+    assert!(resume(std::process::id(), 0).is_err());
+    assert!(pause(1, 0).is_err());
+    assert!(resume(1, 0).is_err());
+    assert_eq!(terminate(pid, start), Ok(()));
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
+}
+
+#[test]
+fn pause_stops_and_resume_continues_the_matching_child() {
+    use rustix::process::{WaitOptions, waitpid};
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = child_start(pid);
+    let target = Pid::from_raw(pid as i32);
+    assert_eq!(pause(pid, start), Ok(()));
+    // Blocking wait for the stop report; WUNTRACED does not reap the child.
+    let stopped = waitpid(target, WaitOptions::UNTRACED).unwrap();
+    assert!(stopped.is_some_and(|(_, status)| status.stopped()));
+    assert_eq!(resume(pid, start), Ok(()));
+    let continued = waitpid(target, WaitOptions::CONTINUED).unwrap();
+    assert!(continued.is_some_and(|(_, status)| !status.stopped()));
+    assert_eq!(terminate(pid, start), Ok(()));
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
+}
+
 fn child_start(pid: u32) -> u64 {
     let stat = fs::read(format!("/proc/{pid}/stat")).unwrap();
     parse_stat_bytes(pid, &stat, 0, None).unwrap().start

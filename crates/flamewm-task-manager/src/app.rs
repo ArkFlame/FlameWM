@@ -36,7 +36,8 @@ const BODY_BORDER: u32 = 1;
 const LIST_TOP: u32 = BODY_BORDER + 50 + 196 + 46 + 1 + 4;
 const FIXED_HEIGHT: u32 = LIST_TOP + 30 + BODY_BORDER;
 const MENU_WIDTH: f32 = 215.0;
-const MENU_HEIGHT: f32 = 320.0;
+// 11 rows at 31px, two 1px separators with 5px margins, padding and border: about 375px.
+const MENU_HEIGHT: f32 = 384.0;
 const NICE_LEVELS: [(i32, &str); 5] = [
     (-5, "Above normal priority"),
     (0, "Normal priority"),
@@ -1258,6 +1259,8 @@ impl Application {
         let protected = Self::protected(pid).is_some();
         doc.visible("menu-end", !protected)?;
         doc.visible("menu-kill", !protected)?;
+        doc.visible("menu-stop", !protected)?;
+        doc.visible("menu-continue", !protected)?;
         // The menu strings depend only on PID, nice value, name and the open confirmation. A
         // sample that leaves them unchanged keeps the strings already in the document.
         if self.menu_text.as_ref().is_some_and(|(p, n, s, c)| {
@@ -1450,6 +1453,8 @@ impl Application {
                 }
                 "tm.terminate" => self.ask(ConfirmAction::Terminate),
                 "tm.kill" => self.ask(ConfirmAction::Kill),
+                "tm.stop" => self.pause_selected(false),
+                "tm.continue" => self.pause_selected(true),
                 "tm.confirm-terminate" => self.dispatch(ConfirmAction::Terminate),
                 "tm.confirm-kill" => self.dispatch(ConfirmAction::Kill),
                 _ => {
