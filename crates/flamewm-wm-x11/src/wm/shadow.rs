@@ -1045,6 +1045,9 @@ impl<C: Connection> Wm<'_, C> {
         let mut pixels = crate::frame::shadow::snapshot_base(w, h);
         // Read only the ring: the bands outside the frame rect and the corner squares that hold
         // the rounded notches. The frame's interior is covered by the window and never shaded.
+        // Every GetImage is sent before the first reply is read: one round trip for the whole ring,
+        // not one per band. A failed reply still yields `None`, as before.
+        let mut requests = Vec::new();
         for (bx, by, bw, bh) in crate::frame::shadow::ring_read_rects(rect, frame, radius) {
             // Intersect with the desktop surface, in root space.
             let x0 = (rect.x + bx).max(desktop.x);
@@ -1055,19 +1058,19 @@ impl<C: Connection> Wm<'_, C> {
                 continue;
             }
             let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            let Ok(reply) = self
-                .conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    desktop.pixmap,
-                    (x0 - desktop.x) as i16,
-                    (y0 - desktop.y) as i16,
-                    cw as u16,
-                    ch as u16,
-                    u32::MAX,
-                )?
-                .reply()
-            else {
+            let cookie = self.conn.get_image(
+                ImageFormat::Z_PIXMAP,
+                desktop.pixmap,
+                (x0 - desktop.x) as i16,
+                (y0 - desktop.y) as i16,
+                cw as u16,
+                ch as u16,
+                u32::MAX,
+            )?;
+            requests.push((cookie, x0, y0, cw, ch));
+        }
+        for (cookie, x0, y0, cw, ch) in requests {
+            let Ok(reply) = cookie.reply() else {
                 return Ok(None);
             };
             if !matches!(reply.depth, 24 | 32) || reply.data.len() != cw * ch * 4 {
