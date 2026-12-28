@@ -55,7 +55,7 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libgles2 | libglvnd | Depends | Wayland GLES renderer (probe requires it on both backends); flamewm-apps GPU blur (dlopen, CPU fallback) | Wayland session fails its probe; X11 uses CPU blur |
 | libegl-mesa0 | mesa | Depends | Mesa EGL vendor library that glvnd loads behind libegl1 (Wayland EGL renderer) | No Mesa EGL vendor; Wayland session fails its probe |
 | libgl1-mesa-dri | mesa | Depends | Mesa DRI and Gallium drivers loaded by libgbm and EGL (Wayland DRM backend, GPU blur) | No hardware or software GL driver; Wayland DRM session fails its probe |
-| python3 | python | Depends | packaging/libexec flamewm-desktop-services (autostart, polkit, notifications bridge) | Session starts without the services bridge (degraded) |
+| python3 | python | Depends | `tools/flamewm_desktop_services.py`, installed as `usr/libexec/flamewm/flamewm-desktop-services` (autostart, polkit, notifications bridge) | Session starts without the services bridge (degraded) |
 | xwayland | xorg-xwayland | Depends | flamewm-wayland spawns Xwayland for X11 clients (probe requires it) | Wayland session fails its probe; X11 session unaffected |
 | xclip | xclip | Depends | Helper Claude Code (and other X11 clients) run to read a pasted image/png from CLIPBOARD on X11/XWayland; FlameWM children get DISPLAY only, so this is the reader | Pasting a screenshot into Claude Code reports "Install xclip" and reads nothing |
 | xkb-data | xkeyboard-config | Depends | XKB rules, symbols and models read by libxkbcommon keymap compile (Wayland DRM and nested keyboard) | No keymap: keyboard input is dead on the Wayland path |

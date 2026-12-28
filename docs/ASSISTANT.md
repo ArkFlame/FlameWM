@@ -8,12 +8,16 @@ The ARK AI window chats with two OpenAI-compatible providers. Both use one clien
 | Provider | Endpoint | Key | Detection |
 |---|---|---|---|
 | ARK AI (default) | `https://ai.arkflame.com/v1` | `assistant.apiKey` in Settings, or the public default key | Always listed. Models from `GET /models`, fallback `lite`, `flash`, `pro` |
-| Hermes | `http://127.0.0.1:8645/v1` | Dummy bearer, the proxy ignores it | Probed when the window opens and when the model menu opens |
+| Hermes | `http://127.0.0.1:8645/v1` | Dummy bearer, the proxy ignores it | Probed at the start of each turn while Hermes is selected. Opening the window or the model menu does not probe |
 
-- The Hermes probe is `GET /health`, then `GET /v1/models`, each limited to 2 s. It counts as a
+- The Hermes probe is `GET /health`, then `GET /v1/models`, each limited to 300 ms (`PROBE_LIMIT` in
+  `crates/flamewm-assistant-core/src/hermes.rs`). It counts as a
   model proxy only when `status` is `ok`, `platform` is absent, `upstream` is set, and
   `authenticated` is not `false`. HTML, a non-JSON model list or an empty list means not running.
-- The Hermes group appears in the model menu only while the probe succeeds.
+- The Hermes group appears in the model menu only after a Hermes turn's probe succeeds: the result
+  arrives as `Msg::Proxy` and sets `proxy` in `flamewm-assistant/src/lib.rs`. Until then the menu
+  lists ARK AI only, so a user on ARK cannot reach Hermes from the menu. Known gap: the probe should
+  also run when the window or menu opens.
 - Test hooks: `FLAMEWM_ASSISTANT_ARK_BASE` and `FLAMEWM_ASSISTANT_PROXY_URL`. Each accepts only
   `http://127.0.0.1` or `http://localhost`. Other hosts are ignored.
 - Only `https`, or `http` on 127.0.0.1 or localhost, is accepted, so a key never travels in cleartext.
