@@ -535,21 +535,27 @@ fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, h
         let restore_target = target.clone();
         let restore_hub = hub.clone();
         let mut rewrites: Vec<StreamRestoreInfo<'static>> = Vec::new();
-        let _restore = restore_reader.read(move |result| match result {
-            ListResult::Item(info) => {
-                if let Some(entry) = restore_rewrite(role, info, &restore_target) {
-                    rewrites.push(entry);
+        // Once the server rejected the read, a further read on this connection would only add one
+        // rejected request per default selection. Stream moves below still run without it.
+        let reads_allowed = lock(&hub.restore_refusals).reads_allowed();
+        let _restore = reads_allowed.then(|| {
+            restore_reader.read(move |result| match result {
+                ListResult::Item(info) => {
+                    if let Some(entry) = restore_rewrite(role, info, &restore_target) {
+                        rewrites.push(entry);
+                    }
                 }
-            }
-            ListResult::End => {
-                let batch = std::mem::take(&mut rewrites);
-                write_restore_batch(&mut restore_writer, &restore_hub, &restore_target, batch);
-            }
-            ListResult::Error => {
-                if !STREAM_RESTORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
-                    eprintln!("flamewm-integrations-linux: stream restore unavailable");
+                ListResult::End => {
+                    let batch = std::mem::take(&mut rewrites);
+                    write_restore_batch(&mut restore_writer, &restore_hub, &restore_target, batch);
                 }
-            }
+                ListResult::Error => {
+                    lock(&restore_hub.restore_refusals).note_extension_missing();
+                    if !STREAM_RESTORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!("flamewm-integrations-linux: stream restore unavailable");
+                    }
+                }
+            })
         });
         let stream_target = target.clone();
         let _streams: Box<dyn std::any::Any> = match role {
@@ -695,9 +701,23 @@ struct RestoreRefusals {
     last_logged: Option<Instant>,
     /// Refusals counted since the last logged line.
     skipped: u32,
+    /// Set when the server rejects the stream-restore read itself: the extension is absent on this
+    /// connection, so every later read gets the same rejection. Cleared with the rest of this struct
+    /// on reconnect, which is when a server could have gained the module.
+    extension_missing: bool,
 }
 
 impl RestoreRefusals {
+    /// False once the server reported the stream-restore extension missing on this connection.
+    fn reads_allowed(&self) -> bool {
+        !self.extension_missing
+    }
+
+    /// Latches the missing extension for this connection, so later selections skip the read.
+    fn note_extension_missing(&mut self) {
+        self.extension_missing = true;
+    }
+
     /// True while a rewrite of `name` to `target` is inside its cooldown.
     fn is_cooling(&self, name: &str, target: &str, now: Instant) -> bool {
         self.refused
@@ -2042,6 +2062,16 @@ mod tests {
             "speakers",
             now + RESTORE_REFUSAL_COOLDOWN
         ));
+    }
+
+    #[test]
+    fn missing_restore_extension_stops_reads_for_this_connection_only() {
+        let mut refusals = RestoreRefusals::default();
+        assert!(refusals.reads_allowed());
+        refusals.note_extension_missing();
+        assert!(!refusals.reads_allowed());
+        // A reconnect installs a fresh default (`install_context_locked`), so the probe is sent again.
+        assert!(RestoreRefusals::default().reads_allowed());
     }
 
     #[test]
