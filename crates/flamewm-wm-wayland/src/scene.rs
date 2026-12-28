@@ -282,10 +282,19 @@ fn fullscreen_cover_in_stack(
 /// only when it has a `wl_surface` and a model entry (it `continue`s past anything else), so a cover
 /// without either hides nothing beneath it. Pure, like `fullscreen_cover_on`.
 pub(crate) fn walk_cover_on(state: &State, output: &Output) -> Option<WindowId> {
-    let covering = fullscreen_cover_on(state, output)?;
-    state.window_wl_surface(covering)?;
-    state.model.get(covering)?;
-    Some(covering)
+    live_cover(fullscreen_cover_on(state, output), |id| {
+        state.window_wl_surface(id).is_some() && state.model.get(id).is_some()
+    })
+}
+
+/// Keeps `covering` only when `live` confirms the walk would emit it (a surface and a model entry).
+/// The walk skips any other window, so a cover it cannot emit hides nothing beneath it. Pure, so the
+/// rule is testable without a `State`.
+pub(crate) fn live_cover(
+    covering: Option<WindowId>,
+    live: impl FnOnce(WindowId) -> bool,
+) -> Option<WindowId> {
+    covering.filter(|&id| live(id))
 }
 
 /// Whether every output has a walk cover, so an entry the walk drops beneath a cover (a Dock or a
@@ -371,7 +380,11 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
     }
     // A fullscreen window covering THIS output hides its panels (Top layers) and docks, as in KWin:
     // they do not paint or take pointer input over a game. Only that output is affected.
-    let covering = covering_fullscreen(state, output);
+    // Same occlusion update `covering_fullscreen` runs. The cover is the one `walk_cover_on` accepts, so a
+    // fullscreen window the walk skips (no surface yet, or no model entry) does not push the Top layers
+    // and docks beneath every managed window on this output.
+    xwayland_occlusion::update(state);
+    let covering = walk_cover_on(state, output);
     let fullscreen_top = covering.is_some();
     // 1. Overlay layer surfaces always lead; Top layer surfaces follow unless fullscreen covers them.
     {
@@ -867,7 +880,9 @@ mod tests {
 
 #[cfg(test)]
 mod cover_tests {
-    use super::{fullscreen_cover_in_stack, hides_everything_below, rect_covers_output};
+    use super::{
+        fullscreen_cover_in_stack, hides_everything_below, live_cover, rect_covers_output,
+    };
     use crate::model::Mode;
     use crate::model::Rect;
 
@@ -876,6 +891,13 @@ mod cover_tests {
         assert!(hides_everything_below(Some(7), 7));
         assert!(!hides_everything_below(Some(7), 3));
         assert!(!hides_everything_below(None, 7));
+    }
+
+    #[test]
+    fn a_cover_the_walk_cannot_emit_hides_nothing() {
+        assert_eq!(live_cover(Some(7), |id| id == 7), Some(7));
+        assert_eq!(live_cover(Some(7), |_| false), None);
+        assert_eq!(live_cover(None, |_| true), None);
     }
 
     #[test]
