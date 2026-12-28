@@ -175,6 +175,13 @@ pub fn output_removed(state: &mut impl GammaControlHandler, display: &DisplayHan
     }
 }
 
+/// The hardware refused `output`'s ramp (the CRTC table write failed). Its live control is sent
+/// `failed` and forgotten, so the built-in table takes the output back. The effect matches
+/// [`output_removed`]; the separate name records why the holder is dropped.
+pub fn output_refused(state: &mut impl GammaControlHandler, display: &DisplayHandle, output: &str) {
+    output_removed(state, display, output);
+}
+
 impl<D> GlobalDispatch<ZwlrGammaControlManagerV1, GammaGlobalData, D> for GammaControlDispatch
 where
     D: Dispatch<ZwlrGammaControlManagerV1, ()> + 'static,
