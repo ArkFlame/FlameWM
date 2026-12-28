@@ -775,12 +775,14 @@ mod tests {
     /// Re-pinned for the Settings slider rows (#629).
     /// Re-pinned 960_845 -> 1_001_453 for the intended Settings changes since 545657bc6 (the window
     /// shadows row hidden on Wayland, 0957c3bec; the unused style rules removed, 5dae070c7).
+    /// Re-pinned 1_001_453 / 0xbb70_632c_8fc3_794b -> 1_001_453 / 0x804c_6558_0a7f_f79b for the
+    /// window shadows row shown directly in the Desktop Windows card.
     #[test]
     fn settings_document_digest_is_pinned() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_001_453, 13_506_404_325_525_780_811)
+            (1_001_453, 9_244_875_563_892_471_707)
         );
     }
 

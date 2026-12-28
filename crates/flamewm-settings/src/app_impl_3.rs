@@ -798,12 +798,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             "pointer-scroll-row",
             flamewm_session_core::is_wayland_session(),
         )?;
-        // The Wayland compositor has no frame-shadow path yet (the X11 window manager owns
-        // `windowShadows`), so the row is hidden there rather than offering a toggle that does nothing.
-        document.visible(
-            "window-shadows-row",
-            !flamewm_session_core::is_wayland_session(),
-        )?;
         // The window open, close, minimize and maximize rows have no effect on the Wayland compositor yet,
         // so their note says where they apply until those effects land.
         let window_note = window_animation_note_visible(

@@ -81,6 +81,6 @@ neighbourhood. This is inherent to the design.
 - `live_settings.rs`: default off, and an explicit `true` is honoured.
 - `render/shadow.rs`: eight pieces per radius, never the centre.
 - `backend_matrix_tests.rs`: `windowShadows` is served on Wayland, so it is no longer an exception.
-- `platform/settings/tests.rs` `window_shadows_default_off_round_trip_and_respect_the_windows_switch`: default off, and the `windowsCustom` switch hides a stored `true`.
+- `platform/settings/tests.rs` `window_shadows_default_off_round_trip_and_apply_outside_the_windows_switch`: default off, and an explicit `true` applies even with `windowsCustom` off.
 
 These tests were written but **not run** (the night-coder rule forbids builds and tests). The Wayland path was checked by reading the source only, so no frame has been captured.

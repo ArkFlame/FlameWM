@@ -982,7 +982,7 @@ fn window_margin_defaults_to_two_and_rejects_values_past_thirty_two() {
 }
 
 #[test]
-fn window_shadows_default_off_round_trip_and_respect_the_windows_switch() {
+fn window_shadows_default_off_round_trip_and_apply_outside_the_windows_switch() {
     let defaults = ProductSettings::default();
     assert!(!defaults.window_shadows);
     let parsed = load("revision=2\nwindowShadows=true\n").expect("explicitly enabled shadows");
@@ -990,15 +990,21 @@ fn window_shadows_default_off_round_trip_and_respect_the_windows_switch() {
     assert!(parsed.unknown_keys.is_empty());
     let text = assert_round_trip(&parsed);
     assert!(text.contains("windowShadows=true\n"));
-    // A non-default member turns its group switch on when the switch was absent.
-    assert!(parsed.windows_custom);
+    // Window shadows are independent of the `windowsCustom` progressive-disclosure switch.
+    assert!(!parsed.windows_custom);
 
-    let hidden = load("revision=2\nwindowShadows=true\nwindowsCustom=false\n")
-        .expect("stored value behind a disabled switch");
-    assert!(hidden.window_shadows, "stored value is kept");
+    let enabled = load("revision=2\nwindowShadows=true\nwindowsCustom=false\n")
+        .expect("stored value outside the disabled switch");
+    assert!(enabled.window_shadows, "stored value is kept");
     assert!(
-        !hidden.effective().window_shadows,
-        "readers see the default while the group switch is off"
+        enabled.effective().window_shadows,
+        "readers see the enabled value while the windows switch is off"
+    );
+    assert!(
+        flamewm_api::settings_groups::SWITCH_GROUPS
+            .iter()
+            .all(|group| group.members.iter().all(|(member, _)| *member != "windowShadows")),
+        "windowShadows must stay outside every switch group"
     );
 }
 
