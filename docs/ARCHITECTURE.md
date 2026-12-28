@@ -56,8 +56,8 @@ It is implemented against `x11rb`; no IceWM executable or compatibility bridge r
 Workspace topology has one owner: `flamewm-api::workspace` defines the product two-row layout
 (`WORKSPACE_ROWS = 2`, `workspace_columns(count) = ceil(count / 2)`, row-major cells, no
 wrap-around) and every layer consumes it instead of repeating the arithmetic —
-`flamewm-platform::workspace` facades it, `flamewm-wm-x11` resolves arrow shortcuts with
-`grid_neighbor` and publishes the same grid through `_NET_DESKTOP_GEOMETRY`/`_NET_DESKTOP_VIEWPORT`,
+`flamewm-platform::workspace` facades it (arrow moves go through `grid_neighbor`), `flamewm-wm-x11`
+publishes the same grid through `_NET_DESKTOP_GEOMETRY`/`_NET_DESKTOP_VIEWPORT`,
 and `flamewm-shell-core::workspaces` owns only the pager presentation (cell ids, metrics, labels)
 derived from it. The earlier single-row rule that made up/down no-ops is superseded: left/right stay
 inside the current row, up/down switch rows.
@@ -94,7 +94,7 @@ interactive launcher -> release binary
 
 ## 5. V8 presentation
 
-`ui/index.html` and `ui/flamewm.css` are derived from the 0.0.6 V8 showcase that visually converged against the supplied prototype. The source asset names/geometry remain stable on purpose.
+`ui/shell/index.html` and `ui/shell/flamewm.css` are derived from the 0.0.6 V8 showcase that visually converged against the supplied prototype. The source asset names/geometry remain stable on purpose.
 
 Production compilation happens in `flamewm-shell/build.rs`; no HTML/CSS parser is retained at runtime.
 
@@ -124,25 +124,27 @@ a separate compositor, not a second mode of `flamewm-wm-x11`:
 - Seat access is a systemd-logind client implemented in `logind.rs` over the system bus
   (`TakeControl`/`TakeDevice`, `PauseDevice`/`ResumeDevice`). When login1 is unavailable,
   `logind/seatd.rs` takes the seat through libseat (seatd, socket `SEATD_SOCK` or `/run/seatd.sock`);
-  `FLAMEWM_SEAT=logind|seatd` forces one backend. DRM/KMS and libinput live in `drm.rs` behind the
-  crate feature `drm` (which also links libseat), and that feature relaxes the crate-level
-  `unsafe_code = deny` only for the local smithay/EGL and D-Bus fd transfers.
+  `FLAMEWM_SEAT=logind|seatd` forces one backend. DRM/KMS and libinput live in the `drm/` module
+  behind the crate feature `drm` (which also links libseat). `Cargo.toml` sets
+  `unsafe_code = "deny"` for the crate; the unsafe sites (smithay/EGL, D-Bus fd transfers, `main.rs`
+  allocator and dlopen calls) opt in item by item with `#[allow(unsafe_code)]`.
 - The shell, desktop, settings, launcher and screenshot processes remain the X11 clients running on
   the compositor's XWayland display (`xwayland.rs`). They are not Wayland-native, the compositor's
   window model stays the only stacking/workspace authority for them, and
-  `flamewm-desktop-services` provides the control/settings services that `flamewm-wm` provides in
-  the X11 session.
+  `flamewm-desktop-services` (the Python companion `tools/flamewm_desktop_services.py`, installed to
+  `libexec/flamewm`) provides the control/settings services that `flamewm-wm` provides in the X11
+  session.
 - Shared product policy stays shared: `flamewm-api` (shortcut action names, workspace grid) and
   `flamewm-platform` (shortcut registry, terminal/open-files actions) are consumed by both sessions,
   so workspace topology and shortcut names cannot drift between them.
-- Frame scheduling is backend-neutral in `state.rs` (`plan_frame`, `arm_retry`, `OutputFrames`): a
+- Frame scheduling is backend-neutral in `state/frame_pacing.rs` (`plan_frame`, `arm_retry`, `OutputFrames`): a
   redraw request is drawn or deferred to the queued frame, and there is no idle paint timer.
 
 Ownership rules for the Wayland path are recorded in
 [`WAYLAND_PLAN.md`](WAYLAND_PLAN.md), together with the diagnostics and the unverified items.
 
 
-## 9. Compile-time scorecard and next refactor targets
+## 10. Compile-time scorecard and next refactor targets
 
 Source: cold dev build report `cargo-timing.html` (433 units, measured 2026-11-08 under lock contention; see `docs/BUILD_TIMES.md`). Unit durations are wall time under contention and are used for ranking only.
 

@@ -2,7 +2,8 @@ READY
 
 # Dock and taskbar settings spec
 
-Keys are final and implemented in `crates/flamewm-platform/src/settings.rs` (tests in
+Keys are final and implemented in `crates/flamewm-platform/src/settings/stable.rs` (ranges in
+`settings/product_validate.rs`, legacy parsing in `settings/snapshot_parse.rs`; tests in
 `crates/flamewm-platform/src/settings/dock_settings_tests.rs`) and mirrored in
 `crates/flamewm-api/src/settings_groups.rs`. Existing `taskbarStyle` (classic|floating) is unchanged.
 
@@ -14,6 +15,7 @@ Keys are final and implemented in `crates/flamewm-platform/src/settings.rs` (tes
 | `dock.position` | enum | `bottom` | `bottom`, `left`, `right`, `top` | Left and right use the vertical variant. |
 | `dock.iconSize` | integer px | `32` | `24`..`96` | Out of range: parse error (validation). |
 | `dock.autoHide` | bool | `false` | bool | Slides the dock out when idle; the pointer on its edge strip reveals it. Missing key in a legacy file = `true` (old behaviour kept). |
+| `dock.autoHideCovered` | bool | `false` | bool | Auto-hide only while a window covers the dock. Stored alongside `dock.autoHide`; not part of the legacy rules below. |
 | `dock.reserveSpace` | bool | `false` | bool | Reserves the dock's strip in the work area. Only effective while `dock.autoHide` is false. Missing key = `!autoHide`, so legacy files keep their reserve behaviour. |
 | `dock.cornerStyle` | enum | `rounded` | `rounded`, `squared` | `squared` = corner radius 0. Rendering is owned by the dock surface. |
 | `dock.surfaceCustom` | bool | `false` | bool | When false the dock follows the global surface keys. When true the `dock.surface*` keys below apply. |
@@ -47,7 +49,7 @@ Visibility is dependent, resolved by `dock_page::dock_rows(enabled, auto_hide, s
 - When on: Toggle "Automatically hide" -> `dock.autoHide` (default off).
 - Toggle "Reserve space" -> `dock.reserveSpace`, shown only when `dock.autoHide` is off.
 - Segmented "Position" (Bottom / Left / Right / Top) -> `dock.position`.
-- Slider "Icon size" 24..96 step 4 -> `dock.iconSize` (default 32; no height option).
+- Stepper "Icon size" (- / + buttons, 24..96 in steps of 4) -> `dock.iconSize` (default 32; no height option).
 - Segmented "Corner style" (Rounded / Squared) -> `dock.cornerStyle`.
 - Toggle "Show running apps" -> `dock.showRunning`.
 - List of pinned apps with remove -> `dock.pinned`.
