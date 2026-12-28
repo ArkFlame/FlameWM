@@ -16,6 +16,8 @@ flamewm-lock = { path = "../flamewm-lock", default-features = false, features = 
 flamewm-ui-wayland = { path = "../flamewm-ui-wayland" }
 rustix = { workspace = true, features = ["fs"] }
 wayland-client.workspace = true
+# Fractional scale (staging) and the viewport that maps a device-pixel buffer back to the panel.
+wayland-protocols = { workspace = true, features = ["client", "staging"] }
 wayland-protocols-misc = { workspace = true, features = ["client"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
 # Builds the keymap the protocol requires before the first key (the same crate the Wayland UI uses).

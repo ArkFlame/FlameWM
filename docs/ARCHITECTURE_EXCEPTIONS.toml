@@ -618,6 +618,6 @@ remove_by = "0.3.0"
 [[exception]]
 path = "crates/flamewm-lock/src/osk_paint.rs"
 capability = "renderer-symbol"
-reason = "The on-screen keyboard is painted with renderer-core primitives by both the greeter/lock screen and flamewm-osk; it lives beside them under the lock renderer-dependency exception."
+reason = "The on-screen keyboard panel is painted with renderer-core primitives by flamewm-osk at the device scale it is given; it lives beside the lock renderer under the lock renderer-dependency exception. The lock screen draws its own keyboard through its document, not through this module."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
