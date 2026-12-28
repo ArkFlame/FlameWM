@@ -612,7 +612,12 @@ pub fn vpn_toggle_action(
     network: &flamewm_api::system::NetworkSnapshot,
     slot: usize,
 ) -> Option<flamewm_api::system::SystemAction> {
-    let profile = network.vpn_profiles.get(slot.checked_sub(1)?)?;
+    // Only projected rows are targets: profiles past VPN_ROW_SLOTS are never shown, so a route
+    // naming one of them must not toggle it.
+    if slot == 0 || slot > VPN_ROW_SLOTS {
+        return None;
+    }
+    let profile = network.vpn_profiles.get(slot - 1)?;
     let uuid = flamewm_api::system::VpnConnectionUuid::new(&profile.uuid)?;
     let op = if profile.active {
         flamewm_api::system::VpnConnectionOp::Deactivate
@@ -858,6 +863,15 @@ mod vpn_row_tests {
         let mut bad = network(false);
         bad.vpn_profiles[0].uuid = "not-a-uuid".to_owned();
         assert_eq!(vpn_toggle_action(&bad, 1), None);
+    }
+
+    #[test]
+    fn vpn_route_never_targets_a_profile_past_the_projected_rows() {
+        let mut many = network(false);
+        let template = many.vpn_profiles[0].clone();
+        many.vpn_profiles = (0..=VPN_ROW_SLOTS).map(|_| template.clone()).collect();
+        assert!(vpn_toggle_action(&many, VPN_ROW_SLOTS).is_some());
+        assert_eq!(vpn_toggle_action(&many, VPN_ROW_SLOTS + 1), None);
     }
 }
 
