@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use flamewm_render_core::RuntimeDocument;
+use flamewm_render_core::{Color, RuntimeDocument, WindowBackdropRequest};
 use flamewm_ui_core::style::UiLayer;
 
 /// Answers whether the window currently owns typed keys (a text field or a shortcut recorder).
@@ -84,12 +85,15 @@ impl<'a> UiDocumentView<'a> {
 
 impl UiDocumentView<'_> {
     /// Replaces the window's document with `next` (for example a larger pool). The caller must rewrite every
-    /// node it owns afterwards; the window keeps its size, input and drag state.
+    /// node it owns afterwards. Window-level state survives the swap: the pending backdrop, close and title
+    /// requests, the output scale, text shadow, UI font family, last layout extent and the colour variables the
+    /// window overrode. Keyboard focus restarts (the node indices belong to the old tree). `next`'s window flags
+    /// are ignored: they were consumed when the window was created from the first document.
     pub fn replace_document(&mut self, next: UiDocument) {
-        // Only the compiled tree is replaced: the live window keeps its size, input, focus and
-        // drag state, and the caller rewrites every node it owns afterwards.
+        let carried = CarriedWindowState::capture(self.document);
         self.document
             .replace_compiled_document(next.document.document);
+        carried.restore(self.document);
     }
 
     /// The document a backend paints for this event.
@@ -718,6 +722,12 @@ impl UiDocumentAccess for UiDocument {
         self.document.request_close();
     }
 
+    // Without this override the trait default answers `Ok(())` and drops the request, so focus set on a
+    // template before its window exists would never reach that window.
+    fn set_focus_node(&mut self, id: Option<&str>) -> Result<(), String> {
+        set_focus_in(&mut self.document, id)
+    }
+
     fn focused_action(&self) -> Option<&str> {
         crate::focus::action_for(self.document.compiled(), self.document.focus()?)
     }
@@ -725,6 +735,20 @@ impl UiDocumentAccess for UiDocument {
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
         self.layout_box_by_id(id, viewport)
     }
+}
+
+/// Puts keyboard focus on node `id` (`None` clears it) for either document owner. The id must name a
+/// node of the document; focusability is not checked, matching the trait's contract.
+fn set_focus_in(document: &mut RuntimeDocument, id: Option<&str>) -> Result<(), String> {
+    let node = id
+        .map(|id| {
+            document
+                .node_by_id(id)
+                .ok_or_else(|| format!("no node `{id}` to focus"))
+        })
+        .transpose()?;
+    document.set_focus(node);
+    Ok(())
 }
 
 impl UiDocumentAccess for UiDocumentView<'_> {
@@ -735,16 +759,7 @@ impl UiDocumentAccess for UiDocumentView<'_> {
     }
 
     fn set_focus_node(&mut self, id: Option<&str>) -> Result<(), String> {
-        let node = match id {
-            Some(id) => Some(
-                self.document
-                    .node_by_id(id)
-                    .ok_or_else(|| format!("no node `{id}` to focus"))?,
-            ),
-            None => None,
-        };
-        self.document.set_focus(node);
-        Ok(())
+        set_focus_in(self.document, id)
     }
 
     fn focused_action(&self) -> Option<&str> {
@@ -754,6 +769,74 @@ impl UiDocumentAccess for UiDocumentView<'_> {
 
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
         layout_box_in(&*self.document, id, viewport)
+    }
+}
+
+/// Window-level state that a document swap keeps. It belongs to the window, not to the compiled tree:
+/// dropping it would lose requests the window has not taken yet, or leave the projection out of step
+/// with what the window set.
+struct CarriedWindowState {
+    backdrop: Option<WindowBackdropRequest>,
+    close: bool,
+    title: Option<String>,
+    live_viewport: Option<(f32, f32)>,
+    scale: f32,
+    text_shadow: bool,
+    font_family: String,
+    /// Colour variables whose value differs from the replaced document's default: the window's overrides.
+    colors: Vec<(Cow<'static, str>, Color)>,
+}
+
+impl CarriedWindowState {
+    /// Takes the pending requests out of `document` and copies its window-level projection.
+    fn capture(document: &mut RuntimeDocument) -> Self {
+        let colors: Vec<(Cow<'static, str>, Color)> = document
+            .compiled()
+            .variables
+            .iter()
+            .zip(&document.variable_values)
+            .filter(|(variable, value)| **value != variable.default)
+            .map(|(variable, value)| (variable.name.clone(), *value))
+            .collect();
+        Self {
+            backdrop: document.take_window_backdrop(),
+            close: document.take_close_request(),
+            title: document.take_window_title(),
+            live_viewport: document.live_viewport(),
+            scale: document.ui_scale(),
+            text_shadow: document.ui_text_shadow(),
+            font_family: document.ui_font_family().to_owned(),
+            colors,
+        }
+    }
+
+    /// Re-applies the captured state to the replacement tree. Each value came from a valid document, so
+    /// the setters accept it; a colour name the replacement does not declare is skipped.
+    fn restore(self, document: &mut RuntimeDocument) {
+        match self.backdrop {
+            Some(WindowBackdropRequest::Install(spec)) => {
+                document.request_window_backdrop(Some(spec));
+            }
+            Some(WindowBackdropRequest::Remove) => document.request_window_backdrop(None),
+            None => {}
+        }
+        if let Some(title) = self.title {
+            document.request_window_title(&title);
+        }
+        if self.close {
+            document.request_close();
+        }
+        if let Some(extent) = self.live_viewport {
+            document.set_live_viewport(extent);
+        }
+        document.set_ui_scale(self.scale).ok();
+        document.set_ui_text_shadow(self.text_shadow);
+        if document.ui_font_family() != self.font_family {
+            document.set_ui_font_family(self.font_family).ok();
+        }
+        for (name, color) in self.colors {
+            document.set_color_variable(&name, color).ok();
+        }
     }
 }
 

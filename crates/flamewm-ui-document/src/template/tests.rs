@@ -36,7 +36,7 @@ pub fn rounded_rect_mask_spans(width: u32, height: u32, radius: u32) -> Vec<(u32
 }
 
 use flamewm_render_core::{
-    ColorValue, ColorVariable, CompiledDocument, CompiledNode, ImageAsset, InteractionState,
+    Color, ColorValue, ColorVariable, CompiledDocument, CompiledNode, ImageAsset, InteractionState,
     LayoutEngine, Length, NodeKind, Position, Rect, Style, SurfaceDamage,
 };
 
@@ -839,5 +839,61 @@ fn from_rgb_unpacks_0xrrggbb_and_keeps_alpha() {
             b: 0x33,
             a: 0xff
         }
+    );
+}
+
+#[test]
+fn owned_document_keeps_focus_request_for_its_window() {
+    let button = CompiledNode {
+        action: std::borrow::Cow::Borrowed("open"),
+        ..node("open-button", NodeKind::Element)
+    };
+    let mut doc = make_doc(Vec::new(), Vec::new(), vec![button]);
+    UiDocumentAccess::set_focus_node(&mut doc, Some("open-button"))
+        .expect("owned document focuses its node");
+    assert_eq!(UiDocumentAccess::focused_action(&doc), Some("open"));
+    assert!(UiDocumentAccess::set_focus_node(&mut doc, Some("missing")).is_err());
+    let (runtime, ..) = doc.into_parts();
+    assert_eq!(runtime.focus(), Some(0), "focus survives into_parts");
+}
+
+#[test]
+fn replace_document_keeps_window_state_and_pending_requests() {
+    let variable = |value: u8| ColorVariable {
+        name: "--accent".into(),
+        default: Color::rgb(value, value, value),
+    };
+    let (mut runtime, ..) = make_doc(
+        Vec::new(),
+        vec![variable(1)],
+        vec![node("old", NodeKind::Element)],
+    )
+    .into_parts();
+    runtime.set_ui_scale(2.0).expect("scale");
+    runtime.set_ui_text_shadow(false);
+    runtime.set_live_viewport((640.0, 480.0));
+    runtime.set_color_variable("--accent", Color::rgb(9, 8, 7)).expect("variable");
+    runtime.request_close();
+    runtime.request_window_title("Terminal");
+    runtime.request_window_backdrop(None);
+
+    let next = make_doc(
+        Vec::new(),
+        vec![variable(1)],
+        vec![node("new", NodeKind::Element)],
+    );
+    UiDocumentView::from_runtime(&mut runtime, None).replace_document(next);
+
+    assert!(runtime.node_by_id("new").is_some());
+    assert!(runtime.node_by_id("old").is_none());
+    assert_eq!(runtime.ui_scale(), 2.0);
+    assert!(!runtime.ui_text_shadow());
+    assert_eq!(runtime.live_viewport(), Some((640.0, 480.0)));
+    assert_eq!(runtime.variable_values[0], Color::rgb(9, 8, 7));
+    assert!(runtime.take_close_request());
+    assert_eq!(runtime.take_window_title().as_deref(), Some("Terminal"));
+    assert_eq!(
+        runtime.take_window_backdrop(),
+        Some(flamewm_render_core::WindowBackdropRequest::Remove)
     );
 }

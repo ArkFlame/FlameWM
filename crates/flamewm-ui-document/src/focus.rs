@@ -233,7 +233,11 @@ impl FocusOwner {
             "Tab" | "ISO_Left_Tab" => {
                 self.move_to(next_focusable_where(document, self.focus, shift, &visible))
             }
-            _ => self.handle_non_traversal(key, visible),
+            // Same rule as `handle_key_in_order`: only a focusable, visible node activates. A focus
+            // set from outside (`set_focus_node`) on a node without an action must stay inert.
+            _ => self.handle_non_traversal(key, |index| {
+                document.nodes.get(index as usize).is_some_and(is_focusable) && visible(index)
+            }),
         }
     }
 
@@ -453,5 +457,22 @@ mod tests {
             owner.handle_key_in_order("space", false, &FocusOrder::build(&doc, |_| true)),
             FocusKey::Activate(1)
         );
+    }
+
+    #[test]
+    fn enter_on_a_focus_without_an_action_is_inert_on_both_paths() {
+        let doc = document();
+        // Node 0 is the root element and node 2 is text: neither takes focus, but a focus value can
+        // still be set from outside. Both key routes must agree that Enter and Space do nothing.
+        for stale in [0, 2] {
+            let mut owner = FocusOwner { focus: Some(stale) };
+            assert_eq!(owner.handle_key(&doc, "Return", false), FocusKey::Ignored);
+            assert_eq!(owner.handle_key(&doc, "space", false), FocusKey::Ignored);
+            assert_eq!(
+                owner.handle_key_in_order("Return", false, &FocusOrder::build(&doc, |_| true)),
+                FocusKey::Ignored
+            );
+            assert_eq!(owner.focus(), Some(stale), "an inert key keeps the focus value");
+        }
     }
 }
