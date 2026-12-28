@@ -54,8 +54,14 @@ mod tests {
     fn indicator_is_hidden_until_two_layouts_are_set() {
         assert_eq!(indicator_label(&layouts(&[]), 0), None);
         assert_eq!(indicator_label(&layouts(&["fr"]), 0), None);
-        assert_eq!(indicator_label(&layouts(&["us", "de"]), 0).as_deref(), Some("US"));
-        assert_eq!(indicator_label(&layouts(&["us", "de"]), 1).as_deref(), Some("DE"));
+        assert_eq!(
+            indicator_label(&layouts(&["us", "de"]), 0).as_deref(),
+            Some("US")
+        );
+        assert_eq!(
+            indicator_label(&layouts(&["us", "de"]), 1).as_deref(),
+            Some("DE")
+        );
     }
 
     #[test]

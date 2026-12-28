@@ -546,9 +546,7 @@ pub(crate) fn refresh_workspace_projection(
     // A repeat request costs one stat on the worker: it decodes only when the file identity moved,
     // and a changed frame arms the settings projection through the loader's wake.
     let monitors = monitor_rects(&state.output_geometries);
-    if let Err(error) =
-        request_wallpaper(&mut state.wallpaper_loader, &state.settings, &monitors)
-    {
+    if let Err(error) = request_wallpaper(&mut state.wallpaper_loader, &state.settings, &monitors) {
         eprintln!("desktop: wallpaper check on workspace change failed: {error:?}");
     }
     state.workspace_visual_dirty = false;

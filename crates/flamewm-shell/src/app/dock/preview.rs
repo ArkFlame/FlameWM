@@ -33,7 +33,11 @@ impl ShellLoop {
     }
 
     /// Applies the state machine's open/close result to the preview surface.
-    pub(super) fn sync_dock_preview_transition(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
+    pub(super) fn sync_dock_preview_transition(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        now: Instant,
+    ) {
         let visible = self.dock_stage.preview_hover.poll(now);
         if visible == self.dock_preview_entry {
             return;

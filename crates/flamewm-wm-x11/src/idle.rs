@@ -441,7 +441,10 @@ impl IdleLock {
         let stale = pair.map(|p| p.timeout) != Some(timeout);
         if !(watchdog_fired || stale || !edges.is_empty()) {
             if self.timer.is_none() {
-                self.start_timer(reactor, lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK));
+                self.start_timer(
+                    reactor,
+                    lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK),
+                );
             }
             return true;
         }
@@ -475,7 +478,10 @@ impl IdleLock {
         };
         self.apply(initial_check(timeout, idle_ms, self.lock_requested));
         self.stop_timer(reactor);
-        self.start_timer(reactor, lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK));
+        self.start_timer(
+            reactor,
+            lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK),
+        );
         true
     }
 

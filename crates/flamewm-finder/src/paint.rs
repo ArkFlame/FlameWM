@@ -766,12 +766,10 @@ impl Finder {
     pub(super) fn paint_verbs(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let title = match (self.overlay, self.pending) {
             (Overlay::Confirm, Some(action)) => format!("{}?", action.label),
-            _ => self
-                .selected_entry()
-                .map_or_else(
-                    || "Actions".to_owned(),
-                    |entry| index::display_text(entry.name()).into_owned(),
-                ),
+            _ => self.selected_entry().map_or_else(
+                || "Actions".to_owned(),
+                |entry| index::display_text(entry.name()).into_owned(),
+            ),
         };
         doc.text_ref("verbs-title", &title)?;
         // One reused buffer for the row and name ids of every slot.

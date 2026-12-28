@@ -63,10 +63,7 @@ impl<S: Copy + Eq> PopupState<S> {
     }
 
     /// Hides the open popup, if any. A destroyed popup is forgotten without a hide.
-    pub fn close<H: PopupHost<Surface = S>>(
-        &mut self,
-        host: &mut H,
-    ) -> Result<(), UiBackendError> {
+    pub fn close<H: PopupHost<Surface = S>>(&mut self, host: &mut H) -> Result<(), UiBackendError> {
         self.resync(&*host);
         let Some(surface) = self.open else {
             return Ok(());
@@ -129,7 +126,9 @@ mod tests {
 
         fn show_popup(&mut self, surface: u32) -> Result<(), UiBackendError> {
             if !self.live.contains(&surface) {
-                return Err(UiBackendError::Renderer(format!("unknown surface {surface}")));
+                return Err(UiBackendError::Renderer(format!(
+                    "unknown surface {surface}"
+                )));
             }
             self.shown.push(surface);
             Ok(())
@@ -197,7 +196,9 @@ mod tests {
         let mut popup = PopupState::<u32>::default();
         popup.open(&mut host, 1).unwrap();
         host.destroy(1);
-        popup.close(&mut host).expect("closing a dead popup succeeds");
+        popup
+            .close(&mut host)
+            .expect("closing a dead popup succeeds");
         assert!(!popup.is_open());
         assert!(host.hidden.is_empty());
     }

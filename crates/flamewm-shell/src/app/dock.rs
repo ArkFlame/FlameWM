@@ -487,4 +487,3 @@ pub(crate) fn set_slot_labels(
     }
     Ok(())
 }
-

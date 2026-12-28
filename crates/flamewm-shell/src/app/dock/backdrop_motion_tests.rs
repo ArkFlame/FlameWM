@@ -109,11 +109,7 @@ fn resize_during_or_after_motion_forces_recompose() {
     cache.mark(key(PLACED, 80, 50));
     let resized = (PLACED.0, PLACED.1, 480, PLACED.3);
     // Reuse on: the resized resting rect is the key during motion, so it still recomposes.
-    assert!(cache.needs_recompose(key(
-        backdrop_key_rect(true, true, resized, resized),
-        80,
-        50
-    )));
+    assert!(cache.needs_recompose(key(backdrop_key_rect(true, true, resized, resized), 80, 50)));
 }
 
 #[test]

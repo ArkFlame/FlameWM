@@ -321,7 +321,10 @@ mod tests {
             "the same icon at 2x needs a new raster"
         );
         assert!(!same_request(Some(&held), "gimp", 24, 24));
-        assert!(!same_request(None, "firefox", 24, 24), "nothing requested yet");
+        assert!(
+            !same_request(None, "firefox", 24, 24),
+            "nothing requested yet"
+        );
     }
 
     #[test]

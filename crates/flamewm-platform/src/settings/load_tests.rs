@@ -326,7 +326,10 @@ fn byte_order_mark_on_the_first_key_keeps_that_setting() {
     let outcome = load_settings(&path, EPOCH);
 
     assert!(outcome.notice.is_none(), "{:?}", outcome.notice);
-    assert_eq!(outcome.settings.accent, "#112233", "first key survives the BOM");
+    assert_eq!(
+        outcome.settings.accent, "#112233",
+        "first key survives the BOM"
+    );
     assert_eq!(outcome.settings.revision, 4);
     assert_eq!(scratch.entries(), vec![path], "no quarantine file");
 }

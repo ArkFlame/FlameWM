@@ -971,7 +971,10 @@ mod tests {
             .expect("all-images filter is offered");
         let png = serialized.find("\"PNG\"").expect("png filter is offered");
         // The portal selects the first filter by default, so the all-images filter must lead.
-        assert!(images < png, "all-images filter must precede the PNG-only filter");
+        assert!(
+            images < png,
+            "all-images filter must precede the PNG-only filter"
+        );
         for pattern in WALLPAPER_IMAGE_PATTERNS {
             assert!(
                 serialized.contains(&case_insensitive_glob(pattern)),
@@ -1128,7 +1131,10 @@ mod tests {
         let path = "/org/freedesktop/portal/desktop/request/1_7/flamewm_wallpaper_1";
         let call = request_close_message(path).expect("valid Close call");
         assert!(call.path().is_some_and(|value| value == path));
-        assert!(call.interface().is_some_and(|value| value == REQUEST_INTERFACE));
+        assert!(
+            call.interface()
+                .is_some_and(|value| value == REQUEST_INTERFACE)
+        );
         assert!(call.member().is_some_and(|value| value == "Close"));
         assert_eq!(call.destination().as_deref(), Some(PORTAL_SERVICE));
     }

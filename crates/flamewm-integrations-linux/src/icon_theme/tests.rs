@@ -177,7 +177,11 @@ fn generation_bump_drops_stale_entries_at_once() {
     caches.store_exists(live, 2, true);
     assert_eq!(caches.len(), 11);
     caches.note_generation_bump(2);
-    assert_eq!(caches.len(), 1, "generation 1 is unreachable and dropped now");
+    assert_eq!(
+        caches.len(),
+        1,
+        "generation 1 is unreachable and dropped now"
+    );
     assert_eq!(caches.cached_exists(live, 2), Some(true));
     assert_eq!(caches.cached_exists(Path::new("/icons/old-0.png"), 1), None);
     assert_eq!(

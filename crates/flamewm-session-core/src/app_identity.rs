@@ -189,7 +189,11 @@ mod tests {
         let mut native = Command::new("app");
         native.env("WAYLAND_DISPLAY", "wayland-flame");
         apply_xwayland_session_type(&mut native);
-        assert!(identity(&native).iter().all(|(key, _)| key != "XDG_SESSION_TYPE"));
+        assert!(
+            identity(&native)
+                .iter()
+                .all(|(key, _)| key != "XDG_SESSION_TYPE")
+        );
     }
 
     #[test]
@@ -197,7 +201,11 @@ mod tests {
         let mut x11_session = Command::new("app");
         x11_session.env("DISPLAY", ":0");
         apply_xwayland_session_type(&mut x11_session);
-        assert!(identity(&x11_session).iter().all(|(key, _)| key != "XDG_SESSION_TYPE"));
+        assert!(
+            identity(&x11_session)
+                .iter()
+                .all(|(key, _)| key != "XDG_SESSION_TYPE")
+        );
     }
 
     #[test]
@@ -205,7 +213,11 @@ mod tests {
         let mut child = Command::new("app");
         child.env("DISPLAY", "").env_remove("WAYLAND_DISPLAY");
         apply_xwayland_session_type(&mut child);
-        assert!(identity(&child).iter().all(|(key, _)| key != "XDG_SESSION_TYPE"));
+        assert!(
+            identity(&child)
+                .iter()
+                .all(|(key, _)| key != "XDG_SESSION_TYPE")
+        );
     }
 
     #[test]
@@ -221,6 +233,10 @@ mod tests {
     fn flamewm_processes_on_xwayland_keep_their_session_type() {
         let mut own = xwayland_child("/usr/bin/flamewm-explorer");
         apply_xwayland_session_type(&mut own);
-        assert!(identity(&own).iter().all(|(key, _)| key != "XDG_SESSION_TYPE"));
+        assert!(
+            identity(&own)
+                .iter()
+                .all(|(key, _)| key != "XDG_SESSION_TYPE")
+        );
     }
 }

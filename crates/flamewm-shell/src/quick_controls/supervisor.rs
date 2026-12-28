@@ -544,7 +544,10 @@ mod tests {
             vec![OpenResult::HostExited(sequence)]
         );
         assert!(sup.take_host_exit(), "the exit is reported once");
-        assert!(!sup.take_host_exit(), "the exit signal clears after it is taken");
+        assert!(
+            !sup.take_host_exit(),
+            "the exit signal clears after it is taken"
+        );
         sup.shutdown().expect("shutdown restarted child");
     }
 
@@ -727,11 +730,15 @@ mod tests {
         let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 0);
         sup.child = Some(silent_host());
         let sequence = 77;
-        sup.open_scoped(req(), scope(sequence)).expect("send scoped open");
+        sup.open_scoped(req(), scope(sequence))
+            .expect("send scoped open");
         // Inside the ack window the host is left alone and nothing is reported.
         sup.ack_timeout = Duration::from_secs(3600);
         assert!(matches!(sup.poll(), Ok(None)));
-        assert!(sup.child.is_some(), "host is not killed before the ack timeout");
+        assert!(
+            sup.child.is_some(),
+            "host is not killed before the ack timeout"
+        );
         assert!(sup.take_open_results().expect("drain").is_empty());
         // Past the deadline the host is killed and the OPEN resolves as HostExited.
         sup.ack_timeout = Duration::ZERO;
@@ -745,7 +752,10 @@ mod tests {
             vec![OpenResult::HostExited(sequence)]
         );
         assert!(sup.take_host_exit(), "the hang is reported as a host exit");
-        assert!(sup.awaiting.is_empty(), "no OPEN stays awaiting after a hang");
+        assert!(
+            sup.awaiting.is_empty(),
+            "no OPEN stays awaiting after a hang"
+        );
         sup.shutdown().expect("shutdown");
     }
 
@@ -777,7 +787,10 @@ mod tests {
                 Err(SupervisorError::RestartBudgetExhausted)
             ));
         }
-        assert!(sup.child.is_none(), "clicks must not respawn past the budget");
+        assert!(
+            sup.child.is_none(),
+            "clicks must not respawn past the budget"
+        );
         assert_eq!(sup.restart_count(), 1, "refused clicks spend no budget");
         sup.shutdown().expect("shutdown");
     }
@@ -795,7 +808,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(exhausted, "expected the exited host to exhaust a zero budget");
+        assert!(
+            exhausted,
+            "expected the exited host to exhaust a zero budget"
+        );
         assert!(matches!(
             sup.open(req()),
             Err(SupervisorError::RestartBudgetExhausted)

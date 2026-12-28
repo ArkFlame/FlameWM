@@ -479,7 +479,10 @@ mod tests {
                 .window_output
                 .get(win)
                 .expect("every stacked window has an output");
-            assert!(live.contains(output), "{win} sits on removed output {output}");
+            assert!(
+                live.contains(output),
+                "{win} sits on removed output {output}"
+            );
             let ws = m
                 .window_workspace
                 .get(win)

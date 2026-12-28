@@ -229,8 +229,14 @@ mod tests {
         let mut desktop = ShowDesktop::default();
         assert!(!desktop.is_stale(|_| false), "nothing shown, nothing stale");
         desktop.begin(vec![1, 5], Some(5));
-        assert!(!desktop.is_stale(|window| window == 5), "one saved window is still iconic");
-        assert!(desktop.is_stale(|_| false), "every saved window was restored by hand");
+        assert!(
+            !desktop.is_stale(|window| window == 5),
+            "one saved window is still iconic"
+        );
+        assert!(
+            desktop.is_stale(|_| false),
+            "every saved window was restored by hand"
+        );
         desktop.begin(Vec::new(), None);
         assert!(
             !desktop.is_stale(|_| false),

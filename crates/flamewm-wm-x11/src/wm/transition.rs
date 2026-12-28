@@ -357,9 +357,10 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(line) = self.animator.take_capability_log() {
             eprintln!("flamewm: {line}");
         }
-        run_every_end(self.animator.apply_settings(settings), |(client, effect)| {
-            self.finish_transition(client, effect)
-        })
+        run_every_end(
+            self.animator.apply_settings(settings),
+            |(client, effect)| self.finish_transition(client, effect),
+        )
     }
 
     /// Caps the loop's wait at one frame while a flight runs, so frames are painted on time.

@@ -5,7 +5,11 @@ use super::*;
 impl ShellLoop {
     /// Subtle hover scale (`dock.hoverScale`): grows the hovered icon and returns the previous one
     /// to rest. Only two icon nodes are written, so the repaint stays inside the dock.
-    pub(super) fn set_dock_hover_scale(&mut self, runtime: &mut SurfaceRuntime, hovered: Option<usize>) {
+    pub(super) fn set_dock_hover_scale(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        hovered: Option<usize>,
+    ) {
         if !dock::dock_hover_scale(self.settings_cache.as_ref()) {
             return;
         }

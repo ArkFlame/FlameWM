@@ -699,7 +699,9 @@ impl Drop for AudioHelper {
         self.requests.take();
         self.core.requests.close();
         let writer = self.writer.take();
-        self.core.live.wait_idle(std::time::Instant::now() + SHUTDOWN_GRACE);
+        self.core
+            .live
+            .wait_idle(std::time::Instant::now() + SHUTDOWN_GRACE);
         // A finished thread is joined at once. One still blocked on a pipe that a process outside
         // the helper's group holds open is detached: it ends when that pipe closes, and it emits
         // nothing meanwhile because `shutdown` is set.

@@ -156,8 +156,14 @@ mod tests {
 
     #[test]
     fn bounded_probe_reports_the_exit_status_of_a_quick_command() {
-        assert!(run_bounded_probe(Command::new("true"), Duration::from_secs(5)));
-        assert!(!run_bounded_probe(Command::new("false"), Duration::from_secs(5)));
+        assert!(run_bounded_probe(
+            Command::new("true"),
+            Duration::from_secs(5)
+        ));
+        assert!(!run_bounded_probe(
+            Command::new("false"),
+            Duration::from_secs(5)
+        ));
     }
 
     #[test]

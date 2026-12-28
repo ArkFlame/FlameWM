@@ -138,7 +138,9 @@ impl WindowMatcher {
             && text_holds(&self.title, facts.title)
             && text_holds(&self.role, facts.role)
             && (self.window_types.is_empty() || self.window_types.contains(&facts.window_type))
-            && self.transient.is_none_or(|transient| transient == facts.transient)
+            && self
+                .transient
+                .is_none_or(|transient| transient == facts.transient)
     }
 }
 
@@ -443,9 +445,21 @@ mod tests {
 
         // The rule ignores app_id entirely and still requires the title.
         let rules = [mapped];
-        assert!(find_matching(&rules, facts("firefox", "Mail", "")).next().is_some());
-        assert!(find_matching(&rules, facts("", "Mail", "")).next().is_some());
-        assert!(find_matching(&rules, facts("firefox", "Inbox", "")).next().is_none());
+        assert!(
+            find_matching(&rules, facts("firefox", "Mail", ""))
+                .next()
+                .is_some()
+        );
+        assert!(
+            find_matching(&rules, facts("", "Mail", ""))
+                .next()
+                .is_some()
+        );
+        assert!(
+            find_matching(&rules, facts("firefox", "Inbox", ""))
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
