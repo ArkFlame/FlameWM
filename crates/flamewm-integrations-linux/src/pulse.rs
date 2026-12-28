@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -137,6 +137,7 @@ struct Hub {
     coalesce: Weak<RefCell<Option<PulseTimer>>>,
     dirty: Arc<Mutex<Dirty>>,
     channels: Arc<Mutex<ChannelMap>>,
+    restore_refusals: Arc<Mutex<RestoreRefusals>>,
 }
 
 /// Event-driven PulseAudio/PipeWire-Pulse adapter.
@@ -196,6 +197,7 @@ impl PulseAdapter {
             coalesce: Rc::downgrade(&coalesce),
             dirty: Arc::new(Mutex::new(Dirty::default())),
             channels: Arc::default(),
+            restore_refusals: Arc::default(),
         };
 
         let timer_callback = {
@@ -541,7 +543,7 @@ fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, h
             }
             ListResult::End => {
                 let batch = std::mem::take(&mut rewrites);
-                write_restore_batch(&mut restore_writer, &restore_hub, batch);
+                write_restore_batch(&mut restore_writer, &restore_hub, &restore_target, batch);
             }
             ListResult::Error => {
                 if !STREAM_RESTORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
@@ -615,13 +617,26 @@ fn restore_rewrite(
     Some(rewritten)
 }
 
-/// Writes every rewritten stream-restore entry of one read in a single call. A rejection names the
-/// entries and the context's last error code.
+/// Writes every rewritten stream-restore entry of one read in a single call. Entries the server
+/// refused recently for this target are left out until their cooldown ends. A rejection starts that
+/// cooldown and is logged with the entries and the context's last error code, at most once per
+/// log interval.
 fn write_restore_batch(
     writer: &mut StreamRestore,
     hub: &Hub,
-    batch: Vec<StreamRestoreInfo<'static>>,
+    target: &str,
+    mut batch: Vec<StreamRestoreInfo<'static>>,
 ) {
+    let now = Instant::now();
+    {
+        let refusals = lock(&hub.restore_refusals);
+        batch.retain(|entry| {
+            !entry
+                .name
+                .as_deref()
+                .is_some_and(|name| refusals.is_cooling(name, target, now))
+        });
+    }
     if batch.is_empty() {
         return;
     }
@@ -630,27 +645,86 @@ fn write_restore_batch(
         .filter_map(|entry| entry.name.as_deref().map(str::to_owned))
         .collect();
     let refs: Vec<&StreamRestoreInfo<'_>> = batch.iter().collect();
+    let refused_target = target.to_owned();
     let hub = hub.clone();
     let _write = writer.write(
         pulse::proplist::UpdateMode::Replace,
         &refs,
         true,
         move |ok| {
-            if !ok {
-                let errno = hub
-                    .context
-                    .upgrade()
-                    .and_then(|slot| {
-                        let context = slot.try_borrow().ok()?;
-                        context.as_ref().map(|c| c.errno().to_string())
-                    })
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                eprintln!(
-                    "flamewm-integrations-linux: stream restore update rejected for {names:?} (errno: {errno})"
-                );
+            if ok {
+                return;
             }
+            let Some(skipped) =
+                lock(&hub.restore_refusals).refuse(&names, &refused_target, Instant::now())
+            else {
+                return;
+            };
+            let errno = hub
+                .context
+                .upgrade()
+                .and_then(|slot| {
+                    let context = slot.try_borrow().ok()?;
+                    context.as_ref().map(|c| c.errno().to_string())
+                })
+                .unwrap_or_else(|| "unavailable".to_owned());
+            let skipped_note = if skipped == 0 {
+                String::new()
+            } else {
+                format!("; {skipped} earlier refusals not logged")
+            };
+            eprintln!(
+                "flamewm-integrations-linux: stream restore update rejected for {names:?} (errno: {errno}){skipped_note}"
+            );
         },
     );
+}
+
+/// Cooldown before an entry the server refused is sent to the same target again.
+const RESTORE_REFUSAL_COOLDOWN: Duration = Duration::from_secs(60);
+/// Shortest gap between two logged stream-restore refusals. Refusals inside the gap are counted
+/// and reported on the next logged line.
+const RESTORE_REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Stream-restore entries the server refused, keyed by entry name, with the target the refused
+/// write carried and the instant the cooldown ends. Shared by every default selection on one hub,
+/// so a refusal stops the same rewrite from being sent again on each later selection.
+#[derive(Default)]
+struct RestoreRefusals {
+    refused: HashMap<String, (String, Instant)>,
+    last_logged: Option<Instant>,
+    /// Refusals counted since the last logged line.
+    skipped: u32,
+}
+
+impl RestoreRefusals {
+    /// True while a rewrite of `name` to `target` is inside its cooldown.
+    fn is_cooling(&self, name: &str, target: &str, now: Instant) -> bool {
+        self.refused
+            .get(name)
+            .is_some_and(|(refused_target, until)| refused_target == target && now < *until)
+    }
+
+    /// Records a refused batch and starts the cooldown of each entry in it. Returns `Some(n)` when
+    /// the caller should log now, where `n` is the number of refusals skipped since the last line.
+    /// Returns `None` when the refusal falls inside the log interval and is only counted.
+    fn refuse(&mut self, names: &[String], target: &str, now: Instant) -> Option<u32> {
+        self.refused.retain(|_, (_, until)| now < *until);
+        let until = now + RESTORE_REFUSAL_COOLDOWN;
+        for name in names {
+            self.refused
+                .insert(name.clone(), (target.to_owned(), until));
+        }
+        let log_due = self
+            .last_logged
+            .is_none_or(|last| now.duration_since(last) >= RESTORE_REFUSAL_LOG_INTERVAL);
+        if !log_due {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.last_logged = Some(now);
+        Some(std::mem::take(&mut self.skipped))
+    }
 }
 
 fn report_stream_move(ok: bool) {
@@ -782,6 +856,8 @@ fn install_context_locked(
         context.disconnect();
     }
 
+    // A refusal came from the server that is now gone; the new server gets every rewrite again.
+    *lock(&hub.restore_refusals) = RestoreRefusals::default();
     let mut context = Context::new(&*mainloop, APPLICATION_NAME)
         .ok_or_else(|| FlameError::unavailable("failed to create PulseAudio context"))?;
 
@@ -1938,7 +2014,57 @@ mod tests {
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),
             channels: Arc::default(),
+            restore_refusals: Arc::default(),
         }
+    }
+
+    #[test]
+    fn refused_restore_entry_is_held_back_only_for_its_target_and_cooldown() {
+        let now = Instant::now();
+        let mut refusals = RestoreRefusals::default();
+        assert!(!refusals.is_cooling("sink-input-by-app", "speakers", now));
+        assert_eq!(
+            refusals.refuse(&["sink-input-by-app".to_owned()], "speakers", now),
+            Some(0)
+        );
+        assert!(refusals.is_cooling("sink-input-by-app", "speakers", now));
+        assert!(!refusals.is_cooling("sink-input-by-app", "headset", now));
+        assert!(!refusals.is_cooling("sink-input-by-other", "speakers", now));
+        assert!(!refusals.is_cooling(
+            "sink-input-by-app",
+            "speakers",
+            now + RESTORE_REFUSAL_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn restore_refusal_log_is_rate_limited_and_counts_what_it_skipped() {
+        let now = Instant::now();
+        let mut refusals = RestoreRefusals::default();
+        let names = ["sink-input-by-app".to_owned()];
+        assert_eq!(refusals.refuse(&names, "speakers", now), Some(0));
+        assert_eq!(
+            refusals.refuse(&names, "speakers", now + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            refusals.refuse(&names, "speakers", now + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            refusals.refuse(&names, "speakers", now + RESTORE_REFUSAL_LOG_INTERVAL),
+            Some(2),
+            "the next logged line reports the two refusals it stands in for"
+        );
+        assert_eq!(
+            refusals.refuse(
+                &names,
+                "speakers",
+                now + RESTORE_REFUSAL_LOG_INTERVAL + Duration::from_secs(1)
+            ),
+            None,
+            "the interval restarts at the logged line"
+        );
     }
 
     #[test]
@@ -2009,6 +2135,7 @@ mod tests {
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),
             channels: Arc::default(),
+            restore_refusals: Arc::default(),
         };
         let callback_mainloop = Rc::clone(&mainloop);
         let retry_mainloop = Rc::clone(&mainloop);
