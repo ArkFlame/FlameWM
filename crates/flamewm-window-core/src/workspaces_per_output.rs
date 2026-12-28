@@ -14,7 +14,8 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-/// Default workspace count, matching `WindowModel::default()`'s `new(2)`.
+/// Default workspace count, matching the Wayland session's `WindowModel::new(4)`.
+/// (`WindowModel::default()` is 2, but the session does not use it.)
 const DEFAULT_WORKSPACE_COUNT: usize = 4;
 
 /// Which workspace model is active.

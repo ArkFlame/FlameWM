@@ -261,6 +261,10 @@ pub fn release_workspace(source: usize, current: usize, activated: bool) -> Opti
 /// keep its `x`. A tall window is placed so at least half of its frame stays visible.
 #[must_use]
 pub fn arrival_point(x: i32, y: i32, area: Area, side: DragEdge, frame_height: i32) -> (i32, i32) {
+    // A degenerate area has nothing to land in, and the `clamp` calls below panic on it.
+    if area.width < 1 || area.height < 1 {
+        return (x, y);
+    }
     let inset_x = DRAG_EDGE_INSET_PX.min(area.width.saturating_sub(1) / 3);
     let inset_y = DRAG_EDGE_INSET_PX.min(area.height.saturating_sub(1) / 3);
     let arrival_x = match side {
@@ -651,6 +655,21 @@ mod tests {
         assert_eq!(two_monitors(2000, 800, 4), None);
         // A single desktop has no row below, so the bottom edge holds nothing.
         assert_eq!(two_monitors(2000, 767, 1), None);
+    }
+
+    #[test]
+    fn a_degenerate_area_keeps_the_pointer_instead_of_panicking() {
+        let flat = Area::new(0, 0, 1920, 0);
+        let narrow = Area::new(0, 0, 0, 1080);
+        for side in [
+            DragEdge::Top,
+            DragEdge::Bottom,
+            DragEdge::Left,
+            DragEdge::Right,
+        ] {
+            assert_eq!(arrival_point(5, 500, flat, side, 200), (5, 500));
+            assert_eq!(arrival_point(5, 500, narrow, side, 200), (5, 500));
+        }
     }
 
     #[test]
