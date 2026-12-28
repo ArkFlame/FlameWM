@@ -6,11 +6,15 @@
 //! family, `TEXT`, and `STRING`). It pushes the result into a bounded [`ClipHistory`]. Owners that
 //! advertise `x-kde-passwordManagerHint` in TARGETS, or that do not answer TARGETS, are never kept. When
 //! the owner window or client closes, it re-serves the newest kept item on CLIPBOARD. An explicit clear
-//! (`SetSelectionOwner` with no owner) empties the
-//! history, and so does a root-property write by the window manager when the session locks; such
-//! a lock clear also relinquishes the keeper's own re-served selection, so its serve thread exits
-//! instead of answering with pre-lock text. Without `XFixes` the keeper reports once and ends.
+//! (`SetSelectionOwner` with no owner) empties the history, and so does a root-property write by the
+//! window manager when the session locks. A lock is handled by a watcher on its own connection, which
+//! takes CLIPBOARD and PRIMARY away at once, so it never waits behind a value read in progress. The main
+//! loop then drops its kept text and gives up its own re-served selection, and a lock epoch stops any
+//! read or queued re-serve from keeping or re-taking pre-lock text. Without `XFixes` the keeper reports
+//! once and ends.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
@@ -147,6 +151,46 @@ impl Keeper {
     }
 }
 
+/// Lock bookkeeping as a pure state machine. The lock watcher thread and the main loop both advance
+/// the shared lock count; the main loop `sync`s its view before each decision, so every rule here is
+/// a function of plain integers and is unit tested without X.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LockGate {
+    /// Newest lock count seen. Only moves forward.
+    epoch: u64,
+    /// Lock count under which the newest kept item was read.
+    kept_at: u64,
+}
+
+impl LockGate {
+    /// Adopts a lock count published by another thread. A stale publish never moves the count back.
+    fn sync(&mut self, published: u64) {
+        self.epoch = self.epoch.max(published);
+    }
+
+    /// Lock count a read starts under. Pass it to [`Self::may_keep`] once the read has ended.
+    fn begin(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Whether text read under lock count `begun` may still be kept: no lock arrived meanwhile.
+    /// The caller must `sync` first.
+    fn may_keep(&self, begun: u64) -> bool {
+        begun == self.epoch
+    }
+
+    /// Records that the newest kept item was read under lock count `begun`.
+    fn kept(&mut self, begun: u64) {
+        self.kept_at = begun;
+    }
+
+    /// Whether the newest kept item may still be re-served: it was read in the current lock count.
+    /// The caller must `sync` first.
+    fn may_reserve(&self) -> bool {
+        self.kept_at == self.epoch
+    }
+}
+
 /// Whether `note` repeats the selection generation whose text is already the newest history
 /// item. The owner window plus selection timestamp identify one generation: a second owner, or
 /// new text from the same owner, has a different generation and must still be fetched.
@@ -266,6 +310,65 @@ fn evict(conn: &RustConnection, selection: Atom) -> Result<(), String> {
         .map_err(err)
 }
 
+/// Drops every kept text and gives up the keeper's own re-serve of it, so its serve thread exits.
+fn forget_kept(conn: &RustConnection, selection: Atom, state: &mut Keeper) {
+    let own = state.clear();
+    if let Err(error) = relinquish(conn, selection, own) {
+        eprintln!("flamewm: clipboard keeper could not relinquish: {error}");
+    }
+}
+
+/// Starts the lock watcher. Its own connection keeps eviction off the main loop, which can block for
+/// seconds in a value read behind an unresponsive owner. Failure is reported and the main loop still
+/// handles the lock clear, just later.
+fn spawn_lock_watcher(
+    display: Option<String>,
+    epoch: Arc<AtomicU64>,
+    atoms: (Atom, Atom, Atom),
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("flamewm-clipboard-lock".into())
+        .spawn(move || {
+            if let Err(error) = watch_lock(display.as_deref(), &epoch, atoms) {
+                eprintln!("flamewm: clipboard lock watcher stopped: {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Waits for the lock property on the root window and, on each write, advances `epoch` and evicts
+/// `selection` and `primary`. `epoch` advances before the eviction, so a reader that sees the
+/// eviction also sees the new epoch.
+fn watch_lock(
+    display: Option<&str>,
+    epoch: &AtomicU64,
+    (selection, primary, clear): (Atom, Atom, Atom),
+) -> Result<(), String> {
+    let (conn, screen) = crate::connect::connect(display)?;
+    let root = conn.setup().roots[screen].root;
+    conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .map_err(err)?;
+    conn.flush().map_err(err)?;
+    loop {
+        let Event::PropertyNotify(event) = conn.wait_for_event().map_err(err)? else {
+            continue;
+        };
+        if event.window != root || event.atom != clear {
+            continue;
+        }
+        epoch.fetch_add(1, Ordering::AcqRel);
+        for target in [selection, primary] {
+            if let Err(error) = evict(&conn, target) {
+                eprintln!("flamewm: clipboard keeper could not evict the owner: {error}");
+            }
+        }
+    }
+}
+
 fn run(display: Option<&str>) -> Result<(), String> {
     let (conn, screen) = crate::connect::connect(display)?;
     conn.xfixes_query_version(5, 0)
@@ -310,6 +413,18 @@ fn run(display: Option<&str>) -> Result<(), String> {
     conn.flush().map_err(err)?;
     let clipboard = Clipboard::connect_display(display)?;
 
+    // Counts locks. A read that started before a lock, or a re-serve queued before it, must not keep or
+    // re-take the pre-lock text. `gate` holds the decisions; `epoch` is the count shared with the watcher.
+    let epoch = Arc::new(AtomicU64::new(0));
+    let mut gate = LockGate::default();
+    if let Err(error) = spawn_lock_watcher(
+        display.map(str::to_owned),
+        Arc::clone(&epoch),
+        (selection, primary, clear),
+    ) {
+        eprintln!("flamewm: clipboard lock watcher not started: {error}");
+    }
+
     // `live` means the newest history item may be re-served; `kept` is the selection
     // generation (owner window, selection timestamp) whose text it was.
     let mut state = Keeper::new();
@@ -317,11 +432,10 @@ fn run(display: Option<&str>) -> Result<(), String> {
         let note = match conn.wait_for_event().map_err(err)? {
             Event::XfixesSelectionNotify(note) => note,
             // The WM wrote the lock property: drop every pre-lock text and stop re-serving it.
+            // The lock watcher normally evicted already; this pass drops the kept text.
             Event::PropertyNotify(event) if event.window == root && event.atom == clear => {
-                let own = state.clear();
-                if let Err(error) = relinquish(&conn, selection, own) {
-                    eprintln!("flamewm: clipboard keeper could not relinquish: {error}");
-                }
+                gate.sync(epoch.fetch_add(1, Ordering::AcqRel) + 1);
+                forget_kept(&conn, selection, &mut state);
                 // Whoever else owns CLIPBOARD or PRIMARY would keep serving pre-lock text to any client
                 // while locked (X has no selection access control), so take both selections away.
                 for target in [selection, primary] {
@@ -336,16 +450,23 @@ fn run(display: Option<&str>) -> Result<(), String> {
         if note.selection != selection {
             continue;
         }
+        gate.sync(epoch.load(Ordering::Acquire));
         match state.advance(&note) {
             Action::Skip => {}
             // The keeper's own re-serve echoes back. The newest history item is that exact text,
-            // so adopt the generation and skip the TARGETS and text read-back.
+            // so adopt the generation and skip the TARGETS and text read-back. Only while no lock
+            // has come since it was kept: otherwise the text predates the lock and is dropped.
             Action::Fetch if state.live && state.own == Some(note.owner) => {
-                state.kept = Some((note.owner, note.selection_timestamp));
+                if gate.may_reserve() {
+                    state.kept = Some((note.owner, note.selection_timestamp));
+                } else {
+                    forget_kept(&conn, selection, &mut state);
+                }
             }
             Action::Fetch => {
                 // A foreign owner replaced the re-served content: the echo guard no longer applies.
                 state.own = None;
+                let begun = gate.begin();
                 let owner_targets = advertised(&clipboard, targets);
                 let item = match owner_targets.as_deref() {
                     None => {
@@ -363,8 +484,13 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 // TARGETS and the content were read from whoever owns CLIPBOARD at that moment. If the
                 // owner changed meanwhile, the content may belong to a newer owner whose targets were never
                 // checked (a password manager's secret, say). Drop it; that owner's own notification follows.
+                // A lock during the reads makes the item pre-lock text: it is dropped too.
+                gate.sync(epoch.load(Ordering::Acquire));
                 let item = match item {
-                    Some(item) if still_owned(current_owner(&conn, selection), note.owner) => {
+                    Some(item)
+                        if gate.may_keep(begun)
+                            && still_owned(current_owner(&conn, selection), note.owner) =>
+                    {
                         Some(item)
                     }
                     Some(item) => {
@@ -380,8 +506,14 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 });
                 state.live = live;
                 state.kept = live.then_some((note.owner, note.selection_timestamp));
+                gate.kept(begun);
             }
             Action::Forget => {}
+            // A lock since the newest item was kept: its clear may still be queued behind this event, so
+            // the text is dropped now instead of being taken back.
+            Action::Reserve if !gate.may_reserve() => {
+                forget_kept(&conn, selection, &mut state);
+            }
             Action::Reserve => {
                 let newest = state.history.newest().filter(|_| state.live);
                 if let Some(payloads) = newest.map(Item::payloads) {
@@ -551,5 +683,44 @@ mod tests {
         assert!(keepable(Some(&[5, 6]), HINT));
         assert!(!keepable(Some(&[5, HINT]), HINT));
         assert!(!keepable(None, HINT));
+    }
+
+    #[test]
+    fn lock_during_a_read_blocks_keeping_its_text() {
+        let mut gate = LockGate::default();
+        gate.sync(0);
+        let begun = gate.begin();
+        gate.sync(1);
+        assert!(!gate.may_keep(begun));
+    }
+
+    #[test]
+    fn read_begun_after_a_lock_may_keep() {
+        let mut gate = LockGate::default();
+        gate.sync(1);
+        let begun = gate.begin();
+        assert!(gate.may_keep(begun));
+    }
+
+    #[test]
+    fn kept_text_is_reserved_only_within_its_lock_count() {
+        let mut gate = LockGate::default();
+        gate.sync(0);
+        let begun = gate.begin();
+        gate.kept(begun);
+        assert!(gate.may_reserve());
+        gate.sync(1);
+        assert!(!gate.may_reserve());
+        let now = gate.begin();
+        gate.kept(now);
+        assert!(gate.may_reserve());
+    }
+
+    #[test]
+    fn stale_publish_never_moves_the_lock_count_back() {
+        let mut gate = LockGate::default();
+        gate.sync(2);
+        gate.sync(1);
+        assert_eq!(gate.begin(), 2);
     }
 }
