@@ -1086,8 +1086,8 @@ pub fn panel_ui_scale(scale_percent: u16) -> f32 {
     f32::from(percent) / 100.0
 }
 
-/// Retained-device anchor: live panel node rect (`node_device_rect_by_id`,
-/// root-space device rect, no recompute) when retained layout exists.
+/// Retained anchor: live panel node rect (`node_device_rect_by_id`, root-space X pixels, no
+/// recompute) converted to the desktop-layout logical space that the popup math uses.
 fn retained_source_by_id(
     runtime: &SurfaceRuntime,
     panel: SurfaceHandle,
@@ -1095,28 +1095,67 @@ fn retained_source_by_id(
 ) -> Option<flamewm_api::Rect> {
     runtime
         .node_device_rect_by_id(panel, source_id)
-        // Reject a zero-area node before conversion: `to_api_rect` guarantees a
+        .ok()
+        // Reject a zero-area node before conversion: `device_rect_to_logical` guarantees a
         // positive size, so a filter after the conversion could never reject.
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-        .map(|rect| to_api_rect(rect.x, rect.y, rect.width, rect.height))
+        .map(|rect| {
+            device_rect_to_logical(
+                (rect.x, rect.y, rect.width, rect.height),
+                flamewm_ui_x11::device_scale() as f32,
+            )
+        })
 }
 
-/// Render-space device rect (f32 root space) -> API integer rect.
-/// Inferred render rect type; this crate names no render-core type.
-fn to_api_rect(x: f32, y: f32, width: f32, height: f32) -> flamewm_api::Rect {
-    // Root space is signed (an output left of the primary has negative coordinates) and
-    // fractional under a fractional output scale. `as i32` truncates toward zero, moving a
-    // negative origin right by up to a pixel, and drops a partially covered far edge.
-    // Floor the near edge and ceil the far edge so the integer rect covers the source.
+/// Root-space X-pixel rect -> desktop-layout logical rect at `device_scale` (X px per logical px).
+/// Root space is signed (an output left of the primary has negative coordinates) and fractional
+/// under a fractional scale. Floor the near edge and ceil the far edge in logical units so the
+/// integer rect covers the source.
+#[must_use]
+pub fn device_rect_to_logical(rect: (f32, f32, f32, f32), device_scale: f32) -> flamewm_api::Rect {
+    let scale = device_scale.max(f32::EPSILON);
+    let (x, y) = (rect.0 / scale, rect.1 / scale);
+    let right = ((rect.0 + rect.2) / scale).ceil();
+    let bottom = ((rect.1 + rect.3) / scale).ceil();
     let left = x.floor();
     let top = y.floor();
-    let right = (x + width).ceil();
-    let bottom = (y + height).ceil();
     flamewm_api::Rect::new(
         left as i32,
         top as i32,
         (right - left).max(1.0) as i32,
         (bottom - top).max(1.0) as i32,
+    )
+}
+
+/// Desktop-layout point of a surface-local pointer. `origin_device` is the surface root-space
+/// origin in X pixels; `local` is the event position already divided by the surface UI scale
+/// (`ActionEvent` x/y). Both terms are X pixels, so both divide by the device scale to become
+/// logical: `(origin + local * ui) / device`.
+#[must_use]
+pub fn surface_root_point_at(
+    origin_device: (f32, f32),
+    local: (f32, f32),
+    ui_scale: f32,
+    device_scale: f32,
+) -> flamewm_api::Point {
+    let scale = device_scale.max(f32::EPSILON);
+    let x = (origin_device.0 + local.0 * ui_scale) / scale;
+    let y = (origin_device.1 + local.1 * ui_scale) / scale;
+    flamewm_api::Point::new(x.round() as i32, y.round() as i32)
+}
+
+/// [`surface_root_point_at`] at the live XWayland device scale.
+#[must_use]
+pub fn surface_root_point(
+    origin_device: (f32, f32),
+    local: (f32, f32),
+    ui_scale: f32,
+) -> flamewm_api::Point {
+    surface_root_point_at(
+        origin_device,
+        local,
+        ui_scale,
+        flamewm_ui_x11::device_scale() as f32,
     )
 }
 

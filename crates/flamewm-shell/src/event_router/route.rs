@@ -1118,9 +1118,11 @@ impl ShellLoop {
             let Ok(origin) = runtime.surface_device_rect(event.surface) else {
                 return Ok(());
             };
-            let pointer = flamewm_api::Point::new(
-                origin.x as i32 + event.action.x as i32,
-                origin.y as i32 + event.action.y as i32,
+            let ui_scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
+            let pointer = flamewm_shell::runtime::surface_root_point(
+                (origin.x, origin.y),
+                (event.action.x, event.action.y),
+                ui_scale,
             );
             if let Some(app) = self.start_app_for_slot(slot) {
                 self.shell
@@ -1140,9 +1142,11 @@ impl ShellLoop {
             let Ok(origin) = runtime.surface_device_rect(event.surface) else {
                 return Ok(());
             };
-            let pointer = flamewm_api::Point::new(
-                origin.x as i32 + event.action.x as i32,
-                origin.y as i32 + event.action.y as i32,
+            let ui_scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
+            let pointer = flamewm_shell::runtime::surface_root_point(
+                (origin.x, origin.y),
+                (event.action.x, event.action.y),
+                ui_scale,
             );
             let index = self.launcher.window().start.saturating_add(slot);
             if let Some(app) = self

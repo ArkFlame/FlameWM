@@ -1694,21 +1694,20 @@ impl DockStatusCache {
 #[must_use]
 pub fn dock_status_width(system: &flamewm_api::system::SystemSnapshot, items: TaskbarItems) -> f32 {
     let state = tray_state(system, items, None, 0);
-    let mut width = 0.0;
-    for shown in [
-        state.volume,
-        state.network,
-        state.bluetooth,
-        state.battery.tray,
-    ] {
-        if shown {
-            width += TRAY_BUTTON_WIDTH;
-        }
-    }
-    if state.clock {
-        width += CLOCK_WIDTH;
-    }
-    width
+    dock_status_extents(&state).iter().sum()
+}
+
+/// Per-item CSS extents of the dock status strip in writing order (volume, network, Bluetooth,
+/// battery, clock); zero for a hidden item. The strip width and its item rects both come from
+/// this one list, so the reserved width always equals the sum of the placed rects.
+fn dock_status_extents(state: &TrayState) -> [f32; 5] {
+    [
+        if state.volume { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.network { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.bluetooth { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.battery.tray { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.clock { CLOCK_WIDTH } else { 0.0 },
+    ]
 }
 
 /// Projects the shared status items into the dock document at `status` (CSS px), laid out in
@@ -1732,25 +1731,7 @@ pub fn project_dock_status(
     // A failed write must not leave a key that claims the document matches the new state.
     cache.key = None;
     apply_status_tray(document, &state)?;
-    let extents = [
-        if state.volume { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.network {
-            TRAY_BUTTON_WIDTH
-        } else {
-            0.0
-        },
-        if state.bluetooth {
-            TRAY_BUTTON_WIDTH
-        } else {
-            0.0
-        },
-        if state.battery.tray {
-            TRAY_BUTTON_WIDTH
-        } else {
-            0.0
-        },
-        if state.clock { CLOCK_WIDTH } else { 0.0 },
-    ];
+    let extents = dock_status_extents(&state);
     let rects = crate::dock::status_item_rects(
         crate::dock::Rect {
             x: status.0,
@@ -2140,5 +2121,27 @@ mod task_overflow_tests {
         // (1000 - 169) / 42 = 19.8 cells with no tray; ten buttons cost 300 CSS px: (1000 - 469) / 42 = 12.6.
         assert_eq!(task_slot_capacity_for_length(1000, 100, 0), 19);
         assert_eq!(task_slot_capacity_for_length(1000, 100, 10), 12);
+    }
+
+    // The dock strip width must be the sum of the same per-item extents the projection places, so
+    // no status button can fall outside the reserved strip.
+    #[test]
+    fn dock_status_width_reserves_exactly_the_placed_extents() {
+        let system = flamewm_api::system::SystemSnapshot::default();
+        let items = TaskbarItems {
+            volume: true,
+            network: true,
+            bluetooth: true,
+            battery: true,
+            clock: true,
+            ..TaskbarItems::default()
+        };
+        let state = tray_state(&system, items, None, 0);
+        let extents = dock_status_extents(&state);
+        let width = dock_status_width(&system, items);
+        assert_eq!(width, extents.iter().sum::<f32>());
+        for extent in extents {
+            assert!(extent == 0.0 || extent == TRAY_BUTTON_WIDTH || extent == CLOCK_WIDTH);
+        }
     }
 }

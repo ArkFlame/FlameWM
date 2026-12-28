@@ -163,33 +163,15 @@ pub fn report_start_placement(placement: StartPlacement) {
     }
 }
 
-/// Retained-device anchor for a raw panel source node id. Hard
-/// `NoSourceAnchor` when no retained layout exists.
+/// Logical (desktop-layout) anchor for a raw panel source node id. The node rect is root-space
+/// X pixels; `retained_source_rect` converts it by the device scale, the same space as the work
+/// area. Hard `NoSourceAnchor` when no retained layout exists.
 pub fn resolve_source_rect(
     runtime: &SurfaceRuntime,
     panel: SurfaceHandle,
     source_id: &str,
 ) -> Result<Rect, PopupError> {
-    runtime
-        .node_device_rect_by_id(panel, source_id)
-        // Reject a zero-area node before conversion: the `max(1.0)` below would turn it into a
-        // 1px anchor instead of refusing it.
-        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-        .map(|rect| {
-            // Floor the near edge and ceil the far edge so the integer anchor covers the source.
-            // `as i32` alone truncates toward zero: a negative origin (output left of the primary)
-            // or a fractional one (fractional output scale) lands up to a pixel inside the node.
-            let left = rect.x.floor();
-            let top = rect.y.floor();
-            let right = (rect.x + rect.width).ceil();
-            let bottom = (rect.y + rect.height).ceil();
-            Rect::new(
-                left as i32,
-                top as i32,
-                (right - left).max(1.0) as i32,
-                (bottom - top).max(1.0) as i32,
-            )
-        })
+    crate::runtime::retained_source_rect(runtime, panel, source_id)
         .ok_or(PopupError::NoSourceAnchor)
 }
 
@@ -477,6 +459,84 @@ mod tests {
                 "{w}x{h}: action row unreachable in {:?}",
                 placement.rect
             );
+        }
+    }
+
+    // Second monitor at a nonzero logical origin, with the XWayland device scale either uniform
+    // (device == ui) or 1.0 when the monitor scales differ. Panel nodes and pointers arrive in X
+    // pixels; the anchor, the pointer and the work area must all reach the placement math in
+    // logical space, or the popup lands offset from the click.
+    #[test]
+    fn secondary_monitor_anchor_pointer_and_menus_are_logical_at_each_scale() {
+        use crate::runtime::{device_rect_to_logical, surface_root_point_at};
+        // (device scale, secondary UI scale)
+        for (device, ui) in [
+            (1.0_f32, 1.0_f32),
+            (1.25, 1.25),
+            (1.5, 1.5),
+            (1.0, 1.25),
+            (1.0, 1.5),
+        ] {
+            let output = Rect::new(1920, 0, 1280, 1024);
+            let panel_geometry = Rect::new(1920, 980, 1280, 44);
+            let work_area = flamewm_shell_core::popup::work_area_for_panel(
+                output,
+                panel_geometry,
+                PanelEdge::Bottom,
+            );
+            assert_eq!(work_area, Rect::new(1920, 0, 1280, 980), "device {device}");
+
+            // A status node 60 x 44 css px at the bar's top-left: logical size scales by UI only, and
+            // the retained X-pixel rect is that logical rect times the device scale.
+            let node_logical = (1920.0 + 1000.0, 980.0, 60.0 * ui, 44.0 * ui);
+            let node_device = (
+                node_logical.0 * device,
+                node_logical.1 * device,
+                node_logical.2 * device,
+                node_logical.3 * device,
+            );
+            let anchor = device_rect_to_logical(node_device, device);
+            assert_eq!(
+                anchor,
+                Rect::new(
+                    node_logical.0 as i32,
+                    node_logical.1 as i32,
+                    node_logical.2 as i32,
+                    node_logical.3 as i32,
+                ),
+                "device {device} ui {ui}"
+            );
+
+            // A popup of 200 x 300 logical px above the anchor, aligned to its end.
+            let popup = fit_popup(
+                anchor,
+                Size::new(200, 300),
+                PopoverEdge::Above,
+                PopoverAlign::End,
+                work_area,
+                POPUP_GAP,
+            )
+            .unwrap_or_else(|error| panic!("device {device} ui {ui}: {error:?}"));
+            assert_eq!(popup.bottom(), anchor.y - POPUP_GAP, "device {device}");
+            assert_eq!(popup.right(), anchor.right(), "device {device}");
+            assert!(popup.x >= work_area.x && popup.right() <= work_area.right());
+
+            // A pointer at device-local (80, 40) inside the secondary panel. The event position
+            // arrives divided by the UI scale; the surface origin is the panel's X-pixel origin.
+            let origin_device = (1920.0 * device, 980.0 * device);
+            let local = (80.0 / ui, 40.0 / ui);
+            let pointer = surface_root_point_at(origin_device, local, ui, device);
+            let expected = (
+                (1920.0 + 80.0 / device).round() as i32,
+                (980.0 + 40.0 / device).round() as i32,
+            );
+            assert_eq!((pointer.x, pointer.y), expected, "device {device} ui {ui}");
+
+            // The context menu stays inside the work area and contains the pointer's logical point.
+            let size = Size::new(308, 180);
+            let menu = flamewm_shell_core::popup::context_menu_rect(work_area, Some(pointer), size);
+            assert!(menu.x >= work_area.x && menu.right() <= work_area.right());
+            assert!(menu.y >= work_area.y && menu.bottom() <= work_area.bottom());
         }
     }
 

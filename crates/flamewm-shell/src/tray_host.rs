@@ -769,8 +769,14 @@ impl TrayHost {
         let Ok(origin) = runtime.surface_device_rect(event.surface) else {
             return true;
         };
-        let x = (origin.x as i32).saturating_add(event.action.x as i32);
-        let y = (origin.y as i32).saturating_add(event.action.y as i32);
+        // Root-space logical point, the same space as the menu anchor and the item call.
+        let ui_scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
+        let root = crate::runtime::surface_root_point(
+            (origin.x, origin.y),
+            (event.action.x, event.action.y),
+            ui_scale,
+        );
+        let (x, y) = (root.x, root.y);
         // An item with a dbusmenu object shows its entries in the panel popup; its own
         // ContextMenu call is the fallback when the layout is unavailable.
         if let (true, Some(path)) = (opens_menu, menu_path) {
