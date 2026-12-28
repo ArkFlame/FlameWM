@@ -15,9 +15,9 @@ use crate::{SessionPaths, appearance_environment};
 /// Breeze color scheme names shipped with Plasma (`/usr/share/color-schemes`).
 pub const KDE_COLOR_SCHEME_DARK: &str = "BreezeDark";
 pub const KDE_COLOR_SCHEME_LIGHT: &str = "BreezeLight";
-/// `org.freedesktop.appearance color-scheme` values (portal/GSettings). Returned
-/// by [`portal_color_scheme`] as data for a future portal backend; this module
-/// never writes portal or GSettings state.
+/// `org.freedesktop.appearance color-scheme` values (portal/GSettings). Served by
+/// the Settings portal in `flamewm-screenshot` (`portal_settings.rs`) through
+/// [`portal_color_scheme`]; this module never writes portal or GSettings state.
 pub const PORTAL_COLOR_SCHEME_DARK: u32 = 1;
 pub const PORTAL_COLOR_SCHEME_LIGHT: u32 = 2;
 
@@ -317,8 +317,9 @@ pub fn plan_appearance(
     let mut environment = appearance_environment(mode);
     let mut owned_files = BTreeMap::new();
     let mut toolkits = BTreeMap::new();
-    // libadwaita reads org.freedesktop.appearance color-scheme from the portal, which
-    // has no session-owned backend; the owned settings.ini is not claimed as applied.
+    // libadwaita reads org.freedesktop.appearance color-scheme from the portal. The
+    // Settings portal in flamewm-screenshot serves that value; this plan still does not
+    // claim the owned settings.ini as applied to GTK4.
     let gtk4 = ToolkitStatus::Unsupported(
         "libadwaita follows portal color-scheme; no session portal backend exists",
     );

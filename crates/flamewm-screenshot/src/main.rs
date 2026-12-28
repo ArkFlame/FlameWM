@@ -7,6 +7,7 @@ mod last_region;
 mod notify;
 mod outputs;
 mod portal;
+mod portal_settings;
 mod record;
 mod region;
 mod screencast;

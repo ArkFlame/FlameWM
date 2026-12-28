@@ -19,12 +19,13 @@ use flamewm_dbus_reactor::{
 };
 
 use crate::capture::{self, Image};
+use crate::portal_settings;
 use crate::screencast;
 use crate::wayland;
 
 /// Well-known name the portal frontend activates (`packaging/dbus-1/...service`).
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.flamewm";
-const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.impl.portal.Screenshot";
 const MEMBER: &str = "Screenshot";
 
@@ -367,6 +368,9 @@ fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> Messa
     if let Some(screencast_answer) = screencast_answer {
         return screencast_reply(message, screencast_answer);
     }
+    if let Some(settings_answer) = portal_settings::answer(message) {
+        return settings_answer;
+    }
     let is_screenshot = message.interface().is_some_and(|i| &*i == INTERFACE)
         && message.member().is_some_and(|m| &*m == MEMBER);
     if !is_screenshot {
@@ -472,12 +476,18 @@ fn wait_for_bus(pump: &BusPump, timeout: Duration) -> Result<(), String> {
     pump.wait_ready(timeout).map_err(|e| e.to_string())
 }
 
-/// The wait before one poll: the armed session-expiry deadline, or libdbus's unbounded wait
-/// when no session is live. Pure: `now` is a parameter.
+/// The wait before one poll: the given deadline, or libdbus's unbounded wait when there is none.
+/// The serve loop always passes the settings check, so it wakes at least once a second. Pure: `now`
+/// is a parameter.
 fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
     deadline.map_or(WAIT_UNTIL_ACTIVITY, |deadline| {
         deadline.saturating_duration_since(now)
     })
+}
+
+/// The earlier of the screencast expiry and the settings check, so the loop wakes for whichever is due.
+fn next_wake(expiry: Option<Instant>, settings_check: Instant) -> Instant {
+    expiry.map_or(settings_check, |expiry| expiry.min(settings_check))
 }
 
 /// Adds the `NameOwnerChanged` match rule so vanished callers reach `handle_session`. Mirrors
@@ -502,14 +512,18 @@ pub fn serve() -> Result<(), String> {
     pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
     watch_owner_changes(&pump)?;
     let screencast = RefCell::new(screencast::Backend::new());
+    let mut scheme_watch = portal_settings::ColorSchemeWatch::new(Instant::now());
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
     dispatch(&pump, &screencast)?;
     loop {
-        let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
+        let wake = next_wake(screencast.borrow().next_expiry(), scheme_watch.next_check());
+        let timeout = poll_timeout(Some(wake), Instant::now());
         wait_for_bus(&pump, timeout)?;
         dispatch(&pump, &screencast)?;
         // A wake with no call is the armed expiry: end idle sessions and their streams.
         screencast.borrow_mut().sweep(Instant::now());
+        // Settings are checked on every wake; the watch acts only once its own deadline has passed.
+        scheme_watch.tick(&pump, Instant::now());
     }
 }
 
@@ -968,6 +982,18 @@ mod tests {
         assert_eq!(
             poll_timeout(Some(now), now + Duration::from_secs(1)),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn next_wake_takes_the_earlier_of_the_expiry_and_the_settings_check() {
+        let now = Instant::now();
+        let check = now + Duration::from_secs(1);
+        assert_eq!(next_wake(None, check), check);
+        assert_eq!(next_wake(Some(now + Duration::from_secs(9)), check), check);
+        assert_eq!(
+            next_wake(Some(now + Duration::from_millis(200)), check),
+            now + Duration::from_millis(200)
         );
     }
 

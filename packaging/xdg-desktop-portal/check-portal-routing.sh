@@ -22,10 +22,13 @@ eq() { [[ "$1" == "$2" ]]; }
 not_contains() { [[ "$2" != *"$1"* ]]; }
 
 interfaces="$(sed -n 's/^Interfaces=//p' "$PORTAL")"
-check 'portal advertises Screenshot only' eq "$interfaces" 'org.freedesktop.impl.portal.Screenshot;'
+check 'portal advertises Screenshot and Settings only' eq "$interfaces" \
+    'org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Settings;'
 check 'portal does not advertise ScreenCast' not_contains ScreenCast "$interfaces"
 check 'portals.conf keeps the working Screenshot chain' \
     grep -qxF 'org.freedesktop.impl.portal.Screenshot=flamewm;gtk;' "$CONF"
+check 'portals.conf routes Settings to flamewm first' \
+    grep -qxF 'org.freedesktop.impl.portal.Settings=flamewm;gtk;kde;' "$CONF"
 check 'portals.conf routes the OpenURI app chooser to KDE with GTK fallback' \
     grep -qxF 'org.freedesktop.impl.portal.AppChooser=kde;gtk;' "$CONF"
 check 'portals.conf does not route a nonexistent OpenURI backend interface' \
@@ -33,6 +36,13 @@ check 'portals.conf does not route a nonexistent OpenURI backend interface' \
 check 'portals.conf does not select flamewm for ScreenCast' \
     not_contains 'org.freedesktop.impl.portal.ScreenCast=' "$(<"$CONF")"
 check 'portals.conf keeps the generic backend fallback' grep -qxF 'default=gtk;kde;' "$CONF"
+# KDE sessions keep their own config: flamewm.portal is selected only through FlameWM's UseIn, and no
+# portals.conf for KDE or Plasma is shipped, so Plasma's routing never reads this package's files.
+check 'flamewm.portal is selected only for FlameWM sessions' grep -qxF 'UseIn=FlameWM;flamewm;' "$PORTAL"
+check 'package ships no KDE or Plasma portals.conf' bash -c \
+    'test ! -e "$1" && test ! -e "$2"' _ \
+    "$ROOT/packaging/xdg-desktop-portal/kde-portals.conf" \
+    "$ROOT/packaging/xdg-desktop-portal/plasma-portals.conf"
 
 # Packaging paths: frontends discover the backend under portals/ and read portals.conf from the
 # xdg-desktop-portal/ directory. Both the staged package and the install manifest must agree.
@@ -52,6 +62,12 @@ check 'package stages flamewm-portals.conf to xdg-desktop-portal/' grep -qF \
 PORTAL_RS="$ROOT/crates/flamewm-screenshot/src/portal.rs"
 check 'screenshot portal refuses non-interactive capture without consent' \
     grep -qxF 'const CONSENT_SOURCE_AVAILABLE: bool = false;' "$PORTAL_RS"
+
+# Settings portal: calls reach portal_settings, and the serve loop ticks the live colour-scheme watch.
+SETTINGS_RS="$ROOT/crates/flamewm-screenshot/src/portal_settings.rs"
+check 'portal dispatches Settings calls to portal_settings' grep -qF 'portal_settings::answer(message)' "$PORTAL_RS"
+check 'portal serve loop ticks the colour-scheme watch' grep -qF 'scheme_watch.tick(&pump' "$PORTAL_RS"
+check 'Settings portal emits SettingChanged for live switching' grep -qF '"SettingChanged"' "$SETTINGS_RS"
 
 # Behavioral X11 identity check: the wrapper must overwrite a foreign desktop name, not merely
 # fill an empty one, so portal config selection matches this session. No session is started:
