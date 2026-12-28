@@ -18,7 +18,12 @@ use crate::cursor_warp::{local_inside, warp_accepted};
 /// Each report still goes out as its own frame, as `KWin` forwards it (`PointerInputRedirection::
 /// processAxis`); only the fraction outlives the frame that produced it.
 #[derive(Default)]
-struct StepResidual([f64; 2]);
+struct StepResidual {
+    /// Source the carried fractions came from. A report from another source starts from zero.
+    source: Option<AxisSource>,
+    /// Part of a step not yet emitted, per axis, `[horizontal, vertical]`.
+    fraction: [f64; 2],
+}
 
 /// A finger or continuous scroll ends with a zero amount on the axis it leaves. The protocol
 /// requires an explicit `axis_stop` for those sources; without it clients never see the end of
@@ -65,10 +70,19 @@ impl StepResidual {
     /// Scales one discrete wheel amount and returns the whole steps it yields now. The fraction
     /// stays per axis, so a step scaled below one still arrives once enough reports add up.
     fn scaled_steps(&mut self, axis: usize, steps: f64, scale: f64) -> i32 {
-        let total = self.0[axis] + steps * scale;
+        let total = self.fraction[axis] + steps * scale;
         let whole = total.trunc();
-        self.0[axis] = total - whole;
+        self.fraction[axis] = total - whole;
         whole as i32
+    }
+
+    /// Keys the carried fractions to `source`. A wheel's leftover fraction must not turn into part of
+    /// a touchpad's scroll, or the reverse, so a change of source drops them.
+    fn for_source(&mut self, source: AxisSource) {
+        if self.source != Some(source) {
+            self.source = Some(source);
+            self.fraction = [0.0; 2];
+        }
     }
 }
 
@@ -83,6 +97,7 @@ fn wheel_axis_frame(
     scale: f64,
     residual: &mut StepResidual,
 ) -> AxisFrame {
+    residual.for_source(source);
     let mut frame = AxisFrame::new(time).source(source);
     for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
         let amount = amounts[index];
@@ -2398,7 +2413,20 @@ mod scroll_step_tests {
         let mut residual = StepResidual::default();
         let total: i32 = (0..100).map(|_| residual.scaled_steps(1, 1.0, 0.25)).sum();
         assert_eq!(total, 25);
-        assert_eq!(residual.0[1], 0.0);
+        assert_eq!(residual.fraction[1], 0.0);
+    }
+
+    #[test]
+    fn a_change_of_source_drops_the_carried_fraction() {
+        let mut residual = StepResidual::default();
+        residual.for_source(AxisSource::Wheel);
+        assert_eq!(residual.scaled_steps(0, 1.0, 0.5), 0);
+        // The half step a wheel left behind must not complete into a touchpad's scroll.
+        residual.for_source(AxisSource::Finger);
+        assert_eq!(residual.scaled_steps(0, 1.0, 0.5), 0);
+        // Same source again keeps what it carries.
+        residual.for_source(AxisSource::Finger);
+        assert_eq!(residual.scaled_steps(0, 1.0, 0.5), 1);
     }
 
     #[test]
