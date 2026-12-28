@@ -15,7 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Rate-limit key. The inner `&'static str` is the stable event name.
@@ -131,6 +131,13 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::new()))
 }
 
+/// Locks the logger state. A panic while it is held poisons the mutex; the state is only a file
+/// handle and a rate-limit table, so recovering it keeps diagnostics alive instead of silently
+/// dropping every later line for the rest of the process.
+fn lock_state() -> MutexGuard<'static, State> {
+    state().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Resolved once: the environment cannot change the logging gate mid-process,
 /// and `emit` is called from hot paths. Telemetry producers share this gate so
 /// their hot paths can skip recording entirely while the facility is off.
@@ -190,7 +197,8 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
         .as_deref()
         .and_then(|path| fs::metadata(path).ok())
         .map_or(0, |meta| meta.len());
-    if let Ok(mut guard) = state().lock() {
+    {
+        let mut guard = lock_state();
         guard.file.clone_from(&file);
         guard.handle = None;
         guard.handle_id = None;
@@ -201,9 +209,7 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
         return;
     };
     let _ = fs::create_dir_all(&dir);
-    if let Ok(mut guard) = state().lock() {
-        write_line(&path, &session_header(process_name), &mut guard);
-    }
+    write_line(&path, &session_header(process_name), &mut lock_state());
 }
 
 const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
@@ -297,8 +303,7 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
     }
     let now = Instant::now();
     {
-        let guard = state().lock();
-        let Ok(guard) = guard else { return };
+        let guard = lock_state();
         if guard.file.is_none() {
             return;
         }
@@ -310,9 +315,7 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
     }
     // Cooldown passed: build the message exactly once.
     let text = message();
-    let Ok(mut guard) = state().lock() else {
-        return;
-    };
+    let mut guard = lock_state();
     let Some(path) = guard.file.clone() else {
         return;
     };
@@ -332,7 +335,19 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{debug_dir_for, enabled_for, file_for_process, open_log};
+    use super::{debug_dir_for, enabled_for, file_for_process, lock_state, open_log, state};
+
+    #[test]
+    fn a_poisoned_logger_state_is_recovered() {
+        let poisoned = std::thread::spawn(|| {
+            let _held = state().lock().unwrap();
+            panic!("poison the logger state");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(state().is_poisoned());
+        drop(lock_state());
+    }
 
     #[test]
     fn open_log_refuses_a_symlinked_log_name() {

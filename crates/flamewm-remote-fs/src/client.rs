@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -156,8 +156,10 @@ fn spawn_workers(shared: &Arc<Shared>, count: usize, label: &str) -> Sender<Job>
             .spawn(move || {
                 loop {
                     // Lock only while receiving; never while running the job.
+                    // A poisoned receiver lock still wraps a valid receiver. Recovering it keeps
+                    // this worker, and the rest of the pool, serving jobs.
                     let job = {
-                        let Ok(guard) = rx.lock() else { break };
+                        let guard = rx.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.recv()
                     };
                     match job {

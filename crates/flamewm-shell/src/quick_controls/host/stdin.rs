@@ -50,6 +50,13 @@ pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
     }
 }
 
+/// Locks the parent-input state. A poisoned lock still wraps a consistent queue: recovering it keeps
+/// input and EOF flowing. Returning instead would stop reading the parent pipe, and the parent's
+/// writes would then block once the pipe fills.
+fn lock_parent(state: &Mutex<ParentInput>) -> std::sync::MutexGuard<'_, ParentInput> {
+    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Drain available bytes from the nonblocking parent FD: accumulate
 /// partial lines, newline parses to queue, EOF (Ok(0)) shuts down.
 pub(crate) fn drain_parent_fd(file: &mut std::fs::File, state: &Arc<Mutex<ParentInput>>) {
@@ -57,13 +64,11 @@ pub(crate) fn drain_parent_fd(file: &mut std::fs::File, state: &Arc<Mutex<Parent
     loop {
         match file.read(&mut buf) {
             Ok(0) => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.eof = true;
-                }
+                lock_parent(state).eof = true;
                 return;
             }
             Ok(n) => {
-                let Ok(mut guard) = state.lock() else { return };
+                let mut guard = lock_parent(state);
                 let mut start = 0usize;
                 while start < n {
                     if let Some(rel) = buf[start..n].iter().position(|b| *b == b'\n') {
@@ -91,9 +96,7 @@ pub(crate) fn drain_parent_fd(file: &mut std::fs::File, state: &Arc<Mutex<Parent
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.eof = true;
-                }
+                lock_parent(state).eof = true;
                 return;
             }
         }
@@ -103,3 +106,23 @@ pub(crate) fn drain_parent_fd(file: &mut std::fs::File, state: &Arc<Mutex<Parent
 /// Packaged data root the desktop layer resolves the default wallpaper against.
 pub(crate) static PACKAGED_ROOT: std::sync::OnceLock<std::path::PathBuf> =
     std::sync::OnceLock::new();
+
+#[cfg(test)]
+mod poison_tests {
+    use super::{ParentInput, lock_parent};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_poisoned_parent_input_still_records_eof() {
+        let state = Arc::new(Mutex::new(ParentInput::default()));
+        let poisoner = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison the parent input");
+        })
+        .join();
+        assert!(state.is_poisoned());
+        lock_parent(&state).eof = true;
+        assert!(lock_parent(&state).eof);
+    }
+}

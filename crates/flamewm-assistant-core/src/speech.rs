@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::process::{ProcessRunner, expand};
@@ -126,8 +126,19 @@ pub fn tts_manifest() -> ModelManifest {
 pub struct Stopper(Arc<Mutex<Option<CancelToken>>>);
 
 impl Stopper {
+    /// Replaces the running token. Recovers a poisoned slot so a later speech is still stoppable.
+    fn set(&self, token: Option<CancelToken>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
     pub fn stop(&self) {
-        if let Some(token) = self.0.lock().map_or(None, |slot| slot.clone()) {
+        // A poisoned slot still holds a valid token or `None`; recover it so stop keeps working.
+        let token = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(token) = token {
             token.cancel();
         }
     }
@@ -250,13 +261,9 @@ impl Speech for CommandSpeech {
         let model = self.model.to_string_lossy().into_owned();
         let synth = expand(&self.synthesize, &[("model", &model)])?;
         let token = CancelToken::new();
-        if let Ok(mut slot) = self.current.0.lock() {
-            *slot = Some(token.clone());
-        }
+        self.current.set(Some(token.clone()));
         let result = self.speak_with(&synth, text, &token);
-        if let Ok(mut slot) = self.current.0.lock() {
-            *slot = None;
-        }
+        self.current.set(None);
         result
     }
 
@@ -559,5 +566,21 @@ mod tests {
         assert_eq!(tts.speak("x"), Err(AssistantError::Cancelled));
         // A new speech after a stop starts with a fresh token.
         assert!(stopper.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_poisoned_stopper_still_cancels_the_running_speech() {
+        let stopper = Stopper::default();
+        let poisoner = stopper.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.0.lock().unwrap();
+            panic!("poison the speech slot");
+        })
+        .join();
+        assert!(stopper.0.is_poisoned());
+        let token = crate::CancelToken::new();
+        stopper.set(Some(token.clone()));
+        stopper.stop();
+        assert!(token.is_cancelled());
     }
 }

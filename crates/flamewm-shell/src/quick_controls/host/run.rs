@@ -276,10 +276,12 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         reactor
             .register_raw_fd_with_action(stdin_fd, calloop::Interest::READ, move |_, _| {
                 // Reuse the held nonblocking description for the read.
-                if let Ok(mut holder) = stdin_holder.lock() {
-                    if let Some(file) = holder.as_mut() {
-                        drain_parent_fd(file, &input);
-                    }
+                // A poisoned holder still owns the parent FD: recover it so the pipe keeps draining.
+                let mut holder = stdin_holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(file) = holder.as_mut() {
+                    drain_parent_fd(file, &input);
                 }
                 flamewm_reactor::FdAction::Continue
             })
@@ -447,7 +449,11 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         },
         move |runtime| {
             // Move newly arrived parent commands into the tick queue.
-            if let Ok(mut guard) = tick_input.lock() {
+            {
+                // A poisoned queue is still well formed: recover it so commands and EOF keep flowing.
+                let mut guard = tick_input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut state = tick_state.borrow_mut();
                 // Move through the same coalescer as ingress so a replaceable
                 // feed split across the two queues still collapses; ordered
