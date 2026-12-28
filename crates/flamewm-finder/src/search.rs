@@ -315,7 +315,8 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
 /// Ranks the index for `query`. An empty query returns the recent-files view. Hits-only callers
 /// skip the matches vector, which only narrows a later query.
 #[must_use]
-#[allow(dead_code)] // clippy: no caller in this crate yet; rank_pool is the live path
+// Test-only: the window ranks through `rank_pool`, so no build outside `cfg(test)` needs this.
+#[cfg(test)]
 pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
     rank_impl::<false>(index, query, now, None, &|| false)
         .map_or_else(Hits::default, |ranked| ranked.hits)
@@ -339,7 +340,7 @@ pub fn rank_pool(
     rank_impl::<true>(index, query, now, pool, cancelled)
 }
 
-/// Shared scan behind [`rank`] and [`rank_pool`]. `COLLECT_MATCHES` is a const parameter, so the
+/// Shared scan behind `rank` (tests) and [`rank_pool`]. `COLLECT_MATCHES` is a const parameter, so the
 /// hits-only instantiation compiles the matches vector, its capacity and its pushes out entirely.
 fn rank_impl<const COLLECT_MATCHES: bool>(
     index: &Index,
