@@ -23,6 +23,9 @@ rust-toolchain.toml
 scripts/
 tools/
 ui/
+@exec scripts/check-xwayland-startup-logs
+@exec scripts/tests/session-keyring.sh
+@exec scripts/test-isolated
 @exec scripts/bench/cpu-weight-contention.sh
 @exec scripts/prepare-ibm-plex
 @exec scripts/version
