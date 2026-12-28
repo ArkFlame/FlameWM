@@ -1175,9 +1175,9 @@ impl State {
             .must_send_before(target.as_ref(), device_msec(time_usec))
     }
 
-    /// Arms the age bound for the batch that a report just started. The timer flushes the batch after
-    /// `RELATIVE_MAX_AGE_MS` of loop time whether or not a paint or another report follows, so raw
-    /// delta delivery never waits for the render loop. It requests no paint: it only sends the batch.
+    /// Arms the age bound for the batch that a report just started. Under a pointer lock the timer
+    /// flushes the batch after `RELATIVE_MAX_AGE_MS` of loop time whether or not a paint or another
+    /// report follows, so raw delta delivery never waits for the render loop. It requests no paint.
     /// `flush_relative_motion` cancels it, so a batch that flushes early leaves no timer behind.
     fn arm_relative_timer(&mut self) {
         let generation = self.relative_motion.generation();
@@ -1190,8 +1190,16 @@ impl State {
                 // This source is the one firing: calloop drops it on `Drop`, so only the token is forgotten.
                 state.relative_motion.take_timer();
                 // A batch taken since this timer was armed is a different batch; it must not be flushed early.
+                // Only a locked pointer is flushed here. An unlocked one also has absolute motion
+                // pending, and both must share one frame (`flush_relative_motion_joining_frame`):
+                // sent alone, the relative frame makes `Xwayland` switch devices and apps drop wheel
+                // steps while the pointer moves.
                 if state.relative_motion.generation() == generation
                     && state.relative_motion.is_pending()
+                    && matches!(
+                        state.motion_constraint(),
+                        Some((_, MotionConstraint::Locked))
+                    )
                 {
                     state.flush_relative_motion();
                 }

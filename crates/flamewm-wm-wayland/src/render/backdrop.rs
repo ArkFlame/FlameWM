@@ -8,9 +8,12 @@ use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
+
+use super::backdrop_tiles::{TileEntry, TilePlan, TileRect, compose_tiles, miss_tiles, plan_tiles};
 
 /// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
 /// gets alpha 0 and the antialiased ring gets partial alpha, so the live scene beneath (windows
@@ -552,6 +555,9 @@ impl PendingDamage {
 pub(super) struct DesktopStampEntry {
     pub(super) rect: StampRect,
     pub(super) commit: CommitCounter,
+    /// The surface itself. Commit counters start at zero per surface, so rect and commit alone can
+    /// name two different surfaces; the tile cache keys on this too.
+    pub(super) surface: ObjectId,
     /// Scene position of the item this surface belongs to; see [`reaches`].
     pub(super) z: u32,
     /// Surface origin in output physical pixels.
@@ -1183,6 +1189,8 @@ struct BlurJob {
     scale: f64,
     blur_percent: u8,
     parts: ReducedBytes,
+    /// The desktop's tiles that missed the cache, or `None` to blur the whole capture (the dock).
+    misses: Option<Vec<TileRect>>,
     reply: std::sync::mpsc::Sender<Vec<u8>>,
     ping: smithay::reexports::calloop::ping::Ping,
 }
@@ -1200,13 +1208,13 @@ fn blur_worker() -> Option<&'static std::sync::mpsc::Sender<BlurJob>> {
                 .name("flamewm-backdrop-blur".into())
                 .spawn(move || {
                     for job in rx {
-                        if let Ok(stored) = assemble_reduced(job.dims, &job.parts) {
-                            let blurred = blur_reduced(
-                                stored,
-                                stored_size(job.dims),
-                                job.scale,
-                                job.blur_percent,
-                            );
+                        if let Ok(blurred) = blur_job(
+                            job.dims,
+                            &job.parts,
+                            job.scale,
+                            job.blur_percent,
+                            job.misses.as_deref(),
+                        ) {
                             let _ = job.reply.send(blurred);
                         }
                         job.ping.ping();
@@ -1229,6 +1237,9 @@ struct CaptureMeta {
     blur_percent: u8,
     /// Stamp of the scene the capture drew, so a later commit that changed it still forces a recapture.
     commits: Vec<StampEntry>,
+    /// Every tile of the capture, with its key and the blurred pixels the cache already held. Stays on
+    /// the render thread: only the tiles without pixels travel to the blur worker.
+    tiles: Vec<TilePlan>,
 }
 
 /// A capture in flight, one per output. The desktop it replaces stays on screen until it is installed.
@@ -1367,9 +1378,9 @@ fn finish_pending_capture(state: &mut State) {
     // Only a consumed slot changes what is on screen. A ping that found this output's blur still running
     // (the dock's result woke the loop) needs no frame from here; its own result pings again.
     let settled = !landed.is_empty() || lost;
-    for (meta, pixels) in landed {
+    for (meta, blurred) in landed {
         if capture_permitted(state, &meta.output) {
-            install_capture(state, meta, pixels);
+            land_capture(state, meta, &blurred);
         }
     }
     if lost {
@@ -1461,14 +1472,35 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
     };
     let parts = read_back_reduced(renderer, &readback);
     drop(readback);
-    let outcome =
-        parts.and_then(|parts| start_blur(state, meta.dims, meta.scale, meta.blur_percent, parts));
+    // Only the tiles the cache did not hold are blurred; the rest were copied at capture time.
+    let misses = miss_tiles(&meta.tiles);
+    let outcome = parts.and_then(|parts| {
+        start_blur(
+            state,
+            meta.dims,
+            meta.scale,
+            meta.blur_percent,
+            parts,
+            Some(misses),
+        )
+    });
     match outcome {
-        Ok(BlurOutcome::Done(pixels)) => install_capture(state, meta, pixels),
+        Ok(BlurOutcome::Done(blurred)) => land_capture(state, meta, &blurred),
         Ok(BlurOutcome::Queued(result)) => {
             PENDING_CAPTURE
                 .with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
         }
+        Err(error) => defer_failed_desktop_capture(error),
+    }
+}
+
+/// Installs a finished desktop capture: `blurred` holds the tiles that missed the cache, in plan
+/// order, and the cached tiles are assembled around them. A capture the tiles cannot assemble is
+/// dropped, and the previous desktop stays on screen.
+fn land_capture(state: &State, mut meta: CaptureMeta, blurred: &[u8]) {
+    let plans = std::mem::take(&mut meta.tiles);
+    match compose_tiles(stored_size(meta.dims), plans, blurred) {
+        Ok(pixels) => install_capture(state, meta, pixels),
         Err(error) => defer_failed_desktop_capture(error),
     }
 }
@@ -1482,21 +1514,23 @@ pub(super) enum BlurOutcome {
 
 /// Hands mapped readback bytes to the blur worker. The worker pings the render loop when the result is
 /// ready, and both pending captures (desktop and dock) check their own slot on that ping.
+///
+/// `misses` selects what is blurred: `None` is the whole capture (the dock), `Some` is the desktop's
+/// tiles that missed the cache. A `Some` list with nothing in it finishes at once, with no worker.
 pub(super) fn start_blur(
     state: &State,
     dims: (usize, usize),
     scale: f64,
     blur_percent: u8,
     parts: ReducedBytes,
+    misses: Option<Vec<TileRect>>,
 ) -> Result<BlurOutcome, Box<dyn Error>> {
+    if misses.as_ref().is_some_and(|tiles| tiles.is_empty()) {
+        return Ok(BlurOutcome::Done(Vec::new()));
+    }
     let Some(worker) = blur_worker() else {
-        let stored = assemble_reduced(dims, &parts)?;
-        return Ok(BlurOutcome::Done(blur_reduced(
-            stored,
-            stored_size(dims),
-            scale,
-            blur_percent,
-        )));
+        let blurred = blur_job(dims, &parts, scale, blur_percent, misses.as_deref())?;
+        return Ok(BlurOutcome::Done(blurred));
     };
     let Some(ping) = capture_ping(state) else {
         return Err("could not register the blur result ping".into());
@@ -1507,6 +1541,7 @@ pub(super) fn start_blur(
         scale,
         blur_percent,
         parts,
+        misses,
         reply,
         ping,
     };
@@ -1514,6 +1549,77 @@ pub(super) fn start_blur(
         return Err("blur worker stopped".into());
     }
     Ok(BlurOutcome::Queued(result))
+}
+
+/// The bytes one blur produces: the whole blurred capture when `misses` is `None`, or the blurred tiles
+/// named by `misses`, concatenated in that order. Runs on the worker, or inline when no worker exists.
+fn blur_job(
+    dims: (usize, usize),
+    parts: &ReducedBytes,
+    scale: f64,
+    blur_percent: u8,
+    misses: Option<&[TileRect]>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    match misses {
+        None => {
+            let stored = assemble_reduced(dims, parts)?;
+            Ok(blur_reduced(stored, stored_size(dims), scale, blur_percent))
+        }
+        Some(tiles) => blur_tiles(dims, parts, scale, blur_percent, tiles),
+    }
+}
+
+/// Blurs the `tiles` of the stored capture. Each tile is blurred from the whole stored image, so the
+/// blur reads the same texels, and clamps at the same image edges, as a whole-image blur would: the
+/// result is that blur, cut to the tile. A radius below the blur minimum copies the stored texels, as
+/// [`blur_reduced`] returns them unchanged.
+fn blur_tiles(
+    dims: (usize, usize),
+    parts: &ReducedBytes,
+    scale: f64,
+    blur_percent: u8,
+    tiles: &[TileRect],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (sw, sh) = stored_size(dims);
+    let stored = assemble_reduced(dims, parts)?;
+    let radius = desktop_blur_radius(blur_percent, scale);
+    let total: usize = tiles.iter().map(|tile| tile.w * tile.h * 4).sum();
+    let source = RgbaImage {
+        width: sw as u32,
+        height: sh as u32,
+        pixels: stored,
+    };
+    let mut out = Vec::with_capacity(total);
+    BLUR_SCRATCH.with_borrow_mut(|scratch| {
+        for tile in tiles {
+            if radius < 0.5 {
+                for row in tile.y..tile.y + tile.h {
+                    let start = (row * sw + tile.x) * 4;
+                    out.extend_from_slice(&source.pixels[start..start + tile.w * 4]);
+                }
+            } else {
+                let blurred = frosted_backdrop_with(
+                    scratch,
+                    &source,
+                    ImageRect {
+                        x: tile.x as i32,
+                        y: tile.y as i32,
+                        width: tile.w as u32,
+                        height: tile.h as u32,
+                    },
+                    radius,
+                    None,
+                );
+                out.extend_from_slice(&blurred.pixels);
+            }
+        }
+        // After the tiles are done, so a one-off large capture does not stay resident.
+        scratch.release_if_over_budget(BLUR_SCRATCH_RETAIN_BUDGET_BYTES);
+    });
+    if out.len() != total {
+        return Err("a backdrop tile blur produced the wrong size".into());
+    }
+    Ok(out)
 }
 
 /// Largest scratch the capture blur keeps between captures. Larger buffers are dropped after each blur,
@@ -1806,7 +1912,7 @@ fn collect_tree_stamp(
                 None => TraversalAction::SkipChildren,
             }
         },
-        |_, states, location| {
+        |surface, states, location| {
             let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
                 return;
             };
@@ -1827,6 +1933,7 @@ fn collect_tree_stamp(
             out.push(DesktopStampEntry {
                 rect: physical_rect_key(rect),
                 commit: data.current_commit(),
+                surface: smithay::reexports::wayland_server::Resource::id(surface),
                 z,
                 location,
                 buffer_size: logical_size.to_buffer(buffer_scale, buffer_transform),
@@ -2248,12 +2355,31 @@ fn start_capture(
         clock.gpu_wait(&rendered.sync);
     }
     clock.split("render");
-    // The stamp was collected by this frame's cache check, so it describes the scene drawn above.
-    let commits: Vec<StampEntry> = DESKTOP_STAMP.with(|slot| {
-        slot.borrow()
+    // The stamp was collected by this frame's cache check, so it describes the scene drawn above. Each
+    // tile is keyed by the surfaces that reach it: a tile another workspace or window already blurred
+    // with the same neighbourhood is copied from the cache instead of being blurred again.
+    let (commits, tiles) = DESKTOP_STAMP.with(|slot| {
+        let stamp = slot.borrow();
+        let commits: Vec<StampEntry> = stamp
             .iter()
             .map(|entry| (entry.rect, entry.commit))
-            .collect()
+            .collect();
+        let entries: Vec<TileEntry> = stamp
+            .iter()
+            .map(|entry| TileEntry {
+                surface: entry.surface.clone(),
+                rect: entry.rect,
+                commit: entry.commit,
+            })
+            .collect();
+        let tiles = plan_tiles(
+            stored_size(dims),
+            (origin.x, origin.y),
+            desktop_blur_margin_px(target.scale),
+            desktop_blur_radius(blur_percent, target.scale).to_bits(),
+            &entries,
+        );
+        (commits, tiles)
     });
     DESKTOP_TRACKER.with(|slots| {
         slots.borrow_mut().insert(
@@ -2269,6 +2395,7 @@ fn start_capture(
         origin,
         blur_percent,
         commits,
+        tiles,
     };
     let readback = issue_reduced_gpu(renderer, &mut texture, dims);
     // GL orders queued readbacks ahead of later renders into this texture.
@@ -2386,6 +2513,7 @@ mod capture_selection_tests {
         let entry = |x: i32, commit: usize| DesktopStampEntry {
             rect: (x, 40, 200, 150),
             commit: committed(commit),
+            surface: ObjectId::null(),
             z: 3,
             // Only rect, commit and z decide the stamp; the rest is inert here.
             location: smithay::utils::Point::<f64, Physical>::from((0.0, 0.0)),
@@ -3303,5 +3431,79 @@ mod sampler_reach_tests {
         // A beneath commit covering the stored rect absorbs it; the merge must keep position 7.
         pending.add_at(rect(0, 0, 60, 40), 7);
         assert!(pending.overlaps_samplers(&[Sampler { rect: bar(), z: 5 }]));
+    }
+}
+
+#[cfg(test)]
+mod tiled_blur_tests {
+    use super::*;
+
+    fn noise_image(width: u32, height: u32) -> RgbaImage {
+        let mut state = 0x9e37_79b9_u32;
+        let pixels = (0..width as usize * height as usize * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect();
+        RgbaImage {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// A tile blurred on its own reads the whole source with the same clamping, so it matches the
+    /// whole-image blur cut to the tile. Tile origins are multiples of the downsample factor, so the
+    /// downsampled grid lines up too. The float running sums start at each tile's own buffer, so a
+    /// value may differ by one.
+    #[test]
+    fn a_tile_blur_matches_the_whole_image_blur_cut_to_the_tile() {
+        let (w, h) = (37_usize, 23_usize);
+        let source = noise_image(w as u32, h as u32);
+        for radius in [0.6_f32, 2.5, 6.0, 9.0] {
+            let mut scratch = BlurScratch::new();
+            let whole = frosted_backdrop_with(
+                &mut scratch,
+                &source,
+                ImageRect {
+                    x: 0,
+                    y: 0,
+                    width: w as u32,
+                    height: h as u32,
+                },
+                radius,
+                None,
+            );
+            for y in (0..h).step_by(16) {
+                for x in (0..w).step_by(16) {
+                    let (tw, th) = (16.min(w - x), 16.min(h - y));
+                    let tile = frosted_backdrop_with(
+                        &mut scratch,
+                        &source,
+                        ImageRect {
+                            x: x as i32,
+                            y: y as i32,
+                            width: tw as u32,
+                            height: th as u32,
+                        },
+                        radius,
+                        None,
+                    );
+                    for row in 0..th {
+                        let got = &tile.pixels[row * tw * 4..][..tw * 4];
+                        let want = &whole.pixels[((y + row) * w + x) * 4..][..tw * 4];
+                        for (a, b) in got.iter().zip(want) {
+                            assert!(
+                                a.abs_diff(*b) <= 1,
+                                "radius {radius} tile ({x},{y}) row {row}: {a} vs {b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

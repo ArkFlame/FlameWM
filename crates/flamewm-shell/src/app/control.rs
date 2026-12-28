@@ -161,6 +161,17 @@ impl ShellLoop {
         requested: Option<flamewm_api::OutputId>,
         interaction: Option<&flamewm_shell::runtime::InteractionContext>,
     ) -> Option<flamewm_shell_core::popup_session::PopupTarget> {
+        self.select_target_on(requested, interaction, false)
+    }
+
+    /// `pointer_first` makes an unrequested action open on the pointer's output (Start). Other global
+    /// actions keep the focused window's output.
+    pub(super) fn select_target_on(
+        &mut self,
+        requested: Option<flamewm_api::OutputId>,
+        interaction: Option<&flamewm_shell::runtime::InteractionContext>,
+        pointer_first: bool,
+    ) -> Option<flamewm_shell_core::popup_session::PopupTarget> {
         let snapshot = self.shell.snapshot();
         if let Some(context) = interaction {
             if !interaction_target_is_current(
@@ -207,20 +218,48 @@ impl ShellLoop {
             .iter()
             .find(|window| window.focused)
             .map(|window| window.output.clone());
-        let pointer_output = self.pointer_position.and_then(|(x, y)| {
-            flamewm_shell::runtime::output_at_root_point(
-                &snapshot.displays.outputs,
-                flamewm_api::Point { x, y },
+        let pointer_output = self
+            .pointer_position
+            .and_then(|(x, y)| {
+                flamewm_shell::runtime::output_at_root_point(
+                    &snapshot.displays.outputs,
+                    flamewm_api::Point { x, y },
+                )
+            })
+            // Wayland has no pointer query here (the observer is off), so the WM's published
+            // connector under the pointer stands in for it.
+            .or_else(|| {
+                let connector = snapshot
+                    .system
+                    .output_brightness
+                    .pointer_connector
+                    .as_deref()?;
+                snapshot
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|output| output.connector == connector)
+                    .map(|output| output.id.clone())
+            });
+        let output = if pointer_first {
+            resolve_start_output(
+                requested.as_ref(),
+                &panel_outputs,
+                &connected_outputs,
+                focused_output.as_ref(),
+                pointer_output.as_ref(),
+                &primary_outputs,
             )
-        });
-        let output = resolve_control_output(
-            requested.as_ref(),
-            &panel_outputs,
-            &connected_outputs,
-            focused_output.as_ref(),
-            pointer_output.as_ref(),
-            &primary_outputs,
-        );
+        } else {
+            resolve_control_output(
+                requested.as_ref(),
+                &panel_outputs,
+                &connected_outputs,
+                focused_output.as_ref(),
+                pointer_output.as_ref(),
+                &primary_outputs,
+            )
+        };
         let output = output?;
         let display_generation = snapshot.displays.generation;
         let panels_revision = snapshot.panels.revision;
@@ -250,7 +289,7 @@ impl ShellLoop {
                     let open_output = was_open
                         .then(|| self.surfaces.input_output(self.surfaces.start))
                         .flatten();
-                    let Some(target) = self.select_control_target(output, interaction.as_ref())
+                    let Some(target) = self.select_target_on(output, interaction.as_ref(), true)
                     else {
                         continue;
                     };
@@ -959,6 +998,53 @@ mod tests {
             ),
             Some(b),
             "pointer is the fallback when no window is focused"
+        );
+    }
+
+    #[test]
+    fn start_output_follows_pointer_before_focus_and_falls_back_without_a_live_panel() {
+        use flamewm_api::OutputId;
+        let a = OutputId::new("A");
+        let b = OutputId::new("B");
+        let c = OutputId::new("C");
+        let panel_outputs = [a.clone(), b.clone()];
+        let connected = [a.clone(), b.clone(), c.clone()];
+        let primary = [a.clone()];
+        assert_eq!(
+            super::resolve_start_output(
+                None,
+                &panel_outputs,
+                &connected,
+                Some(&a),
+                Some(&b),
+                &primary
+            ),
+            Some(b.clone()),
+            "Start opens on the pointer's output even when another window is focused"
+        );
+        assert_eq!(
+            super::resolve_start_output(
+                None,
+                &panel_outputs,
+                &connected,
+                Some(&a),
+                Some(&c),
+                &primary
+            ),
+            Some(a.clone()),
+            "a pointer on an output without a panel falls back to the shared choice"
+        );
+        assert_eq!(
+            super::resolve_start_output(
+                Some(&OutputId::new("gone")),
+                &panel_outputs,
+                &connected,
+                Some(&a),
+                Some(&b),
+                &primary
+            ),
+            None,
+            "an explicit stale target must not fall back to another panel"
         );
     }
 

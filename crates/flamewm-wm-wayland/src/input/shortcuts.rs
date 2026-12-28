@@ -2,6 +2,7 @@
 
 use super::*;
 use flamewm_api::output_brightness::is_panel_connector;
+use flamewm_control_dbus::ControlSignal;
 use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use flamewm_reactor::BorrowedRawFd;
 use smithay::reexports::calloop::generic::Generic;
@@ -9,6 +10,22 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode as CalloopMode, PostAction};
 
 impl State {
+    /// Sends one request to the shell on the WM's own `com.arkflame.FlameWM1` connection. The shell's
+    /// match rule is scoped to that bus name's owner (`a81856f94`), so a `dbus-send` child, which has
+    /// its own unique name, never reaches it. The publish path that sends every other control signal
+    /// is the one that matches.
+    fn emit_shell_signal(&self, signal: ControlSignal) {
+        let Some(service) = self.control.as_ref() else {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: shell request {signal:?} dropped: control service not installed"
+            );
+            return;
+        };
+        if let Err(error) = service.emit_control_signal(signal) {
+            flamewm_api::diag_eprintln!("flamewm-wayland: shell request failed: {error}");
+        }
+    }
+
     /// Runs one shortcut action. Actions are the shared `flamewm-api` names.
     pub fn dispatch_action(&mut self, action: &str) {
         if let Some(level) = crate::zoom::after_action(self.zoom_level, action) {
@@ -178,11 +195,18 @@ impl State {
             }
             // The shell owns the launcher and start menu; it listens for the same control signals
             // the X11 WM emits.
-            ACTION_LAUNCHER => self.emit_control_signal("LauncherToggleRequested"),
+            ACTION_LAUNCHER => self.emit_shell_signal(ControlSignal::LauncherToggleRequested),
             ACTION_CLIPBOARD_HISTORY => {
-                self.emit_control_signal("ClipboardHistoryRequested");
+                self.emit_shell_signal(ControlSignal::ClipboardHistoryRequested);
             }
-            ACTION_TOGGLE_START_MENU => self.emit_control_signal("StartMenuToggleRequested"),
+            ACTION_TOGGLE_START_MENU => {
+                // The shell opens Start on the pointer's output, read from the published mirror.
+                // Publish that first, so the update is on the bus before the request.
+                if let Some(service) = self.control.clone() {
+                    service.publish_pointer_output(self);
+                }
+                self.emit_shell_signal(ControlSignal::StartMenuToggleRequested);
+            }
             ACTION_SESSION_LOCK | ACTION_SESSION_LOCK_CTRL_ALT => self.lock_session_now(),
             ACTION_DOCK_AUTO_HIDE_TOGGLE => match self.control.clone() {
                 Some(service) => service.toggle_dock_auto_hide(),

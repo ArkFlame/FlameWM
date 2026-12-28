@@ -32,6 +32,7 @@ use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::wlr_layer::Layer;
 
 mod backdrop;
+mod backdrop_tiles;
 mod backing_element;
 mod blue_light_element;
 mod blur;

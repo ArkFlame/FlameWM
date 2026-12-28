@@ -467,9 +467,13 @@ mod tests {
         settings
             .values
             .insert("wallpaperMode".into(), SettingValue::Text("default".into()));
+        // The default wallpaper is shown, still with the chosen fit.
         assert_eq!(
             window_backdrop(&settings, root).wallpaper,
-            defaults.wallpaper
+            flamewm_ui_x11::backdrop::DesktopSource::Image {
+                path: root.join(flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH),
+                fit: flamewm_image_core::wallpaper::WallpaperFit::Center,
+            }
         );
         assert!(live.is_translucent());
         settings

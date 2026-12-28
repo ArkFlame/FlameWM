@@ -644,6 +644,9 @@ fn taskbar_projection_and_backdrop_follow_surface_keys() {
     snapshot
         .values
         .insert("glassBlurPx".to_owned(), SettingValue::Percent(28));
+    snapshot
+        .values
+        .insert("glassCustom".to_owned(), SettingValue::Boolean(true));
     // Blur Only is an explicit choice now; the default taskbar mode is Inherit.
     snapshot.values.insert(
         "taskbarMaterialMode".to_owned(),
