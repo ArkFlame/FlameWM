@@ -225,6 +225,11 @@ pub(crate) fn refresh_icon_theme(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
+    // A theme the watch rebuilt on disk is parked until polled. Install it on this live turn: a
+    // later Desktop directory event is not guaranteed, so the icons could stay on the old theme.
+    if state.icons.install_watched_theme() {
+        return sync_document(document, state);
+    }
     if !state.icon_theme_pending || !state.icons.apply_icon_theme(&state.icon_theme) {
         return Ok(());
     }
@@ -537,6 +542,15 @@ pub(crate) fn refresh_workspace_projection(
     // Do not reproject a stale desktop/file/sticky menu on the newly active one.
     dismiss_workspace_menus(document, state)?;
     sticky::sync_sticky(document, state)?;
+    // A wallpaper file rewritten in place keeps its path, so no settings change reaches the loader.
+    // A repeat request costs one stat on the worker: it decodes only when the file identity moved,
+    // and a changed frame arms the settings projection through the loader's wake.
+    let monitors = monitor_rects(&state.output_geometries);
+    if let Err(error) =
+        request_wallpaper(&mut state.wallpaper_loader, &state.settings, &monitors)
+    {
+        eprintln!("desktop: wallpaper check on workspace change failed: {error:?}");
+    }
     state.workspace_visual_dirty = false;
     state.workspace_present_pending = true;
     Ok(())

@@ -149,6 +149,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn t05_workspace_transition_rechecks_wallpaper_file_identity() {
+        // CONTRACT: a wallpaper file rewritten in place (same path) reaches the screen on the next
+        // workspace transition, with no settings change.
+        // TRIGGER: a workspace snapshot with a new active index.
+        // OBSERVABLE: refresh_workspace_projection re-requests the wallpaper; the loader's worker
+        // stats the file and decodes only when its identity changed.
+        // FAILURE MUTATION: drop the request_wallpaper call from refresh_workspace_projection.
+        let source = include_str!("refresh.rs");
+        let projection = source_between(
+            source,
+            "fn refresh_workspace_projection",
+            "/// Launcher metadata cache",
+        );
+        assert!(
+            projection.contains("request_wallpaper(&mut state.wallpaper_loader"),
+            "workspace transition must re-check the wallpaper file identity"
+        );
+    }
+
+    #[test]
+    fn t06_icon_theme_parked_by_theme_watch_installs_on_live_turn() {
+        // CONTRACT: a theme rebuilt by the icon theme watch is installed on the next live turn, not
+        // on the next Desktop directory sync. The rebuild wakes the reactor, but only the
+        // live turn (refresh_all) polls the parked index.
+        // TRIGGER: the theme watch parks a finished index while no directory event arrives.
+        // OBSERVABLE: refresh_icon_theme installs the parked index and re-projects.
+        // FAILURE MUTATION: remove the install_watched_theme call from refresh_icon_theme.
+        let source = include_str!("refresh.rs");
+        let icon_theme = source_between(
+            source,
+            "pub(crate) fn refresh_icon_theme",
+            "/// Re-projects the weather widgets",
+        );
+        assert!(
+            icon_theme.contains("state.icons.install_watched_theme()"),
+            "refresh_icon_theme must install a parked theme index on the live turn"
+        );
+    }
+
     fn snapshot(
         revision: u64,
         count: usize,

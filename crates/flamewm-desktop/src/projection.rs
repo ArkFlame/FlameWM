@@ -300,6 +300,15 @@ impl ParallelIconService {
     /// The mirror takes the generation returned by `install_theme_index`.
     pub fn refresh_theme(&mut self) -> bool {
         self.service.request_theme_rebuild();
+        self.install_watched_theme()
+    }
+
+    /// UI-thread, non-blocking. Installs a replacement index the theme watch already parked,
+    /// without queuing a new check. The rebuild thread parks its result until it is polled and
+    /// wakes the reactor on the icon pipe, so the live turn must install it. Waiting for the next
+    /// directory sync left a changed icon theme unapplied. Returns true when a new generation was
+    /// installed.
+    pub fn install_watched_theme(&mut self) -> bool {
         let Some(next) = self.service.poll_theme_rebuild() else {
             return false;
         };
