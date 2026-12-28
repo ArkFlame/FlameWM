@@ -573,7 +573,12 @@ impl WatcherState {
                 // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
                 // tooltip refresh never materialises the item's IconPixmap bytes.
                 if let Some(mut props) = props_from_reply(message, refresh) {
-                    self.needs_full.remove(&key);
+                    // Only a full snapshot clears the mark. An earlier partial request can still be
+                    // answered after a later full request failed, and that partial reply does not
+                    // restore the props the failure left out.
+                    if refresh.is_everything() {
+                        self.needs_full.remove(&key);
+                    }
                     let theme_root = match props.remove("IconThemePath") {
                         Some(PropValue::Str(root)) => root,
                         _ => String::new(),
