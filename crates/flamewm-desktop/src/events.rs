@@ -1,12 +1,22 @@
 use super::menu_popup::with_popup_document;
 use super::*;
 
+/// False for actions that carry no pointer position: `keyboard.*` events, and keyboard focus
+/// activations, which ui-x11 `keyboard_focus.rs` emits with x = y = 0. A real pointer event at
+/// exactly (0, 0) is skipped as well; the next motion event restores the tracked output.
+fn carries_pointer_position(action: &UiActionEvent) -> bool {
+    !action.action.starts_with("keyboard.") && (action.x != 0.0 || action.y != 0.0)
+}
+
 pub(crate) fn handle_event(
     action: &UiActionEvent,
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
     mutation_dispatcher: Option<&Arc<MutationDispatcher>>,
 ) -> Result<(), String> {
+    if carries_pointer_position(action) {
+        state.pointer_output = pointer_on_output(state, action.x, action.y).0;
+    }
     if sticky::owns_active_move_event(action, &state.sticky) {
         return sticky::handle_action(action, document, state);
     }
@@ -654,7 +664,7 @@ fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
             // desktop id and this entry's path, so a duplicate activation of the same entry is
             // coalesced while a different entry stays independent.
             flamewm_applications::shared_application_catalog()
-                .launch_coalesced_target(&id, path, || {
+                .launch_coalesced_target(&entry.application.id, path, || {
                     entry.launch(&ApplicationLaunchOptions::default())
                 })
                 .unwrap_or(Ok(()))

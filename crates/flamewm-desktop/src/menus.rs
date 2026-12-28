@@ -96,7 +96,7 @@ pub(crate) fn show_downloads_notice(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    let bounds = state.grid.work_area;
+    let bounds = grid_for_output(state, &live_output(state, &state.pointer_output)).work_area;
     let (width, height) = (420, 150);
     let x = bounds.x + (bounds.width - width) / 2;
     let y = bounds.y + (bounds.height - height) / 2;
@@ -137,9 +137,9 @@ pub(crate) fn show_confirm(
     let parts = confirm_menu_parts();
     let measured = context_menu_size(&parts, flamewm_ui_core::context_menu::MIN_ROW_WIDTH);
     let size = (measured.width, measured.height);
-    let bounds = confirm_item_output(state).map_or(state.grid.work_area, |output| {
-        grid_for_output(state, &live_output(state, &output)).work_area
-    });
+    // The Empty Trash confirm names no item, so it opens on the pointer's output.
+    let output = confirm_item_output(state).unwrap_or_else(|| state.pointer_output.clone());
+    let bounds = grid_for_output(state, &live_output(state, &output)).work_area;
     let center = Point::new(
         bounds.x + (bounds.width - size.0) / 2,
         bounds.y + (bounds.height - size.1) / 2,

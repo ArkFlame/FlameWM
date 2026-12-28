@@ -136,6 +136,9 @@ pub(crate) struct DesktopState {
     /// changes the root extent (see `surface_after_root_resize`).
     pub(crate) surface: Rect,
     pub(crate) default_output: OutputId,
+    /// Output under the pointer at its latest event. Monitor-centred desktop surfaces open here.
+    /// It can name an output that was since unplugged, so read it through `live_output`.
+    pub(crate) pointer_output: OutputId,
     pub(crate) icons: projection::ParallelIconService,
     pub(crate) icon_slots: Vec<Option<IconKey>>,
     /// Inputs last projected into each slot; equal inputs skip re-projection.

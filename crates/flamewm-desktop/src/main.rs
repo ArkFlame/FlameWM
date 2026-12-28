@@ -150,7 +150,7 @@ use output_layout::{
     subtract_panel_strip,
 };
 use rubber::{
-    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture, flush_band,
+    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture,
     normalized_selection_rect, rubber_bounds, rubber_snapshot, set_selection_overlay,
     sync_selection_visuals, take_due_point,
 };
@@ -303,6 +303,7 @@ pub fn main() -> Result<(), String> {
             entry_scale_percent,
             output_geometries,
             surface,
+            pointer_output: default_output.clone(),
             default_output,
             icons: projection::ParallelIconService::spawn(
                 flamewm_api::paths::workspace_packaged_root(),
@@ -504,8 +505,8 @@ pub fn main() -> Result<(), String> {
     register_trash_wake(&mut reactor, &state_cell);
     register_launcher_wake(&mut reactor, &state_cell);
     register_drop_dialog_wakes(&mut reactor, &state_cell);
-    // Deferred marquee rect (MarqueeWire coalescing): the flush turn arms this slot with
-    // `MarqueeLink::next_flush_at`, so the loop wakes exactly when the deferred rect is due.
+    // Deferred rubber tile step: the flush turn arms this slot with `MarqueeLink::next_wake`, so the
+    // loop wakes exactly when the deferred step is due.
     let marquee_wake = reactor.owned_wake_deadline();
     let geometry_slot = WindowGeometrySlot::default();
     let geometry_flush = std::rc::Rc::clone(&geometry_slot);
@@ -730,20 +731,10 @@ pub fn main() -> Result<(), String> {
                 if let Err(error) = drop_dialog::poll(&mut state) {
                     eprintln!("desktop: drop dialog progress failed (continuing): {error}");
                 }
-                // Deliver a coalesced band rect whose frame interval has passed, then apply the
-                // gated tile/overlay step, then arm the loop wake for whichever deferred item is
-                // next (None clears the slot). A motion inside the frame interval is applied on
+                // Apply the gated tile/overlay step, then arm the loop wake for the deferred tile
+                // step (None clears the slot). A motion inside the frame interval is applied on
                 // the wake, so the last position always lands.
                 if !widgets::is_obscured(&state) {
-                    // Both owners read the clock before checking for work. A deferred band
-                    // rect exists exactly when `next_flush_at` is armed, and a rubber point is
-                    // only meaningful while one is pending, so an ordinary motion flush skips
-                    // both clock reads instead of paying them for nothing.
-                    if state.marquee.next_flush_at().is_some()
-                        && let Err(error) = flush_band(document, &mut state)
-                    {
-                        eprintln!("desktop: band flush failed (continuing): {error}");
-                    }
                     if state.rubber_pending.is_some()
                         && let Err(error) = apply_pending_rubber(document, &mut state)
                     {
