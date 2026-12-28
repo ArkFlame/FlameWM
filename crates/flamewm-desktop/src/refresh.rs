@@ -519,6 +519,8 @@ pub(crate) fn dismiss_workspace_menus(
 ) -> Result<(), String> {
     clear_workspace_menu_state(&mut state.menu, &mut state.pending_delete);
     state.pending_open_batch = None;
+    // A double-click held for a launcher's first read belongs to the desktop it was made on.
+    state.deferred_opens.clear();
     hide_menus(document, state)?;
     hide_confirm(document, &mut state.menu_rects)
 }
@@ -613,7 +615,7 @@ pub(crate) fn refresh_launcher_results(
         );
         state.listing_projection_stale |= projected_changed;
     }
-    run_deferred_open(state);
+    run_deferred_opens(state);
     if state.listing_projection_stale {
         sync_document(document, state)?;
         state.listing_projection_stale = false;
@@ -621,36 +623,47 @@ pub(crate) fn refresh_launcher_results(
     Ok(())
 }
 
-/// Runs the double-click that waited for a launcher's first read, once that read has landed. The
-/// open goes through the same checks as a direct double-click, so an invalid entry is reported as
-/// before. A launcher that left the desktop meanwhile drops the open silently. A hold older than
-/// `DEFERRED_OPEN_MAX_WAIT` is dropped with a report, so a stuck mount that recovers later never
-/// opens an old click.
-fn run_deferred_open(state: &mut DesktopState) {
-    let Some((path, since)) = state.deferred_open.take() else {
-        return;
-    };
-    let listed = state
-        .model
-        .items()
-        .any(|item| item.kind == DesktopItemKind::DesktopLauncher && item.path == path);
-    if !listed {
+/// Runs the double-clicks that waited for launchers' first reads, oldest first, as each read lands.
+/// Every held click gets the same checks as a direct double-click, so an invalid entry is reported
+/// as before. A click whose launcher left the desktop, or whose wait passed
+/// `DEFERRED_OPEN_MAX_WAIT`, is reported and dropped, so a stuck mount that recovers later never
+/// opens an old click. Clicks whose read is still in flight keep their order. The ready ones start
+/// together on one worker.
+fn run_deferred_opens(state: &mut DesktopState) {
+    if state.deferred_opens.is_empty() {
         return;
     }
-    if deferred_open_expired(since, Instant::now()) {
-        report_action_failure(
-            "open item",
-            format!("launcher was still being read: {}", path.display()),
-        );
-        return;
+    let now = Instant::now();
+    let held = std::mem::take(&mut state.deferred_opens);
+    let mut ready = Vec::with_capacity(held.len());
+    for (path, since) in held {
+        let listed = state
+            .model
+            .items()
+            .any(|item| item.kind == DesktopItemKind::DesktopLauncher && item.path == path);
+        if !listed {
+            report_open_failure(format!(
+                "launcher left the desktop before it opened: {}",
+                path.display()
+            ));
+            continue;
+        }
+        if deferred_open_expired(since, now) {
+            report_open_failure(format!("launcher was still being read: {}", path.display()));
+            continue;
+        }
+        if state.launcher_pending.contains_key(&path) {
+            state.deferred_opens.push_back((path, since));
+            continue;
+        }
+        if let Err(error) = check_open_ready(state, DesktopItemKind::DesktopLauncher, &path) {
+            report_open_failure(error);
+            continue;
+        }
+        ready.push((DesktopItemKind::DesktopLauncher, path));
     }
-    if state.launcher_pending.contains_key(&path) {
-        state.deferred_open = Some((path, since));
-        return;
-    }
-    if let Err(error) = open_item_inner(state, DesktopItemKind::DesktopLauncher, &path) {
-        report_action_failure("open item", error);
-        spawn_failure_counter().increment();
+    if let Err(error) = spawn_open_worker(ready) {
+        report_open_failure(error);
     }
 }
 

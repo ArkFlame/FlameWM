@@ -177,9 +177,10 @@ pub(crate) struct DesktopState {
     pub(crate) launcher_pending: BTreeMap<PathBuf, u64>,
     /// Source of `launcher_pending` generations; each new read takes the next value.
     pub(crate) launcher_generation: u64,
-    /// A double-click on a launcher whose first read is still in flight, with the time it was made.
-    /// It runs when that read lands, unless the wait passes `DEFERRED_OPEN_MAX_WAIT`.
-    pub(crate) deferred_open: Option<(PathBuf, Instant)>,
+    /// Double-clicks on launchers whose first read is still in flight, oldest first, each with the
+    /// time it was made. Each runs when its read lands, unless its wait passes
+    /// `DEFERRED_OPEN_MAX_WAIT`. Bounded by `DEFERRED_OPEN_CAP`; cleared on a workspace switch.
+    pub(crate) deferred_opens: std::collections::VecDeque<(PathBuf, Instant)>,
     pub(crate) menu: Option<MenuState>,
     /// Rects of the menus and confirm currently shown (logical px); empty when none is open.
     pub(crate) menu_rects: Vec<Rect>,

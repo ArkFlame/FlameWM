@@ -334,7 +334,7 @@ pub fn main() -> Result<(), String> {
             launcher_jobs: LauncherJobs::new()?,
             launcher_pending: BTreeMap::new(),
             launcher_generation: 0,
-            deferred_open: None,
+            deferred_opens: std::collections::VecDeque::new(),
             menu: None,
             menu_rects: Vec::new(),
             menu_popup: Some(menu_popup::MenuPopup::new()?),

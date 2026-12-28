@@ -548,8 +548,6 @@ pub(crate) fn double_click_pressed(state: &DesktopState, id: &str, x: f32, y: f3
 }
 
 pub(crate) fn open_item(state: &mut DesktopState, index: usize) -> Result<(), String> {
-    // A new open supersedes a double-click still held for a launcher's first read.
-    state.deferred_open = None;
     let Some((kind, path)) = state
         .model
         .items()
@@ -558,56 +556,59 @@ pub(crate) fn open_item(state: &mut DesktopState, index: usize) -> Result<(), St
     else {
         return Ok(());
     };
-    open_entry(state, kind, path)
+    open_batch(state, vec![(kind, path)])
 }
 
-/// Opens a multi-select batch in model order, one item at a time through the single-open rules.
-/// The batch arrives already resolved, so no per-item index lookup runs.
+/// Opens resolved items in the order given, through the same rules for one double-click or for a
+/// multi-select. The batch arrives already resolved, so no per-item index lookup runs. Every item
+/// that is ready starts on one worker, so a large batch cannot start a thread per item.
 pub(crate) fn open_batch(
     state: &mut DesktopState,
     items: Vec<(DesktopItemKind, PathBuf)>,
 ) -> Result<(), String> {
+    let mut ready = Vec::with_capacity(items.len());
     for (kind, path) in items {
-        // Each item supersedes the held open, as a sequence of single opens did.
-        state.deferred_open = None;
-        open_entry(state, kind, path)?;
+        if let Some(item) = prepare_open(state, kind, path) {
+            ready.push(item);
+        }
+    }
+    if let Err(error) = spawn_open_worker(ready) {
+        report_open_failure(error);
     }
     Ok(())
 }
 
-/// Opens one resolved item; `open_item` and `open_batch` share it.
-fn open_entry(
+/// The UI-turn part of one open. A launcher whose first read is still on the launcher worker has
+/// no cache entry yet, so its click joins the deferred queue and runs when that read lands
+/// (`refresh_launcher_results`). Returns the item when it is ready to start.
+fn prepare_open(
     state: &mut DesktopState,
     kind: DesktopItemKind,
     path: PathBuf,
-) -> Result<(), String> {
-    // A launcher whose first read is still on the launcher worker has no cache entry yet. Hold the
-    // open and run it when that read lands (`refresh_launcher_results`), instead of refusing it.
+) -> Option<(DesktopItemKind, PathBuf)> {
     if open_waits_for_parse(
         kind == DesktopItemKind::DesktopLauncher,
         state.launchers.contains_key(&path),
         state.launcher_pending.contains_key(&path),
     ) {
-        state.deferred_open = Some((path, Instant::now()));
-        return Ok(());
+        if !hold_deferred_open(&mut state.deferred_opens, &path, Instant::now()) {
+            report_open_failure(format!(
+                "too many launchers are still being read, not opened: {}",
+                path.display()
+            ));
+        }
+        return None;
     }
-    if let Err(error) = open_item_inner(state, kind, &path) {
-        // Double-click/open boundary: spawn intent failure is logged and
-        // counted; the event loop stays alive. Child exit after a successful
-        // spawn is not a Flame error and never reaches this path.
-        report_action_failure("open item", error);
-        spawn_failure_counter().increment();
+    if let Err(error) = check_open_ready(state, kind, &path) {
+        report_open_failure(error);
+        return None;
     }
-    Ok(())
+    Some((kind, path))
 }
 
-/// Starts one open on a worker. The UI turn only reads the in-memory launcher cache, because the
-/// trust check, symlink resolution, `.desktop` parsing, and the opener all touch the file system
-/// (a dead network mount can block any of them). The worker gets `kind` and an owned copy of
-/// `path` captured at the double-click, so a refresh before it runs cannot retarget the open to
-/// another row. The worker writes no desktop state, so it needs no generation tag; its failures
-/// go through the same report and counter as before.
-pub(crate) fn open_item_inner(
+/// The UI-turn check for one open: it reads only the in-memory launcher cache, so a `.desktop`
+/// entry the cache calls invalid is refused here, as before.
+pub(crate) fn check_open_ready(
     state: &DesktopState,
     kind: DesktopItemKind,
     path: &Path,
@@ -621,21 +622,33 @@ pub(crate) fn open_item_inner(
             ));
         }
     }
-    // The browser secret probe sleeps and makes blocking D-Bus calls before the spawn, so the
-    // whole open runs on a worker like the file tools. The event thread must stay live while a
-    // locked or hung KWallet is probed.
-    let target = path.to_path_buf();
+    Ok(())
+}
+
+/// Starts the given opens on one worker thread, one after another in the order given. The trust
+/// check, symlink resolution, `.desktop` parsing, and the opener all touch the file system (a dead
+/// network mount can block any of them), so none of them runs on the UI turn. The browser secret
+/// probe sleeps and makes blocking D-Bus calls before the spawn, which is another reason the event
+/// thread must stay live. One thread per batch keeps a large selection from forking a thread per
+/// item, at the cost that a blocked item delays the rest of its batch. The worker gets owned copies
+/// captured at the double-click, so a refresh before it runs cannot retarget an open to another row.
+/// It writes no desktop state, so it needs no generation tag.
+pub(crate) fn spawn_open_worker(items: Vec<(DesktopItemKind, PathBuf)>) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
     let spawned = std::thread::Builder::new()
         .name("flamewm-desktop-open".to_owned())
         .spawn(move || {
-            // A panic must be counted like a failed spawn, not dropped with the record.
-            let outcome = flamewm_session_core::diagnostics::guard("desktop-open", move || {
-                run_open_item(kind, &target)
-            })
-            .unwrap_or_else(|record| Err(format!("panicked: {}", record.cause)));
-            if let Err(error) = outcome {
-                report_action_failure("open item", error);
-                spawn_failure_counter().increment();
+            for (kind, target) in items {
+                // A panic must be counted like a failed spawn, not dropped with the record.
+                let outcome = flamewm_session_core::diagnostics::guard("desktop-open", move || {
+                    run_open_item(kind, &target)
+                })
+                .unwrap_or_else(|record| Err(format!("panicked: {}", record.cause)));
+                if let Err(error) = outcome {
+                    report_open_failure(error);
+                }
             }
         });
     spawned
@@ -643,14 +656,13 @@ pub(crate) fn open_item_inner(
         .map_err(|error| format!("start open item: {error}"))
 }
 
-/// Worker body of [`open_item_inner`]: the same checks, in the same order, as the UI turn ran them.
+/// Worker body of one open from [`spawn_open_worker`]. The UI turn already ran [`check_open_ready`].
 fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
     match launcher_open_kind(kind == DesktopItemKind::DesktopLauncher) {
         LauncherOpen::DesktopEntry => {
             if !flamewm_applications::desktop_file_is_trusted(path) {
-                notify_untrusted_launcher(path);
                 return Err(format!(
-                    "desktop entry is not marked executable: {}",
+                    "desktop entry is not marked executable (run chmod +x to trust it): {}",
                     path.display()
                 ));
             }
@@ -693,8 +705,8 @@ fn resolves_to_desktop_entry(resolved: std::io::Result<PathBuf>) -> bool {
     resolved.is_ok_and(|target| flamewm_desktop_core::model::is_desktop_entry_path(&target))
 }
 
-/// Longest file name shown in a notification, in characters. Longer names end in an ellipsis.
-const NOTIFICATION_NAME_CHARS: usize = 80;
+/// Longest text shown in an open-failure notification, in characters. Longer text ends in an ellipsis.
+const NOTIFICATION_TEXT_CHARS: usize = 240;
 
 /// Format and bidi-control characters that can hide or reorder text in a notification.
 fn is_hidden_format_char(ch: char) -> bool {
@@ -708,19 +720,15 @@ fn is_hidden_format_char(ch: char) -> bool {
     )
 }
 
-/// Makes a file name safe to put in notification text: control and hidden format characters are
+/// Makes text safe to put in notification markup: control and hidden format characters are
 /// dropped, the markup characters are escaped, and the length is capped.
-fn notification_name(name: &std::ffi::OsStr) -> String {
-    let visible: Vec<char> = name
-        .to_string_lossy()
+fn notification_text(text: &str) -> String {
+    let visible: Vec<char> = text
         .chars()
         .filter(|&ch| !ch.is_control() && !is_hidden_format_char(ch))
         .collect();
-    if visible.is_empty() {
-        return "(unnamed)".to_owned();
-    }
     let mut out = String::new();
-    for &ch in visible.iter().take(NOTIFICATION_NAME_CHARS) {
+    for &ch in visible.iter().take(NOTIFICATION_TEXT_CHARS) {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -728,22 +736,26 @@ fn notification_name(name: &std::ffi::OsStr) -> String {
             other => out.push(other),
         }
     }
-    if visible.len() > NOTIFICATION_NAME_CHARS {
+    if visible.len() > NOTIFICATION_TEXT_CHARS {
         out.push('…');
     }
     out
 }
 
-fn notify_untrusted_launcher(path: &Path) {
-    let name = path.file_name().unwrap_or(path.as_os_str());
+/// Reports an open that did not start: the log, the failure counter, and a desktop notification,
+/// so a click that did nothing says why. Callable from the UI turn and from the open worker.
+pub(crate) fn report_open_failure(error: String) {
+    let body = notification_text(&error);
+    report_action_failure("open item", error);
+    spawn_failure_counter().increment();
     let mut command = std::process::Command::new("notify-send");
     command
         .arg("--app-name=FlameWM Desktop")
         .arg("--")
-        .arg(format!("Launcher blocked: {}", notification_name(name)))
-        .arg("It is not marked executable. If you trust it, run chmod +x on it and open it again.");
-    if let Err(error) = flamewm_applications::spawn_reaped(&mut command) {
-        eprintln!("desktop: notification unavailable: {error}");
+        .arg("Could not open item")
+        .arg(body);
+    if let Err(notify_error) = flamewm_applications::spawn_reaped(&mut command) {
+        eprintln!("desktop: notification unavailable: {notify_error}");
     }
 }
 
@@ -820,5 +832,17 @@ mod open_tests {
         assert!(!resolves_to_desktop_entry(Err(
             std::io::ErrorKind::NotFound.into()
         )));
+    }
+
+    #[test]
+    fn failure_notice_drops_controls_escapes_markup_and_caps_length() {
+        assert_eq!(
+            notification_text("a<b>&c\u{7}d\u{202E}"),
+            "a&lt;b&gt;&amp;cd"
+        );
+        let long = "x".repeat(NOTIFICATION_TEXT_CHARS + 5);
+        let shown = notification_text(&long);
+        assert_eq!(shown.chars().count(), NOTIFICATION_TEXT_CHARS + 1);
+        assert!(shown.ends_with('…'));
     }
 }

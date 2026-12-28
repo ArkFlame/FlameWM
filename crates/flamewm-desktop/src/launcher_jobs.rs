@@ -285,6 +285,29 @@ pub(crate) fn deferred_open_expired(since: Instant, now: Instant) -> bool {
     now.saturating_duration_since(since) > DEFERRED_OPEN_MAX_WAIT
 }
 
+/// Most double-clicks held at once for launchers still on their first read. A batch past this
+/// reports the rest instead of growing the queue without limit.
+pub(crate) const DEFERRED_OPEN_CAP: usize = 64;
+
+/// Holds a double-click on a launcher whose first read is in flight, in click order. A launcher
+/// already held keeps its place and takes the newer click time. Returns `false`, holding nothing,
+/// when the queue is full.
+pub(crate) fn hold_deferred_open(
+    held: &mut std::collections::VecDeque<(PathBuf, Instant)>,
+    path: &Path,
+    since: Instant,
+) -> bool {
+    if let Some(index) = held.iter().position(|(held_path, _)| held_path == path) {
+        held[index].1 = since;
+        return true;
+    }
+    if held.len() >= DEFERRED_OPEN_CAP {
+        return false;
+    }
+    held.push_back((path.to_path_buf(), since));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +498,54 @@ mod tests {
             now.checked_sub(Duration::from_secs(6)).unwrap(),
             now
         ));
+    }
+
+    #[test]
+    fn every_held_double_click_is_kept_in_click_order() {
+        let now = Instant::now();
+        let mut held = std::collections::VecDeque::new();
+        assert!(hold_deferred_open(
+            &mut held,
+            Path::new("/d/a.desktop"),
+            now
+        ));
+        assert!(hold_deferred_open(
+            &mut held,
+            Path::new("/d/b.desktop"),
+            now
+        ));
+        let order: Vec<&Path> = held.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(
+            order,
+            [Path::new("/d/a.desktop"), Path::new("/d/b.desktop")]
+        );
+        // A repeat click on a held launcher takes the newer time instead of a second slot.
+        assert!(hold_deferred_open(
+            &mut held,
+            Path::new("/d/a.desktop"),
+            now
+        ));
+        assert_eq!(held.len(), 2);
+    }
+
+    #[test]
+    fn held_double_clicks_are_bounded_and_refuse_only_new_paths() {
+        let now = Instant::now();
+        let mut held = std::collections::VecDeque::new();
+        for index in 0..DEFERRED_OPEN_CAP {
+            let path = format!("/d/{index}.desktop");
+            assert!(hold_deferred_open(&mut held, Path::new(&path), now));
+        }
+        assert!(!hold_deferred_open(
+            &mut held,
+            Path::new("/d/overflow.desktop"),
+            now
+        ));
+        assert!(hold_deferred_open(
+            &mut held,
+            Path::new("/d/0.desktop"),
+            now
+        ));
+        assert_eq!(held.len(), DEFERRED_OPEN_CAP);
     }
 }
