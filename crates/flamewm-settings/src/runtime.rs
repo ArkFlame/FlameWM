@@ -1,10 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_wire::ControlSignal;
 use flamewm_settings_core::ControlTransport;
 use flamewm_ui_x11::{
-    UiControllerEvent, UiDocumentAccess, UiWakeDrain, UiWindowRole,
+    UiControllerEvent, UiDocumentAccess, UiDocumentView, UiWakeDrain, UiWindowRole,
     run_with_controller_events_role_and_two_readable_fds,
 };
 
@@ -71,6 +72,9 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     let deferred = Rc::new(RefCell::new(Vec::<SettingsScope>::new()));
     let event_deferred = Rc::clone(&deferred);
     let wake_deferred = Rc::clone(&deferred);
+    // The snapshot revision the window backdrop was last requested for (see `sync_window_backdrop`).
+    let backdrop_applied = Rc::new(Cell::new(None::<u64>));
+    let event_backdrop = Rc::clone(&backdrop_applied);
     run_with_controller_events_role_and_two_readable_fds(
         // Focus yields to a text field or recorder. A busy application answers "captured".
         document.with_keyboard_capture(move || {
@@ -100,6 +104,7 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
             if let Err(message) = application.poll_background(document) {
                 application.report_error(document, message);
             }
+            sync_window_backdrop(application.client().settings(), document, &event_backdrop);
             // Actions and keys see authoritative state, as they always did. The uncover event
             // flushes while still obscured, so the settle below projects fresh data. A hidden
             // window defers every other event's flush to that one catch-up read.
@@ -160,6 +165,22 @@ pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
 }
 
 /// Applies one queued bus wake to the Settings client, reprojecting only the stale section.
+/// Re-requests the window backdrop whenever the settings snapshot's revision changes, as Explorer does
+/// on every settings answer. The startup document is built before the snapshot arrives, so without this
+/// the window keeps the default material and wallpaper for its whole life.
+fn sync_window_backdrop(
+    snapshot: Option<&SettingsSnapshot>,
+    document: &mut UiDocumentView<'_>,
+    applied: &Cell<Option<u64>>,
+) {
+    let revision = snapshot.map(|snapshot| snapshot.revision);
+    if !view::backdrop_refresh_due(applied.get(), revision) {
+        return;
+    }
+    applied.set(revision);
+    document.request_window_backdrop(Some(view::window_backdrop(snapshot)));
+}
+
 fn apply_wake<T: ControlTransport>(
     application: &mut SettingsApplication<T>,
     document: &mut impl UiDocumentAccess,

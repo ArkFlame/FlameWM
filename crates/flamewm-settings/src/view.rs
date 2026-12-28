@@ -1,7 +1,8 @@
 use std::env;
 
-use flamewm_api::settings::SettingsSnapshot;
-use flamewm_ui_core::glass::{self, MaterialRole, RendererCaps};
+use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY;
+use flamewm_ui_core::glass;
 use flamewm_ui_x11::backdrop::WindowBackdrop;
 use flamewm_ui_x11::{UiDocument, decode_document};
 
@@ -16,36 +17,76 @@ pub fn document() -> Result<UiDocument, String> {
     Ok(decode_document(COMPILED_UI)?.with_keyboard_focus())
 }
 
-/// The settings document with the window-level wallpaper backdrop under its translucent body glass.
-/// Opacity is the resolved `GlassRegular` alpha, so Reduce transparency installs no backdrop.
+/// The settings document with the window-level wallpaper backdrop under its surface fills.
 pub fn document_with_backdrop(snapshot: Option<&SettingsSnapshot>) -> Result<UiDocument, String> {
     Ok(document()?.with_window_backdrop(window_backdrop(snapshot)))
 }
 
-fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
+/// Shared `surfaceBlurPercent` default, as Explorer's window material reads it.
+const DEFAULT_SURFACE_BLUR_PERCENT: u8 = 80;
+
+/// Window material of the Settings window, built from the same keys as Explorer
+/// (`surfaceOpacity`, `surfaceBlurPercent`, shared `wallpaper*`), so both windows publish one material.
+/// Reduce transparency resolves to opaque through the shared `window_backdrop_material` rule.
+pub fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
     let empty = SettingsSnapshot::new(0);
-    let appearance = glass::appearance_from_settings(snapshot.unwrap_or(&empty));
-    let body = glass::resolve(
-        MaterialRole::GlassRegular,
-        appearance,
-        100,
-        RendererCaps {
-            backdrop_blur: true,
-        },
-    );
+    let snapshot = snapshot.unwrap_or(&empty);
+    let opacity = match snapshot.values.get("surfaceOpacity") {
+        Some(SettingValue::Percent(percent)) => (*percent).min(100),
+        _ => DEFAULT_SURFACE_OPACITY,
+    };
+    let blur = match snapshot.values.get("surfaceBlurPercent") {
+        Some(SettingValue::Percent(percent)) => (*percent).min(100),
+        _ => DEFAULT_SURFACE_BLUR_PERCENT,
+    };
+    let (opacity_percent, blur_percent) = glass::window_backdrop_material(snapshot, opacity, blur);
     WindowBackdrop {
         wallpaper: flamewm_ui_x11::backdrop::desktop_source(
-            snapshot.unwrap_or(&empty),
+            snapshot,
             &flamewm_api::paths::workspace_packaged_root(),
         ),
-        opacity_percent: u8::try_from(u32::from(body.alpha_permille.min(1000)) / 10).unwrap_or(100),
-        blur_percent: glass::blur_percent_from_px(body.blur_px),
+        opacity_percent,
+        blur_percent,
     }
+}
+
+/// Whether the window backdrop must be re-requested: the snapshot revision differs from the one last
+/// applied. `None` (no snapshot yet) never requests, so the startup document stands until it arrives.
+#[must_use]
+pub fn backdrop_refresh_due(applied: Option<u64>, snapshot_revision: Option<u64>) -> bool {
+    snapshot_revision.is_some_and(|revision| applied != Some(revision))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_material_follows_the_explorer_surface_keys() {
+        let mut snapshot = SettingsSnapshot::new(7);
+        snapshot
+            .values
+            .insert("surfaceOpacity".into(), SettingValue::Percent(75));
+        snapshot
+            .values
+            .insert("surfaceBlurPercent".into(), SettingValue::Percent(70));
+        let backdrop = window_backdrop(Some(&snapshot));
+        assert_eq!((backdrop.opacity_percent, backdrop.blur_percent), (75, 70));
+        // Defaults with no snapshot yet: the shared surface opacity and the 80% blur.
+        let defaults = window_backdrop(None);
+        assert_eq!(
+            (defaults.opacity_percent, defaults.blur_percent),
+            (DEFAULT_SURFACE_OPACITY, DEFAULT_SURFACE_BLUR_PERCENT)
+        );
+    }
+
+    #[test]
+    fn backdrop_refreshes_once_per_snapshot_revision() {
+        assert!(!backdrop_refresh_due(None, None));
+        assert!(backdrop_refresh_due(None, Some(3)));
+        assert!(!backdrop_refresh_due(Some(3), Some(3)));
+        assert!(backdrop_refresh_due(Some(3), Some(4)));
+    }
 
     const HTML: &str = include_str!("../../../ui/settings.html");
     const CSS: &str = include_str!("../../../ui/settings.css");
