@@ -1,37 +1,73 @@
-# Morning notes
+# Morning notes: night/self-improve
 
-Nothing on this branch has been compiled or tested. First: `cargo check --workspace`, then tests.
+## Held below 95%, build these first
+Group IDs are COMMIT-PLAN.md `G##` (refreshed at HEAD `e8b80c165`, 636 dirty entries). Re-run `git status` before staging. Commit each item alone with its untracked files, then run its test package. No cargo, git write or OpenCode was run in this refresh.
 
-## What landed since 4e6c97799 (95 commits)
-- **Lock and login:** a cancelled login attempt no longer applies its result; a held session lock stays with the process that took it; X11 selections are withheld while locked; the greeter maps new keys and limits which keys repeat.
-- **Session start:** clearer stall names after exit; longer wait for the window manager; stuck children are killed at once and the smoke directory is removed; the appearance temp file is created exclusively.
-- **Wayland and X11 window manager:** titlebars are kept out of the captures they sample; stale page flips are ignored; virtual pointer motion is clamped to the logical size; focus and take-focus are reasserted separately; popups and confirms open on the right output; blur is skipped while a window moves and recaptured once it settles; a popup is unmapped when its pointer grab is refused; DRM rebuilds after a failed reset; snapping works from the left dock band; maximize rule and layout dispatch added.
-- **Shell and desktop:** VPN toggle slots that are not shown are rejected; tray refresh and expiry fixes; taskbar tray reserve sized from what is shown; shortcut chords are spelled canonically and duplicates detected; desktop confirms Empty Trash and large open batches; logout signals flush icon and note state; the shadows row is hidden on Wayland.
-- **Apps:** explorer can duplicate and reopen closed tabs; remote file rename and copy are safer; archiver extracts only the outermost selected roots; clipboard transfers are bounded and their buffers cleared; assistant reports killed requests and times out transcription; task manager lists real interfaces only; Bluetooth connect and disconnect added; terminal gains hidden, blink and overline attributes; audio stream-restore rewrites are batched; weather drops a late result for another city.
-- **Settings, control and platform:** settings never write on the caller's behalf; control signals are accepted only from the service's owner; a call is answered once; the equalizer rejects out-of-range values; process groups that time out are killed; interrupted child reads are retried.
-- **Speed and memory:** bigger bounded text layout cache and faster line breaking; GIF frame memory bounded and PNG decoded directly; terminal scrollback buffers reused; X11 blending and uploads cheaper; API unit set built once per sample batch; wheel option lists built once.
-- **Images and screenshots:** screenshot keeps the last region and gains keyboard nudge; HiDPI limits are clearer.
-- **Release and housekeeping:** 0.2.85 release commit; eq-live branch merged; formatting; docs matched to code; small refactors (dead code removed, config directory resolution shared).
+1. **D-Bus reconnect**: the only dirty file is `crates/flamewm-control-dbus/src/lib.rs` (G18). `src/mutation_queue.rs` and `flamewm-wm-wayland/src/logind.rs` are tracked and clean, so the old file list is stale. Owner not pinned. Test: `cargo test -p flamewm-control-dbus`.
+2. **Snapshot throttle**: `crates/flamewm-explorer/src/progress.rs` is tracked and clean, so there is no uncommitted throttle there. Drop it unless a diff shows one.
+3. **Popup stale-lease fix**: `crates/flamewm-shell/src/app/popups.rs` (dirty, G38). Lease release is in 87d4fd5b7. Test: `cargo test -p flamewm-shell`.
+4. **removable_mounts.rs data-loss fix** (90%): `crates/flamewm-integrations-linux/src/removable_mounts.rs` (G23). It calls the new `mount_notice.rs`, so it stays in G23. `collect()` still joins drain threads with no deadline (A15 #14); confirm before committing. Test: `cargo test -p flamewm-integrations-linux removable_mounts`.
+5. **Screenshot set** (G16): `crates/flamewm-screenshot/**`, `packaging/xdg-desktop-portal/*`, `docs/SCREENSHOT.md`. Needs only G12 (dbus-reactor). Test: `cargo test -p flamewm-screenshot`.
+6. **Settings set** (G39): `crates/flamewm-settings/**`, `ui/settings.html`. Needs G12, G17, G23, G26, G30. Test: `cargo test -p flamewm-settings`.
+7. **Archiver** (G05, then G32): `crates/flamewm-archiver/**`, then `crates/flamewm-archiver-app/**`. Test: `cargo test -p flamewm-archiver -p flamewm-archiver-app`.
+8. **wm-wayland** (G41): `crates/flamewm-wm-wayland/**`, one commit. Needs G08, G09, G11, G14, G17, G18, G22, G25. Test: `cargo test -p flamewm-wm-wayland`.
+9. **dm-ipc and lock** (G06, G27): `crates/flamewm-dm-ipc/**`, then `crates/flamewm-lock/**`. Test: `cargo test -p flamewm-dm-ipc -p flamewm-lock`.
+10. **Explorer** (G31): `crates/flamewm-explorer/**`, `tools/test_flamewm_explorer_source_contract.py`. Needs G05, G11, G15, G17, G23, G25, G26, G30. Test: `cargo test -p flamewm-explorer`. The Python contract test is not run here (no-python rule).
+11. **Window home-output memory**: `crates/flamewm-wm-wayland/src/input/pointer.rs` (`home_output_changed`). Dirty, but inside G41, so it has no separate commit.
 
-## Riskiest, check first
-- lock/greeter: changed login-attempt and lock-state handling.
-- XWayland start split (third_party smithay): the start-up path is the riskiest part and is not in this log range; BOARD lists it as running.
-- Splits: moved code in wm-wayland, render-x11, settings, explorer and shell. Compile errors likely.
-- Hand-edited Cargo.lock (changed in 3235e2551, 23a795592, 86bf943af): verify with cargo.
-- Text cache: layout cache budget and line breaking (2cfd2d45e, 2b835fbe3); fuzz test.
-- Image deps: PNG decoded directly (86bf943af); the 64 MiB PNG limit may refuse large files.
-- Also: archiver (`add` gained `replace`), gpu lifetimes, dm-sessions dependency edge, chord canonicalization, render-x11 images and scroll.
+Unverified: this list came from an older summary. Item 2 has no uncommitted change. Items 3 and 4 have commit or log evidence. No log entry exists for a fix to item 2.
 
-## Behaviour changes
-- `screenshot --full --annotate` on HiDPI Wayland now refuses with a message.
-- control-dbus signal client can wait up to 5 s at startup; opener MIME query budget is 500 ms.
-- Empty Trash and large open batches ask for confirmation.
-- A cancelled login attempt discards its result.
+Branch night/self-improve (worktree flamewm-webrender-wt/night). HEAD e8b80c165. Nothing was built, compiled, tested or benchmarked in this refresh, and no cargo, git write or OpenCode command was run. Read the frames yourself before trusting any of it.
 
-## Queued
-- HiDPI fallback without fractional scale: ui-wayland window.rs around lines 555-650, after its review ends.
-- Window rules: wire rules.rs in, or merge the window rule formats.
-- Popup blur: confirm on a live session.
+## Check first
+1. **Sharp scaling is off on this machine.** `/etc/environment` line 6 sets `FLAMEWM_XWAYLAND_SHARP=0`. The code default is sharp (outputs.rs:740 turns it off only for the exact value `0`). Remove the line to test the sharp 125% path. Line 7 sets `FLAMEWM_WATCHDOG_MS=45000`.
+2. **Rebuild and install before testing.** The installed build lacks the switcher spin fix 6c4f04bf3. Nothing installed reflects HEAD.
+3. **Commit by group, not by file.** COMMIT-PLAN.md has 49 groups in order (G00 to G48). Uncommitted modified files depend on untracked files, so commit each group with its untracked files.
+4. **Cargo.lock** has 14 hunks in 11 groups (G00, G06, G07, G13, G14, G16, G37, G40, G41, G42, G44; hunk 783 is split between G07 and G37). Never commit the whole file. Run `cargo metadata --locked` after G00 and `cargo check --locked --workspace` at each boundary gate.
+5. **Frozen taskbar and quick popups** are not on this branch yet (see BOARD.md Queued).
 
-## Needs a decision
-Lock on sleep default (off); snapped-window blur flicker needs a live scene dump.
+## Build and test order (first pass, one commit at a time)
+Each command is a gate. Record the real exit code and the first error. Do not call a group done until its own tests pass.
+1. G00: `cargo metadata --locked >/dev/null` (lock consistency only).
+2. G01: `cargo check -p smithay` (the XWayland start split, the riskiest change).
+3. Each later group: commit it, then run the crate tests named for it in COMMIT-PLAN.md.
+4. Boundary gates: `cargo check --locked --workspace` after G02, G12, G23, G37, G41, G44 and G48.
+5. G43, G45 and G48: shell tests in `scripts/tests/` only. Python tool tests (G31, G46) are not run by agents.
+
+## Known compile doubts
+- **Overview (Present Windows):** HEAD's state/mod.rs has no Overview references. overview.rs, render/overview_paint.rs and window-core overview_layout.rs are untracked. The old board says the build breaks without the state field and hooks. Not checked here.
+- **Splits:** wm-wayland state/, render-x11 app/ (about 27 untracked files), settings app_impl_1/, explorer jobs/, shell start_view/ and taskbar tasks/. Moved code, so duplicate or missing items are likely.
+- **Untracked test modules** in several crates. HEAD does not declare them, so HEAD compiles without them. The working tree depends on them.
+- **Cargo.lock** hand-edited in several commits; PNG decode is a direct dependency and its size limit may refuse large files.
+- **lock and greeter** (group 13): changed login-attempt and lock-state handling. Never run.
+
+## What landed (by area, from git log 4e6c97799..5673c5495)
+- **Session and XWayland:** XWayland-started apps told the session is X11 (7b8256322); session activation retried once if logind refuses (be7abbdbd); polkit agent started before autostart (3a489ba99).
+- **Compositor and blur:** thumbnail refresh loop fixed (6c4f04bf3, the switcher spin); backdrop blur skipped while a window moves (4df202058); scaled app windows stay sharp, dead keys compose on the lock (9f6fcd690); titlebars kept out of the capture they sample (47cf5a2d6).
+- **Taskbar and shell:** unclickable panel when fullscreen has no surface (ad1837a43); taskbar tasks from all screens (86f4c1d3f); popups dismissed and focus layers set on touch press (e1367a392); keyboard-layout label logic (cb4648512); dock split into modules (19024cfbd); popup lease released when its helper exits (87d4fd5b7); timed-out popup opens (c9252288a).
+- **Tray:** full refresh kept on partial replies (ebced3d99), expiry filter corrected (3328650bc), tray reserve sized from what is shown (4645ac83f), shorter logind reads and tray walk cache (61d89cde0).
+- **Titles and Explorer:** title follows the current folder and keeps the path end when cut (850450f5a), long paths cut with dots the fallback font can draw (a22cc8759), terminal reflows on resize and shows live folder title (7ba680552), Explorer keyboard focus ring (a8e4efc30).
+- **Desktop and apps:** icon themes and wallpaper re-checked on workspace switch (f256e211e); folder watches re-armed, linked launchers followed (2d8678c99); trash move and empty serialized (5d736159d); remote rename (1f4b918d2); image viewer live backdrop (b43d2f037); task manager units and stable network rate (a7eb83da6); equalizer values rejected out of range (133fcd91e).
+- **Lock, audio and network:** cancellable slow lock checks (f4e06479d); refused audio subscriptions recovered (5b8366623); pasted secrets bounded and activation classified (804937147); clipboard does not restore text copied before a lock (13b81b8ff).
+- **Screenshot:** refuses unsized outputs (882c05bdb); annotations scaled in the export (779d5b1a3); setup roundtrips bounded (a3231452b).
+- **Speed:** layout cache and line breaking, scrollback reuse, GIF frame bound (86bf943af), backdrop capture buffer reuse (ae52cf3a0), slow keys state machine (f993850a7).
+
+## What is risky
+- **lock and greeter:** never run.
+- **XWayland start split** (third_party smithay, 3 files, uncommitted): not in this commit range, but on the same start-up path.
+- **Splits:** moved code in wm-wayland, render-x11, settings, explorer and shell. Compile errors likely.
+- **Overview:** half-wired; see Known compile doubts.
+- **Working tree:** 492 status lines at 03:01Z, moving while coders work. Much of it has never been reviewed or built.
+- **Blur and scale:** 125% blur is not fixed in verified code. Sharp is the default; `/etc/environment` turns it off on this machine.
+- **Taskbar clicks:** ad1837a43 and 86f4c1d3f are on HEAD. Not proven: not built, not run.
+
+## Screenshots to take (after the build, in a live session with sharp scaling on)
+Read each PNG yourself. Record the file path and one sentence of what you see.
+1. **125% XWayland blur.** Unset `FLAMEWM_XWAYLAND_SHARP` and log out or restart the session. Open an XWayland app at 125% scale and capture a zoomed crop of a text edge. Pass: glyph edges are sharp, with no visible upscaling blur. Fail: soft or doubled edges. Relevant commits: 7b8256322, 9f6fcd690.
+2. **Start menu blur.** Open the Start menu over a window and capture the backdrop. Pass: the blur matches the other shell surfaces and does not stall the frame. The Start view code is uncommitted (group 15), so check the working-tree build, not HEAD.
+3. **Alt+Tab.** Hold Alt+Tab across several windows and release. Pass: the switcher does not spin; thumbnails show the right windows. Relevant commit: 6c4f04bf3. The switcher settings and tests are uncommitted (groups 04 and 15).
+4. **Tray.** Start an app with a tray icon, then capture the taskbar. Pass: the icon shows, updates, and the tray reserve matches what is shown. Relevant commits: ebced3d99, 3328650bc, 4645ac83f. xembed-tray is untracked (group 03).
+5. **Titlebar folder.** Open Explorer, navigate to a deep path, and capture the titlebar. Pass: the title follows the current folder and a long path is cut with dots, not clipped to a box. Relevant commits: 850450f5a, a22cc8759, 7ba680552.
+
+## Unit files
+The night-units folder holds 45 numbered unit headings (old count, not re-counted). The high-priority ones not started yet: packaging U1-U3, w11-new U1-U4, and archiver U1 (edit feeds its partial back into the archive). The archiver unit files cite another worktree's paths, so re-check their line numbers here first.
