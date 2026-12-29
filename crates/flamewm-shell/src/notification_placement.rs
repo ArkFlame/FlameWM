@@ -134,7 +134,7 @@ pub(super) fn for_output(
             })?,
     };
     place_with_visibility(
-        flamewm_shell::runtime::panel_native_logical_rect(output.geometry),
+        output.geometry,
         panel.map(|panel| {
             (
                 flamewm_shell::runtime::panel_native_logical_rect(panel.geometry),

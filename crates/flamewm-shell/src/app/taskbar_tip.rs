@@ -238,12 +238,11 @@ impl ShellLoop {
             display.shell_scale_percent,
         ));
         // `move_resize` takes logical px, so the card is sized at `logical_per_css` (the document
-        // scale over the device factor). `button` and `strip` are logical (retained rects are
-        // converted), so `screen` is converted from X px to match.
+        // scale over the device factor). `button`, `strip` and `screen` are all logical (retained rects are converted).
         let size_scale = crate::runtime::logical_per_css(crate::runtime::x_px_scale_percent(
             display.shell_scale_percent,
         ));
-        let screen = crate::runtime::panel_native_logical_rect(display.geometry);
+        let screen = display.geometry;
         let rect = tooltip::card_rect(button, strip, placement.edge, screen, size_scale);
         Some((rect, scale))
     }

@@ -80,9 +80,9 @@ impl ShellLoop {
                 .displays
                 .outputs
                 .iter()
-                .find(|o| o.geometry.contains(dock_centre))
+                .find(|o| flamewm_shell::runtime::logical_rect_to_native(o.geometry).contains(dock_centre))
                 .and_then(|output| {
-                    let geometry = output.geometry;
+                    let geometry = flamewm_shell::runtime::logical_rect_to_native(output.geometry);
                     output_bounds = Some(geometry);
                     let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
                     let scale = flamewm_shell::runtime::panel_ui_scale(

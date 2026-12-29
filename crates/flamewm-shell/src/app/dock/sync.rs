@@ -213,7 +213,7 @@ impl ShellLoop {
             }
             self.dock_stage.catalog_revision = shared_revision;
         }
-        let geometry = output.geometry;
+        let geometry = crate::runtime::logical_rect_to_native(output.geometry);
         let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
         // The taskbar keeps its strip when the dock shares its edge, unless `taskbar.enabled` is
         // off; with the taskbar off the dock carries the status tray instead.

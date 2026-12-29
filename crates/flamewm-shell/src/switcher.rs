@@ -163,7 +163,7 @@ pub fn fullscreen_focus_target(snapshot: &ShellSnapshot) -> Option<(Rect, f32)> 
         .find(|candidate| candidate.id == output && candidate.connected)
         .map(|candidate| {
             (
-                crate::runtime::panel_native_logical_rect(candidate.geometry),
+                candidate.geometry,
                 f32::from(crate::runtime::x_px_scale_percent(
                     candidate.shell_scale_percent,
                 )) / 100.0,
@@ -184,7 +184,7 @@ pub fn output_targets(snapshot: &ShellSnapshot) -> Vec<(Rect, f32)> {
         })
         .map(|output| {
             (
-                crate::runtime::panel_native_logical_rect(output.geometry),
+                output.geometry,
                 f32::from(crate::runtime::x_px_scale_percent(
                     output.shell_scale_percent,
                 )) / 100.0,

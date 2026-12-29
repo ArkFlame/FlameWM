@@ -684,12 +684,20 @@ impl ShellSurfaces {
         for record in &self.panels {
             let panel = record.placement.panel.geometry;
             let edge = record.placement.panel.edge;
-            // Both the panel and the output snapshot rects are native (X px): compare them as-is.
-            // The output must not be multiplied by the device scale a second time.
+            // Compare native panel pixels with the output in native pixels.
+            // OutputSnapshot.geometry is logical (wm-wayland presentation_scale::logical_output_size).
             let ui_scale = panel_ui_scale(x_px_scale_percent(
                 record.placement.output.shell_scale_percent,
             ));
-            let output = record.placement.output.geometry;
+            let native_scale = flamewm_ui_x11::device_scale() as f32;
+            let scale = |value: i32| (value as f32 * native_scale).round() as i32;
+            let logical = record.placement.output.geometry;
+            let output = flamewm_api::Rect::new(
+                scale(logical.x),
+                scale(logical.y),
+                scale(logical.width),
+                scale(logical.height),
+            );
             let effective_percent = (ui_scale * 100.0).round() as u32;
             let max_inset = (FLOATING_MARGIN_MAX_LOGICAL * effective_percent as i32 + 99) / 100;
             let consistent = edge_geometry_consistent(edge, panel, output, max_inset);
