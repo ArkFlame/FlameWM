@@ -259,7 +259,7 @@ impl State {
     /// while `XWayland` runs at the client scale (sharp mode), so its theme is scaled by that scale;
     /// with sharp mode off the client scale is 1 and this is the nominal size. A native Wayland client
     /// scales its own buffers, so it keeps the nominal size and is not scaled twice.
-    fn child_cursor_size(&self) -> u32 {
+    pub(crate) fn child_cursor_size(&self) -> u32 {
         let nominal = self.nominal_cursor_size();
         if self.display_number.is_some() {
             crate::cursor::device_cursor_size(nominal, self.xwayland_scale().get())

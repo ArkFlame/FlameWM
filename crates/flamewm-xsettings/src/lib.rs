@@ -202,16 +202,18 @@ pub fn window_scale_for_scale(scale: f64) -> u32 {
     (scale.floor() as u32).clamp(1, MAX_WINDOW_SCALE)
 }
 
-/// Xcursor size for a device scale: `nominal x scale`, truncated as Plasma's `int(cursorSize *
-/// scale)` does. The scale is clamped to `1..=5` the way Plasma clamps it. A non-finite scale
-/// keeps the nominal size.
+/// Xcursor size for a device scale: `nominal x scale`, rounded to the nearest pixel. The compositor's
+/// own cursor (`cursor::device_cursor_size`) rounds too, and the XWayland child environment uses that
+/// value, so `Xcursor.size`, `Gtk/CursorThemeSize` and `XCURSOR_SIZE` agree (30 x 1.25 is 38 everywhere;
+/// truncation gave 37 here and 38 in the environment). The scale is clamped to `1..=5`. A non-finite
+/// scale keeps the nominal size.
 #[must_use]
 pub fn cursor_size_for_scale(nominal: u32, scale: f64) -> u32 {
     if !scale.is_finite() {
         return nominal;
     }
     let scale = scale.clamp(1.0, f64::from(MAX_WINDOW_SCALE));
-    (f64::from(nominal) * scale) as u32
+    (f64::from(nominal) * scale).round() as u32
 }
 
 /// `Gtk/FontName` value: `family`, then ` Bold` when requested, then the point size.
@@ -576,10 +578,12 @@ mod tests {
     }
 
     #[test]
-    fn cursor_size_scales_like_plasma_and_truncates() {
+    fn cursor_size_scales_by_the_device_scale_and_rounds() {
         assert_eq!(cursor_size_for_scale(24, 1.0), 24);
         assert_eq!(cursor_size_for_scale(24, 1.25), 30);
-        assert_eq!(cursor_size_for_scale(24, 1.99), 47);
+        // The live 30 nominal at 1.25: 37.5 rounds to 38, matching the compositor and XCURSOR_SIZE.
+        assert_eq!(cursor_size_for_scale(30, 1.25), 38);
+        assert_eq!(cursor_size_for_scale(24, 1.99), 48);
         assert_eq!(cursor_size_for_scale(24, 2.0), 48);
         assert_eq!(cursor_size_for_scale(24, 9.0), 120);
         assert_eq!(cursor_size_for_scale(24, 0.5), 24);
