@@ -21,12 +21,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.model.restore(id);
             state.set_focus(Some(id));
         }
-        Command::Maximize(id) => {
-            state.refresh_dock_struts();
-            let work = state.work_area_of(id);
-            state.model.toggle_maximize(id, work);
-            state.apply_geometry(id);
-        }
+        Command::Maximize(id) => state.toggle_maximize_id(id),
         Command::Close(id) => state.close_window(id),
         Command::Spawn(argv) => {
             if let Some((program, args)) = argv.split_first() {

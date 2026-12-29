@@ -2553,7 +2553,12 @@ impl State {
     /// state, so a request that arrives before or without a configure still takes effect.
     fn x11_fullscreen_or_state(&mut self, window: &X11Surface, on: bool) {
         match self.x11_id(window) {
-            Some(id) => self.x11_fullscreen_request(id, on),
+            Some(id) => {
+                // A `_NET_WM_STATE` toggle reaches this as a leave too. A window fullscreen on another
+                // output than the one it sits on is covered again on its current output, not released.
+                let on = on || self.fullscreen_on_other_output(id);
+                self.x11_fullscreen_request(id, on);
+            }
             None => self.reevaluate_or_placement(window, true),
         }
     }

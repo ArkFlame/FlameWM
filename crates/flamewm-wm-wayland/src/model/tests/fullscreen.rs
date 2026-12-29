@@ -470,3 +470,46 @@ fn super_detached_round_trip_ends_decorated_not_borderless() {
     assert!(!window.borderless_detached());
     assert!(window.decorated());
 }
+
+/// A fullscreen window moved to another output (its rect follows the move, the mode stays) is covered
+/// again on that output by a request naming it: the owner and the rect move with it, and a repeat is a
+/// no-op.
+#[test]
+fn fullscreen_moved_to_another_output_is_covered_there_on_request() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+
+    model.set_outer_rect(1, Rect::new(2000, 100, 640, 420));
+    assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
+
+    assert!(model.set_fullscreen_on(1, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Fullscreen);
+    assert_eq!(window.rect, RECT_B);
+    assert_eq!(window.fullscreen_owner.as_deref(), Some(OUT_B));
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), None);
+    assert_eq!(model.fullscreen_owner_on(OUT_B, 0), Some(1));
+    assert!(!model.set_fullscreen_on(1, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested));
+}
+
+/// A maximized window moved to another output keeps the maximize mode; refitting it into the new work
+/// area lays it out there instead of restoring the floating placement.
+#[test]
+fn maximized_moved_to_another_output_is_laid_out_in_the_new_work_area() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.toggle_maximize(1, RECT_A);
+    model.set_outer_rect(1, Rect::new(2000, 100, 640, 420));
+
+    let work_b = Rect::new(1920, 0, 1280, 1000);
+    model.refit_output(1, work_b);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Maximized);
+    assert_eq!(window.work, Some(work_b));
+    assert!(
+        window.rect.x >= work_b.x && window.rect.x + window.rect.w <= work_b.x + work_b.w,
+        "maximized rect {:?} must sit inside the new work area",
+        window.rect
+    );
+}

@@ -326,7 +326,7 @@ impl State {
                     }
                     if completes {
                         self.last_title_click = None;
-                        self.toggle_maximize(id);
+                        self.toggle_maximize_id(id);
                     } else if titlebar {
                         self.last_title_click = Some(TitleClick {
                             id,
@@ -493,7 +493,7 @@ impl State {
         match button {
             Button::Close => self.close_window(id),
             Button::Minimize => self.minimize_window(id),
-            Button::Maximize => self.toggle_maximize(id),
+            Button::Maximize => self.toggle_maximize_id(id),
         }
     }
 }

@@ -1594,18 +1594,58 @@ impl State {
         };
         let want_max = on;
         let is_max = current == Mode::Maximized;
-        if want_max == is_max || current == Mode::Fullscreen {
+        // A maximize request for a window maximized on another output lays it out on its own output
+        // instead of being an idempotent no-op.
+        let relocate = want_max && self.maximized_on_other_output(id);
+        if current == Mode::Fullscreen || (want_max == is_max && !relocate) {
             // A state request is always answered: the client waits on the configure. Same rule as
             // the fullscreen path (`answer_geometry_request`).
             self.answer_geometry_request(id);
             return;
         }
-        // Only a request that will move the window needs the current Dock reservations; the
-        // event-driven cache keeps them fresh for every other request.
+        self.apply_maximize_change(id, relocate);
+    }
+
+    /// Maximize toggle for `id` (keybinding, titlebar button, IPC). A window maximized on another
+    /// output is laid out again on its current output; the toggle only restores it on the same one.
+    pub fn toggle_maximize_id(&mut self, id: crate::model::WindowId) {
+        let relocate = self.maximized_on_other_output(id);
+        self.apply_maximize_change(id, relocate);
+    }
+
+    /// Whether the window is maximized into a work area on an output other than the one it sits on.
+    pub(crate) fn maximized_on_other_output(&self, id: crate::model::WindowId) -> bool {
+        let Some(window) = self.model.get(id) else {
+            return false;
+        };
+        let work_output = window.work.map(|work| self.output_for_rect(work));
+        maximized_relocates(window.mode, work_output, self.output_for_rect(window.rect))
+    }
+
+    /// Applies a maximize change: relaying a window out on its current output when `relocate`, else
+    /// toggling it. Only a request that will move the window needs the current Dock reservations;
+    /// the event-driven cache keeps them fresh for every other request.
+    fn apply_maximize_change(&mut self, id: crate::model::WindowId, relocate: bool) {
         self.refresh_dock_struts();
         let work = self.work_area_of(id);
-        self.model.toggle_maximize(id, work);
+        if relocate {
+            self.model.refit_output(id, work);
+        } else {
+            self.model.toggle_maximize(id, work);
+        }
         self.apply_geometry(id);
+    }
+
+    /// Whether the window is fullscreen on an output other than the one it sits on. Such a window is
+    /// covered again on its current output by a fullscreen request, not released.
+    pub(crate) fn fullscreen_on_other_output(&self, id: crate::model::WindowId) -> bool {
+        self.model.get(id).is_some_and(|window| {
+            fullscreen_relocates(
+                window.mode,
+                window.fullscreen_owner.as_deref(),
+                self.output_for_rect(window.rect),
+            )
+        })
     }
 
     /// Fullscreen on or off for `id` on the output the window sits on (keyboard and shortcut paths).
@@ -1711,6 +1751,18 @@ impl State {
 /// so the caller falls back to the window's own output. Pure so the fallback rule is unit-tested.
 fn resolve_fullscreen_output<'a>(requested: Option<&'a str>, live: &[String]) -> Option<&'a str> {
     requested.filter(|name| live.iter().any(|known| known.as_str() == *name))
+}
+
+/// Whether a fullscreen window sits on an output other than the one it is fullscreen on. A fullscreen
+/// window with no recorded owner is treated as on its own output, so the toggle keeps its old meaning.
+fn fullscreen_relocates(mode: Mode, owner: Option<&str>, current: &str) -> bool {
+    mode == Mode::Fullscreen && owner.is_some_and(|owner| owner != current)
+}
+
+/// Whether a maximized window's work area lies on an output other than the one it sits on, so it must
+/// be laid out again there. Any other mode, or a window with no recorded work area, never relocates.
+fn maximized_relocates(mode: Mode, work_output: Option<&str>, current: &str) -> bool {
+    mode == Mode::Maximized && work_output.is_some_and(|output| output != current)
 }
 
 delegate_xdg_shell!(State);
@@ -2816,6 +2868,49 @@ mod fullscreen_output_tests {
     fn unknown_output_falls_back_to_window_output() {
         assert_eq!(resolve_fullscreen_output(Some("DP-9"), &live()), None);
         assert_eq!(resolve_fullscreen_output(Some("DP-1"), &[]), None);
+    }
+
+    /// A fullscreen window moved to another output is covered again there; on its own output a
+    /// fullscreen toggle releases it, and an unrecorded owner keeps the old release meaning.
+    #[test]
+    fn fullscreen_on_another_output_is_relocated_not_released() {
+        use super::{Mode, fullscreen_relocates};
+        assert!(fullscreen_relocates(
+            Mode::Fullscreen,
+            Some("DP-1"),
+            "eDP-1"
+        ));
+        assert!(!fullscreen_relocates(
+            Mode::Fullscreen,
+            Some("DP-1"),
+            "DP-1"
+        ));
+        assert!(!fullscreen_relocates(Mode::Fullscreen, None, "eDP-1"));
+        assert!(!fullscreen_relocates(Mode::Normal, Some("DP-1"), "eDP-1"));
+        assert!(!fullscreen_relocates(
+            Mode::Maximized,
+            Some("DP-1"),
+            "eDP-1"
+        ));
+    }
+
+    /// A maximized window whose work area is on another output is laid out again on its own output.
+    #[test]
+    fn maximized_on_another_output_is_relaid_not_restored() {
+        use super::{Mode, maximized_relocates};
+        assert!(maximized_relocates(Mode::Maximized, Some("DP-1"), "eDP-1"));
+        assert!(!maximized_relocates(
+            Mode::Maximized,
+            Some("eDP-1"),
+            "eDP-1"
+        ));
+        assert!(!maximized_relocates(Mode::Maximized, None, "eDP-1"));
+        assert!(!maximized_relocates(Mode::Normal, Some("DP-1"), "eDP-1"));
+        assert!(!maximized_relocates(
+            Mode::Fullscreen,
+            Some("DP-1"),
+            "eDP-1"
+        ));
     }
 }
 

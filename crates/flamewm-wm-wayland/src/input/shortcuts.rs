@@ -129,7 +129,7 @@ impl State {
             }
             ACTION_WINDOW_MAXIMIZE => {
                 if let Some(id) = self.focused {
-                    self.toggle_maximize(id);
+                    self.toggle_maximize_id(id);
                 }
             }
             ACTION_WINDOW_FULLSCREEN => {
@@ -330,19 +330,20 @@ impl State {
     /// Moves the focused window to the next or previous output in layout order, wrapping at both
     /// ends, as the X11 `MoveWindowNextMonitor` and `MoveWindowPrevMonitor` actions do. The window
     /// keeps its offset from its output's origin, a maximized or snapped window is laid out again in
-    /// the target work area, and each surface's output tag follows it. Fullscreen windows stay put:
-    /// their cover is owned by the fullscreen path.
+    /// the target work area, and each surface's output tag follows it. A fullscreen window moves with
+    /// its cover: it is fullscreen on the target output (KWin `Window::sendToOutput` keeps the
+    /// requested fullscreen state across outputs).
     pub(super) fn move_focused_to_monitor(&mut self, forward: bool) {
         let Some(id) = self.focused else {
             return;
         };
-        if self
+        let Some(fullscreen) = self
             .model
             .get(id)
-            .is_none_or(|window| window.mode == Mode::Fullscreen)
-        {
+            .map(|window| window.mode == Mode::Fullscreen)
+        else {
             return;
-        }
+        };
         let from_name = self.window_output_name(id).to_owned();
         let Some(from) = self
             .layout_outputs
@@ -355,6 +356,14 @@ impl State {
             return;
         };
         let to_name = self.layout_outputs[to].clone();
+        if fullscreen {
+            // Covers the target output; the owner moves with it, so the old output is released.
+            if self.reapply_fullscreen_on(id, Some(&to_name), true) {
+                self.refresh_window_outputs();
+                self.request_full_redraw();
+            }
+            return;
+        }
         let source = self.output_rect_on(&from_name);
         let target = self.output_rect_on(&to_name);
         if !self.model.reflow_with_output(id, source, target) {
@@ -420,18 +429,14 @@ impl State {
         if output.w <= 0 || output.h <= 0 {
             return;
         }
+        // Leaves fullscreen only on the output it is fullscreen on. Fullscreen on another output (moved
+        // while fullscreen) is covered again here, so the request lands on the window's current output.
         let on = self
             .model
             .get(id)
-            .is_some_and(|window| window.mode != Mode::Fullscreen);
+            .is_some_and(|window| window.mode != Mode::Fullscreen)
+            || self.fullscreen_on_other_output(id);
         self.set_fullscreen_id(id, on);
-    }
-
-    pub(super) fn toggle_maximize(&mut self, id: WindowId) {
-        self.refresh_dock_struts();
-        let work = self.work_area_of(id);
-        self.model.toggle_maximize(id, work);
-        self.apply_geometry(id);
     }
 
     /// `Super+J` / `Super+K`: focus the next/previous visible window in stack order, the X11
