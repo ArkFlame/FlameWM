@@ -62,6 +62,7 @@ fn toggles_on_repeat(kind: &ContextMenuKind) -> bool {
     matches!(
         kind,
         ContextMenuKind::Task(_)
+            | ContextMenuKind::TrayItem { .. }
             | ContextMenuKind::Taskbar
             | ContextMenuKind::Workspace { .. }
             | ContextMenuKind::StatusIndicator { .. }
@@ -82,6 +83,10 @@ pub enum PopupEvent<'a> {
         open: Option<&'a ContextMenuState>,
         requested: &'a ContextMenuState,
     },
+    /// An outside release closed the context menu `closed` (`None` when no menu was open). The
+    /// press that closed it is the same click as a repeat request on its trigger, which arrives
+    /// after the menu is already gone.
+    MenuDismissed { closed: Option<&'a ContextMenuKind> },
 }
 
 /// What the caller must do with the event.
@@ -101,6 +106,8 @@ pub enum PopupOutcome {
 #[derive(Debug, Default)]
 pub struct PopupMachine {
     latch: Option<DismissLatch>,
+    /// Trigger of the context menu an outside release closed, and when it closed.
+    menu_latch: Option<(ContextMenuKind, Instant)>,
 }
 
 impl PopupMachine {
@@ -131,6 +138,12 @@ impl PopupMachine {
                     PopupOutcome::Pass
                 }
             }
+            PopupEvent::MenuDismissed { closed } => {
+                self.menu_latch = closed
+                    .filter(|kind| toggles_on_repeat(kind))
+                    .map(|kind| (kind.clone(), now));
+                PopupOutcome::Pass
+            }
             PopupEvent::MenuRequest { open, requested } => {
                 let repeat = open.is_some_and(|open| {
                     toggles_on_repeat(&requested.kind)
@@ -138,12 +151,31 @@ impl PopupMachine {
                         && open.output == requested.output
                 });
                 if repeat {
-                    PopupOutcome::CloseMenu
-                } else {
-                    PopupOutcome::OpenMenu
+                    return PopupOutcome::CloseMenu;
                 }
+                if open.is_none() && self.consume_menu_latch(&requested.kind, now) {
+                    return PopupOutcome::Consumed;
+                }
+                PopupOutcome::OpenMenu
             }
         }
+    }
+
+    /// Consumes the menu latch when `requested` is the trigger the outside release just closed,
+    /// within the TTL: that release and this request are one click, so it closes and does not reopen.
+    fn consume_menu_latch(&mut self, requested: &ContextMenuKind, now: Instant) -> bool {
+        let Some((closed, at)) = self.menu_latch.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(*at) > DISMISS_LATCH_TTL {
+            self.menu_latch = None;
+            return false;
+        }
+        if closed != requested {
+            return false;
+        }
+        self.menu_latch = None;
+        true
     }
 
     /// Consumes the latch when `action` reopens the latched group within the TTL. An expired latch
@@ -557,5 +589,84 @@ mod tests {
             }
         }
         assert_eq!(events, ["open", "close", "open"]);
+    }
+
+    #[test]
+    fn outside_release_that_closed_a_trigger_menu_consumes_its_repeat_request() {
+        let now = Instant::now();
+        for kind in [task(4), ContextMenuKind::Taskbar] {
+            let mut machine = PopupMachine::default();
+            machine.handle(PopupEvent::MenuDismissed { closed: Some(&kind) }, now);
+            let requested = menu(kind.clone(), Some("A"));
+            assert_eq!(
+                machine.handle(
+                    PopupEvent::MenuRequest {
+                        open: None,
+                        requested: &requested,
+                    },
+                    now,
+                ),
+                PopupOutcome::Consumed,
+                "the click that closed {kind:?} must not reopen it"
+            );
+            assert_eq!(
+                machine.handle(
+                    PopupEvent::MenuRequest {
+                        open: None,
+                        requested: &requested,
+                    },
+                    now + DISMISS_LATCH_TTL + Duration::from_millis(1),
+                ),
+                PopupOutcome::OpenMenu,
+                "a deliberate click after the latch window opens {kind:?} again"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_release_closing_another_trigger_does_not_swallow_the_request() {
+        let now = Instant::now();
+        let closed = task(4);
+        let mut machine = PopupMachine::default();
+        machine.handle(
+            PopupEvent::MenuDismissed {
+                closed: Some(&closed),
+            },
+            now,
+        );
+        let requested = menu(task(5), Some("A"));
+        assert_eq!(
+            machine.handle(
+                PopupEvent::MenuRequest {
+                    open: None,
+                    requested: &requested,
+                },
+                now,
+            ),
+            PopupOutcome::OpenMenu
+        );
+    }
+
+    #[test]
+    fn tray_item_repeat_press_closes_its_menu() {
+        let tray = ContextMenuKind::TrayItem {
+            key: flamewm_tray::ItemKey::new("org.example.Item", "/StatusNotifierItem")
+                .expect("valid item key"),
+            menu_path: "/MenuBar".to_owned(),
+            rows: Vec::new(),
+            trail: Vec::new(),
+        };
+        let open = menu(tray.clone(), Some("A"));
+        let again = menu(tray, Some("A"));
+        assert_eq!(
+            PopupMachine::default().handle(
+                PopupEvent::MenuRequest {
+                    open: Some(&open),
+                    requested: &again,
+                },
+                Instant::now(),
+            ),
+            PopupOutcome::CloseMenu
+        );
     }
 }

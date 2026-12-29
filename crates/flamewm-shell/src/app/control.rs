@@ -554,9 +554,14 @@ impl ShellLoop {
                         },
                         Instant::now(),
                     );
-                    if decision == flamewm_shell::taskbar::popup_machine::PopupOutcome::CloseMenu {
-                        self.close_transients(runtime)?;
-                        continue;
+                    match decision {
+                        flamewm_shell::taskbar::popup_machine::PopupOutcome::CloseMenu => {
+                            self.close_transients(runtime)?;
+                            continue;
+                        }
+                        // The outside release already closed this menu: the same click must not reopen it.
+                        flamewm_shell::taskbar::popup_machine::PopupOutcome::Consumed => continue,
+                        _ => {}
                     }
                     let Some(output) = state.output.clone() else {
                         crate::input_trace::trace!(

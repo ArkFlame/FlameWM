@@ -35,7 +35,8 @@ pub const SLOT_ACTION_PREFIX: &str = "tray.sni.";
 pub const OVERFLOW_ACTION: &str = "tray.sni.overflow";
 /// Rows one dbusmenu popup level can show; the task-menu markup carries this many `tray.menu.<n>`.
 /// A level with more rows shows only its first `TRAY_MENU_ROWS`; scrolling is not implemented.
-pub const TRAY_MENU_ROWS: usize = 10;
+/// Sized for real apps (Steam's menu is 11 rows); keep in step with `ui/shell/task-menu.html`.
+pub const TRAY_MENU_ROWS: usize = 32;
 /// Action prefix of the dbusmenu popup rows.
 pub const TRAY_MENU_ACTION_PREFIX: &str = "tray.menu.";
 /// Tray image edge in CSS px (`.tray-button img`).
@@ -1089,6 +1090,17 @@ mod tests {
         // Secondary always opens the menu; middle never does.
         assert!(opens_item_menu(PointerButton::Secondary, false));
         assert!(!opens_item_menu(PointerButton::Middle, true));
+    }
+
+    #[test]
+    fn dbusmenu_level_keeps_every_row_a_real_app_sends() {
+        // Steam's menu is 11 rows (games, separator, Store, Library, Community, separator, Exit):
+        // the last row must still have a markup slot and a row action.
+        assert!(TRAY_MENU_ROWS >= 11);
+        assert_eq!(menu_row_index("tray.menu.10"), Some(10));
+        let last = TRAY_MENU_ROWS - 1;
+        assert_eq!(menu_row_index(&format!("tray.menu.{last}")), Some(last));
+        assert_eq!(menu_row_index(&format!("tray.menu.{TRAY_MENU_ROWS}")), None);
     }
 
     #[test]

@@ -504,8 +504,16 @@ impl ShellLoop {
             // return is what prevents the same-turn OpenPopover reopen.
             OutsideReleaseDecision::Close | OutsideReleaseDecision::ToggleTrayVolumeClosed => {
                 let group = self.open_popup_group();
+                let now = Instant::now();
                 self.popup_machine
-                    .handle(PopupEvent::Dismissed { group }, Instant::now());
+                    .handle(PopupEvent::Dismissed { group }, now);
+                // A context menu closed by this release: its trigger's release in the same click must not reopen it.
+                self.popup_machine.handle(
+                    PopupEvent::MenuDismissed {
+                        closed: self.context_menu.as_ref().map(|menu| &menu.kind),
+                    },
+                    now,
+                );
                 self.shell.dispatch("popover.close");
                 // C04: geometry-invalidating or menu-opening paths also drop
                 // any helper popup on the same turn (nonfatal, loop survives).
