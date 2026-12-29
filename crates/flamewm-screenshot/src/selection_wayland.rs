@@ -531,17 +531,21 @@ pub fn select(
     }
     // The seat is kept alive until the selection ends.
     let _seat = seat;
-    let result = loop {
-        picker.present(&shm, &qh, image, grid)?;
-        conn.flush()
-            .map_err(|e| format!("Wayland selection flush: {e}"))?;
-        if let PickerOutcome::Done(result) = picker.done {
-            break result.map(|r| outputs::root_to_px(grid, r));
+    // Errors stay inside this closure so that teardown below runs on every exit path: a `?` in the
+    // loop would otherwise leave mapped fullscreen toplevels alive on the compositor.
+    let result = (|| -> Result<Option<Rect>, String> {
+        loop {
+            picker.present(&shm, &qh, image, grid)?;
+            conn.flush()
+                .map_err(|e| format!("Wayland selection flush: {e}"))?;
+            if let PickerOutcome::Done(result) = picker.done {
+                return Ok(result.map(|r| outputs::root_to_px(grid, r)));
+            }
+            queue
+                .blocking_dispatch(&mut picker)
+                .map_err(|e| format!("Wayland selection: {e}"))?;
         }
-        queue
-            .blocking_dispatch(&mut picker)
-            .map_err(|e| format!("Wayland selection: {e}"))?;
-    };
+    })();
     for output in &mut picker.outputs {
         if let Some(top) = output.top.take() {
             top.destroy();
@@ -560,8 +564,11 @@ pub fn select(
             buffer.proxy.destroy();
         }
     }
+    // Sync before returning: the caller may keep this process alive (clipboard, notification), and
+    // the compositor must have processed the destroys so the overlay and its input grab are gone.
+    let _ = queue.roundtrip(&mut picker);
     let _ = conn.flush();
-    Ok(result)
+    result
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for Picker {
