@@ -3175,6 +3175,12 @@ impl State {
                 self.reflow_if_work_area_changed();
             }
             self.rehome_keyboard_focus(window.wl_surface().as_ref());
+            // The removed override-redirect window was the pointer hit target while it was up. Nothing
+            // else bumps the focus revision for an unmanaged removal, so the cached hover stays on its
+            // dead surface until the pointer moves: a click on a resting cursor lands on nothing.
+            // Re-key the stationary refresh and re-resolve hover now, as `popup_destroyed` does.
+            self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
+            self.resolve_pointer_hover();
         }
         if let Some(index) = managed_index {
             let (id, _) = self.x11.remove(index);
