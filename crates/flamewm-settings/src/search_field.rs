@@ -213,6 +213,8 @@ const FIELD_SEARCH: [(&str, &[&str]); 20] = [
             "tap to click",
             "two-finger scrolling",
             "disable while typing",
+            "launch feedback",
+            "launch icon animation",
         ],
     ),
     (

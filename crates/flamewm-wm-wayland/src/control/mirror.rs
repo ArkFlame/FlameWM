@@ -764,6 +764,17 @@ impl Service {
         if state.decorations.borrow_mut().set_window_shadows(shadows) {
             state.request_full_redraw();
         }
+        // The launch icon beside the pointer. Off drops pending launches; a new animation applies to the
+        // next launch and to the one on screen, which is repainted with the pointer.
+        let feedback = flamewm_api::settings::setting_bool(&snapshot, "launchFeedback", true);
+        let style = crate::launch_badge::Style::from_setting(&flamewm_api::settings::setting_text(
+            &snapshot,
+            "launchFeedbackAnimation",
+            "none",
+        ));
+        if state.launch_badge.borrow_mut().configure(feedback, style) {
+            state.request_cursor_paint();
+        }
     }
 }
 

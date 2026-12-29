@@ -364,6 +364,12 @@ const MATRIX: &[(&str, &str, &str)] = &[
     ("dock.hoverScale", "S", "flamewm-shell/dock.rs"),
     ("dock.iconSize", "S", "flamewm-shell/dock.rs"),
     ("dock.launchBounce", "S", "flamewm-shell/dock.rs"),
+    ("launchFeedback", "WS", "flamewm-wm-wayland/launch_badge.rs"),
+    (
+        "launchFeedbackAnimation",
+        "WS",
+        "flamewm-wm-wayland/launch_badge.rs",
+    ),
     ("dock.pinned", "S", "flamewm-shell/dock.rs"),
     ("dock.position", "S", "flamewm-shell/dock.rs"),
     ("dock.reserveSpace", "S", "flamewm-shell/dock.rs"),

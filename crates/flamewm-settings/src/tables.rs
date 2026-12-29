@@ -295,6 +295,9 @@ pub(crate) const DECIMAL_STEPPERS: [DecimalStepper; 1] = [DecimalStepper {
 /// `zoomFollowMode` choices, in the order the segmented control shows them.
 pub(crate) const ZOOM_FOLLOW_MODES: [&str; 3] = ["proportional", "centred", "push"];
 
+/// `launchFeedbackAnimation` choices, in the order the segmented control shows them.
+pub(crate) const LAUNCH_FEEDBACK_ANIMATIONS: [&str; 3] = ["none", "bounce", "fade"];
+
 /// Preset circles offered beside each surface color row; `preset.<index>` selects one.
 pub(crate) const SURFACE_PRESETS: [&str; 6] = [
     "#191B1D", "#FFFFFF", "#3DAEE9", "#1ABC9C", "#D32F2F", "#9B59B6",

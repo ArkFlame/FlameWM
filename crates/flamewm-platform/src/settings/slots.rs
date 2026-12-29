@@ -197,6 +197,7 @@ text_enum_slot!(
     TaskbarGradientEdge,
     DockPosition,
     DockCornerStyle,
+    LaunchFeedbackAnimation,
     BackgroundMode,
     WallpaperFit,
     ScreensaverMode,

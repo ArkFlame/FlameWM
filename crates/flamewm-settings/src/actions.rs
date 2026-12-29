@@ -340,8 +340,9 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 92] = [
+pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "adaptivePriorityEnabled",
+    "launchFeedback",
     "gameModeQuotasEnabled",
     "taskbar.enabled",
     "dock.enabled",
@@ -664,6 +665,17 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
                 value: allowed,
             })
             .ok_or_else(|| format!("unknown zoom follow mode '{mode}'"));
+    }
+    if let Some(mode) = action.strip_prefix("settings.launch-feedback.animation.") {
+        return LAUNCH_FEEDBACK_ANIMATIONS
+            .iter()
+            .copied()
+            .find(|allowed| *allowed == mode)
+            .map(|allowed| SettingsAction::TextSelect {
+                key: "launchFeedbackAnimation",
+                value: allowed,
+            })
+            .ok_or_else(|| format!("unknown launch feedback animation '{mode}'"));
     }
     if let Some(direction) = action
         .strip_prefix("settings.accent-opacity.")

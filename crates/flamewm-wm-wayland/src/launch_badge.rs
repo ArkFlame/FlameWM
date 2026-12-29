@@ -51,6 +51,27 @@ struct Pending {
     windows_at_start: u64,
 }
 
+/// `launchFeedbackAnimation`: how the icon moves while its launch is pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Style {
+    /// Static icon: no frame is requested after the first paint of a launch.
+    #[default]
+    None,
+    Bounce,
+    Fade,
+}
+
+impl Style {
+    /// Parses the stored value. Anything unknown reads as the static default.
+    pub(crate) fn from_setting(text: &str) -> Self {
+        match text {
+            "bounce" => Self::Bounce,
+            "fade" => Self::Fade,
+            _ => Self::None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LaunchBadge {
     pending: Vec<Pending>,
@@ -60,12 +81,40 @@ pub(crate) struct LaunchBadge {
     side: u32,
     /// Reduced motion: a static icon, sampled once per launch from the startup settings.
     still: bool,
+    /// `launchFeedback` off. Stored inverted so the derived default means on.
+    disabled: bool,
+    /// `launchFeedbackAnimation` as the user set it. Reduced motion overrides it per launch.
+    style: Style,
     requests: Option<mpsc::Sender<Request>>,
     slot: Option<Arc<Mutex<Option<Decoded>>>>,
     buffer: Option<(i32, i32, MemoryRenderBuffer)>,
 }
 
 impl LaunchBadge {
+    /// Applies the live `launchFeedback` and `launchFeedbackAnimation` settings. Turning the badge off
+    /// drops every pending launch. Returns whether what is on screen may have changed.
+    pub(crate) fn configure(&mut self, enabled: bool, style: Style) -> bool {
+        let disabled = !enabled;
+        let changed = self.disabled != disabled || self.style != style;
+        self.disabled = disabled;
+        self.style = style;
+        if disabled {
+            self.pending.clear();
+        }
+        changed
+    }
+
+    /// The motion in effect: reduced motion holds the icon still whatever the setting says.
+    fn animation(&self) -> Style {
+        if self.still { Style::None } else { self.style }
+    }
+
+    /// Whether the badge needs a frame of its own: visible and moving. A static badge is painted with
+    /// the pointer and asks for nothing more.
+    pub(crate) fn is_animated(&self) -> bool {
+        self.is_visible() && self.animation() != Style::None
+    }
+
     /// Shows the badge for a new launch. `icon` is the freedesktop icon name, empty when unknown.
     pub(crate) fn start(
         &mut self,
@@ -75,6 +124,9 @@ impl LaunchBadge {
         scale: f64,
         still: bool,
     ) {
+        if self.disabled {
+            return;
+        }
         // A repeat of an ID already shown is a duplicate start: keep the first timing.
         if self.pending.iter().any(|launch| launch.id == id) {
             return;
@@ -135,25 +187,31 @@ impl LaunchBadge {
         else {
             return Vec::new();
         };
-        let bounce = if self.still {
-            motion::Bounce::REST
-        } else {
-            motion::bounce(motion::bounce_phase(
-                now.saturating_duration_since(newest.started),
-            ))
+        let phase = motion::bounce_phase(now.saturating_duration_since(newest.started));
+        let (bounce, alpha) = match self.animation() {
+            Style::None => (motion::Bounce::REST, 1.0),
+            Style::Bounce => (motion::bounce(phase), 1.0),
+            Style::Fade => (motion::Bounce::REST, motion::fade(phase)),
         };
         let side = f64::from(self.side.max(1));
         let (x, y, w, h) = bounce_rect(pointer, cursor_size, side, output, bounce);
-        let at = Point::<f64, Physical>::from((x * scale, y * scale));
+        // Device rectangle rounded outwards: the far edges must not fall short of the bounced icon. Rounding
+        // the origin and the logical size separately left the bottom-right up to a device pixel short at
+        // fractional scales (1.25 and the like). The logical size is then the smallest that covers it.
+        let left = (x * scale).floor();
+        let top = (y * scale).floor();
+        let right = ((x + w) * scale).ceil();
+        let bottom = ((y + h) * scale).ceil();
+        let at = Point::<f64, Physical>::from((left, top));
         let dst = Size::<i32, smithay::utils::Logical>::from((
-            w.round().max(1.0) as i32,
-            h.round().max(1.0) as i32,
+            ((right - left) / scale).ceil().max(1.0) as i32,
+            ((bottom - top) / scale).ceil().max(1.0) as i32,
         ));
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             at,
             buffer,
-            None,
+            Some(alpha as f32),
             None,
             Some(dst),
             Kind::Unspecified,

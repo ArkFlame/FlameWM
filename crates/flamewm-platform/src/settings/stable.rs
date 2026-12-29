@@ -83,6 +83,8 @@ stable_settings! {
     (false, dock, "dock.hoverScale", dock_hover_scale),
     (false, dock, "dock.autoHideCovered", dock_auto_hide_covered),
     (false, dock, "dock.launchBounce", dock_launch_bounce),
+    (false, desktop, "launchFeedback", launch_feedback),
+    (false, desktop, "launchFeedbackAnimation", launch_feedback_animation),
     // `dock.autoHide` and `dock.reserveSpace` are always written: a file without them is a legacy
     // file, and the parser maps the old implicit values (see snapshot_parse.rs).
     (true, dock, "dock.autoHide", dock_auto_hide),

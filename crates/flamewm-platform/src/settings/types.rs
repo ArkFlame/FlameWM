@@ -207,6 +207,16 @@ pub enum DockPosition {
 
 wire_enum!(DockPosition { Bottom => "bottom", Left => "left", Right => "right", Top => "top" });
 
+/// Motion of the launch icon beside the pointer (`launchFeedbackAnimation`). `None` is static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchFeedbackAnimation {
+    None,
+    Bounce,
+    Fade,
+}
+
+wire_enum!(LaunchFeedbackAnimation { None => "none", Bounce => "bounce", Fade => "fade" });
+
 /// Dock corner shape (`dock.cornerStyle`). `Squared` draws the dock pill with zero radius.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockCornerStyle {
