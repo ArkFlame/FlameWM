@@ -842,6 +842,11 @@ pub(super) fn execute() -> Result<(), String> {
                     None => false,
                 };
                 if consumed {
+                    if event.action.action == "notification.center.clear" {
+                        let mut state = event_state.borrow_mut();
+                        state.shell.dispatch("context.menu.close");
+                        state.apply_controls(runtime)?;
+                    }
                     Ok(())
                 } else {
                     event_state.borrow_mut().route_event(event, runtime)

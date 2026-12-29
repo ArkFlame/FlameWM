@@ -441,7 +441,9 @@ impl LaunchFeedback {
         }
         if placement_changed(self.placed, (x, y, side)) {
             // `side` and the origin are X px (the raster and XShape are device px); the request is logical.
-            let logical = crate::runtime::x_rect_to_logical((x, y, side, side));
+            // Raster extent can exceed the nearest-rounded logical extent by one pixel
+            // on fractional X device scales; keep the whole icon and XShape inside the surface.
+            let logical = crate::runtime::x_rect_to_logical_covering((x, y, side, side));
             runtime.move_resize(surface, logical.0, logical.1, logical.2, logical.3)?;
             self.placed = Some((x, y, side));
         }

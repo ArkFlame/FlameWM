@@ -300,11 +300,11 @@ fn split_copies_by_power<T>(
         .partition(|copy| !asleep(output_of(copy)))
 }
 
-/// Whether a cursor-only paint has to touch `output`: the one it left and the one it is on now are
-/// the only two that can show an old or a new cursor. Gamescope keeps hardware and software cursor
-/// changes as separate scheduled states; here both share the same bounded pair of outputs.
-fn cursor_affected(previous: Option<&str>, current: &str, output: &str) -> bool {
-    output == current || previous == Some(output)
+/// Whether a cursor-only paint has to touch `output`: include outputs with an unconsumed dirty
+/// frame as well as the one the pointer left and the one it is on now. A queued page flip cannot
+/// apply this pass's cursor update; its dirty debt must survive the owner-output cache advancing.
+fn cursor_affected(previous: Option<&str>, current: &str, output: &str, dirty: bool) -> bool {
+    dirty || output == current || previous == Some(output)
 }
 
 /// Callback accounting for a scoped pass: an output is woken (drawn and answered) only when the paint
@@ -3510,7 +3510,12 @@ impl Drm {
             let affected = overlay
                 || match fast_window {
                     Some(id) => state.output_overlaps_window(name, id),
-                    None => cursor_affected(previous_cursor, &cursor_name, name),
+                    None => cursor_affected(
+                        previous_cursor,
+                        &cursor_name,
+                        name,
+                        scoped && out.frames.dirty,
+                    ),
                 };
             // A window on this output still holds a frame callback, judged by its rect on this output.
             // One rect lookup serves both this test and the bounded-damage gate below.
@@ -5680,11 +5685,45 @@ mod tests {
     fn cursor_output_cache_follows_an_output_change() {
         let previous = Some("DP-1".to_owned());
         let current = "HDMI-1".to_owned();
-        assert!(cursor_affected(previous.as_deref(), &current, "DP-1"));
-        assert!(cursor_affected(previous.as_deref(), &current, "HDMI-1"));
-        assert!(!cursor_affected(previous.as_deref(), &current, "eDP-1"));
+        assert!(cursor_affected(
+            previous.as_deref(),
+            &current,
+            "DP-1",
+            false
+        ));
+        assert!(cursor_affected(
+            previous.as_deref(),
+            &current,
+            "HDMI-1",
+            false
+        ));
+        assert!(!cursor_affected(
+            previous.as_deref(),
+            &current,
+            "eDP-1",
+            false
+        ));
         let cached = Some(current);
         assert_eq!(cached.as_deref(), Some("HDMI-1"));
+    }
+
+    /// A queued flip cannot consume the leaving output's cursor repaint. Once the owner cache has
+    /// advanced, that output is still selected by its dirty debt and gets a later erase paint.
+    #[test]
+    fn cursor_crossing_keeps_dirty_output_after_owner_cache_advances() {
+        let previous = Some("HDMI-1");
+        let current = "eDP-1";
+        let output = "HDMI-1";
+        assert!(cursor_affected(previous, current, output, false));
+        // A cursor redraw while HDMI-1 is queued must set dirty; queued+clean would plan Idle.
+        assert_eq!(plan_frame(true, false, false, false), FrameDecision::Idle);
+        assert_eq!(
+            plan_frame(true, true, false, false),
+            FrameDecision::Deferred
+        );
+        // After the owner cache advances, dirty debt keeps HDMI-1 in the wake set until vblank replans it.
+        assert!(cursor_affected(Some(current), current, output, true));
+        assert!(!cursor_affected(Some(current), current, output, false));
     }
 
     /// JAY-03/GAMESCOPE-07 precheck: every compositing escape hatch vetoes direct scanout, and a

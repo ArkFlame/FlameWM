@@ -832,6 +832,44 @@ fn audio_target_actions_round_trip_with_identity_and_generations() {
 }
 
 #[test]
+fn forget_wifi_profile_action_accepts_unit_reply() {
+    let call = WireCall::new(
+        IFACE_SYSTEM,
+        "ForgetWifiProfile",
+        vec![
+            WireValue::String("/org/freedesktop/NetworkManager/Settings/7".to_owned()),
+            WireValue::U64(4),
+            WireValue::U64(9),
+        ],
+    );
+    let reply = encode_reply(&call, &ControlResponse::Unit).expect("encode unit reply");
+    assert_eq!(
+        decode_reply(&call, &reply).expect("ForgetWifiProfile must not be an unknown reply"),
+        ControlResponse::Unit
+    );
+}
+
+#[test]
+fn wifi_profile_autoconnect_action_accepts_unit_reply() {
+    let call = WireCall::new(
+        IFACE_SYSTEM,
+        "SetWifiProfileAutoconnect",
+        vec![
+            WireValue::String("/org/freedesktop/NetworkManager/Settings/7".to_owned()),
+            WireValue::Bool(false),
+            WireValue::U64(4),
+            WireValue::U64(9),
+        ],
+    );
+    let reply = encode_reply(&call, &ControlResponse::Unit).expect("encode unit reply");
+    assert_eq!(
+        decode_reply(&call, &reply)
+            .expect("SetWifiProfileAutoconnect must not be an unknown reply"),
+        ControlResponse::Unit
+    );
+}
+
+#[test]
 fn brightness_action_round_trips_and_rejects_a_percent_above_100() {
     let request = ControlRequest::SystemAction {
         action: SystemAction::SetBrightness(BrightnessAction {

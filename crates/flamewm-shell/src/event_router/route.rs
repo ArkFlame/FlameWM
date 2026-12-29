@@ -190,6 +190,10 @@ impl ShellLoop {
         }
         let release_inside = event.action.phase == ActionPhase::Release && event.action.inside;
         if release_inside && matches!(button, PointerButton::Secondary) {
+            if action == flamewm_shell::notification_center::OPEN_ACTION {
+                // The bell host leaves secondary release for the shared menu router.
+                return self.route_secondary(&event, runtime, &interaction);
+            }
             return self.route_secondary(&event, runtime, &interaction);
         }
         if self.route_task_drag(&event, runtime, &output) {
@@ -1127,6 +1131,24 @@ impl ShellLoop {
         interaction: &InteractionContext,
     ) -> Result<(), UiBackendError> {
         let action = event.action.action.as_str();
+        if action == flamewm_shell::notification_center::OPEN_ACTION {
+            // Do not open the center on secondary click; offer its authoritative clear action.
+            let Some(pointer) = self.surfaces.root_pointer_for_output(
+                runtime,
+                &interaction.output,
+                event.action.x,
+                event.action.y,
+            ) else {
+                return Ok(());
+            };
+            self.shell.open_status_context_at_scoped(
+                "notifications".to_owned(),
+                Some(pointer),
+                interaction.clone(),
+            );
+            self.close_quick_control_nonfatal();
+            return self.apply_controls(runtime);
+        }
         if let Some(slot) = slot_of(action, "start.app.") {
             // Start application row: Secondary opens the favorite toggle menu.
             if !self.start_open {

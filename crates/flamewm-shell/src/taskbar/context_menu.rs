@@ -175,6 +175,7 @@ pub fn status_indicator_menu(indicator: &str) -> Vec<MenuRow> {
     };
     let mut rows = Vec::new();
     match indicator {
+        "notifications" => rows.push(check("notification-clear-all", "Clear All")),
         "battery" => rows.push(check(STATUS_ROW_BATTERY_PERCENT, "Show battery percentage")),
         "network" => {
             rows.push(check(STATUS_ROW_WIFI, "Wi-Fi"));
@@ -196,6 +197,7 @@ pub fn status_indicator_menu(indicator: &str) -> Vec<MenuRow> {
 #[must_use]
 pub fn status_row_action(id: &str) -> Option<&'static str> {
     match id {
+        "notification-clear-all" => Some("notification.center.clear"),
         STATUS_ROW_BATTERY_PERCENT => Some("status.menu.battery-percent"),
         STATUS_ROW_WIFI => Some("status.menu.wifi"),
         STATUS_ROW_AIRPLANE => Some("status.menu.airplane"),
@@ -394,6 +396,19 @@ mod taskbar_menu_tests {
             Some(SettingValue::Boolean(false))
         );
         assert!(disable_request("future", 7).is_none());
+    }
+
+    #[test]
+    fn notification_status_menu_exposes_authoritative_clear_action() {
+        let rows = status_indicator_menu("notifications");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "notification-clear-all");
+        assert_eq!(rows[0].label, "Clear All");
+        assert_eq!(
+            status_row_action(rows[0].id),
+            Some("notification.center.clear")
+        );
+        assert_eq!(rows[1].id, STATUS_ROW_DISABLE);
     }
 
     #[test]

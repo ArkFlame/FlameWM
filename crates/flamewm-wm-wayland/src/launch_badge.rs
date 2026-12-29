@@ -194,7 +194,12 @@ impl LaunchBadge {
             Style::Fade => (motion::Bounce::REST, motion::fade(phase)),
         };
         let side = f64::from(self.side.max(1));
-        let (x, y, w, h) = bounce_rect(pointer, cursor_size, side, output, bounce);
+        let (x, y, w, h) = clamp_icon_rect_to_output(
+            bounce_rect(pointer, cursor_size, side, output, bounce),
+            output,
+        );
+        // Transform placement can extend beyond the box that `motion::placement` clamps:
+        // bounce scales and lifts after that clamp. Keep the final glyph inside this output.
         // Device rectangle rounded outwards: the far edges must not fall short of the bounced icon. Rounding
         // the origin and the logical size separately left the bottom-right up to a device pixel short at
         // fractional scales (1.25 and the like). The logical size is then the smallest that covers it.
@@ -296,6 +301,19 @@ fn bounce_rect(
     );
     let origin = motion::placement((pointer.x, pointer.y), cursor_size, side, output, bounce);
     motion::icon_rect(origin, side, bounce)
+}
+
+fn clamp_icon_rect_to_output(
+    (x, y, w, h): (f64, f64, f64, f64),
+    output: crate::model::Rect,
+) -> (f64, f64, f64, f64) {
+    let left = f64::from(output.x);
+    let top = f64::from(output.y);
+    let right = left + f64::from(output.w);
+    let bottom = top + f64::from(output.h);
+    let w = w.max(0.0).min(right - left);
+    let h = h.max(0.0).min(bottom - top);
+    (x.clamp(left, right - w), y.clamp(top, bottom - h), w, h)
 }
 
 /// Whether the icon already requested is this name at this logical and device edge. The device edge
@@ -409,6 +427,36 @@ mod tests {
         );
         // Placement starts at (123, 123); the resting icon transform shifts it by (-4, -4).
         assert_eq!((x, y, w, h), (119.0, 119.0, 16.0, 16.0));
+    }
+
+    #[test]
+    fn transformed_badge_bounds_stay_inside_output_at_every_edge() {
+        let output = crate::model::Rect {
+            x: -1280,
+            y: 24,
+            w: 1280,
+            h: 960,
+        };
+        for pointer in [
+            Point::from((-1280.0, 24.0)),
+            Point::from((-1.0, 24.0)),
+            Point::from((-1280.0, 983.0)),
+            Point::from((-1.0, 983.0)),
+        ] {
+            for motion in [
+                motion::Bounce::REST,
+                motion::bounce(0.25),
+                motion::bounce(0.5),
+            ] {
+                let rect = clamp_icon_rect_to_output(
+                    bounce_rect(pointer, 24, 16.0, output, motion),
+                    output,
+                );
+                let (x, y, w, h) = rect;
+                assert!(x >= -1280.0 && y >= 24.0);
+                assert!(x + w <= 0.0 && y + h <= 984.0);
+            }
+        }
     }
 
     #[test]

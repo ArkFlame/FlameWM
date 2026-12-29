@@ -1773,6 +1773,16 @@ fn right_click_opens_the_task_menu_for_pinned_and_running_entries_only_when_list
 }
 
 #[test]
+fn launch_badge_extent_rounds_outward_at_fractional_device_scale() {
+    // 24 X px raster at 150% has a 16 logical px exact extent. A 23 X px
+    // raster must still get 16 logical px; nearest rounding would give only 15.
+    assert_eq!(x_extent_to_logical(24, 24, 1.5), (16, 16));
+    assert_eq!(x_extent_to_logical(23, 23, 1.5), (16, 16));
+    assert_eq!(x_extent_to_logical(16, 16, 1.5), (11, 11));
+    assert_eq!(x_extent_to_logical(16, 16, f32::NAN), (16, 16));
+}
+
+#[test]
 fn x_px_panel_rect_converts_to_logical_at_125_percent() {
     // A 125% X root: the native bar is 55 X px tall at y=1296 and reads as 44 logical px at y=1036.
     let native = Rect::new(0, 1296, 2400, 55);

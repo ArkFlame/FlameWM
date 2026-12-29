@@ -262,12 +262,15 @@ fn visible_entries(entries: Vec<(ItemKey, ItemProps)>) -> Vec<(ItemKey, ItemProp
         .collect()
 }
 
-/// The hover text of a tray slot: the item's ToolTip title, else its own title.
+/// The application name of a tray slot: the SNI `Title` first, then the `ToolTip` title. The
+/// panel's native title tooltip supplies the standard hover delay without introducing another
+/// overlay timer or changing tray input behavior.
 fn tooltip_text(props: &ItemProps) -> &str {
-    if props.tooltip_title.is_empty() {
-        &props.title
+    let title = props.title.trim();
+    if title.is_empty() {
+        props.tooltip_title.trim()
     } else {
-        &props.tooltip_title
+        title
     }
 }
 
@@ -1261,6 +1264,27 @@ mod tests {
     }
 
     #[test]
+    fn tray_tooltip_prefers_trimmed_application_title_and_falls_back_to_tooltip_title() {
+        assert_eq!(
+            tooltip_text(&ItemProps {
+                title: "  Steam  ".into(),
+                tooltip_title: "Steam status".into(),
+                ..ItemProps::default()
+            }),
+            "Steam"
+        );
+        assert_eq!(
+            tooltip_text(&ItemProps {
+                title: "  ".into(),
+                tooltip_title: "  Mail  ".into(),
+                ..ItemProps::default()
+            }),
+            "Mail"
+        );
+        assert_eq!(tooltip_text(&ItemProps::default()), "");
+    }
+
+    #[test]
     fn attention_status_and_hover_text_reproject_but_menu_path_does_not() {
         let key = ItemKey::new(":1.9", "/StatusNotifierItem").expect("key");
         let idle = ItemProps {
@@ -1279,8 +1303,7 @@ mod tests {
             &[(key.clone(), idle.clone())],
             &[(key.clone(), idle.clone())]
         ));
-        // The hover text is painted (the slot's `title`), so a retitle re-projects. A ToolTip title
-        // takes precedence over the item title, so retitling the item under a ToolTip does not.
+        // The item name is the preferred native-title tooltip; ToolTip title is the fallback.
         let retitled = ItemProps {
             title: "Other".into(),
             ..idle.clone()
@@ -1301,7 +1324,7 @@ mod tests {
             title: "Other".into(),
             ..tipped.clone()
         };
-        assert!(!projection_visible_changed(
+        assert!(projection_visible_changed(
             &[(key.clone(), tipped)],
             &[(key.clone(), tipped_retitled)]
         ));

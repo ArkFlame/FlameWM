@@ -852,6 +852,13 @@ impl NotificationHost {
         snapshot: &ShellSnapshot,
         origin: Option<&flamewm_api::OutputId>,
     ) -> bool {
+        if event.action.action == "notification.center.clear"
+            && event.action.phase == flamewm_ui_x11::ActionPhase::Release
+            && event.action.inside
+        {
+            self.apply_center_command(notification_center::Command::Clear, runtime);
+            return true;
+        }
         if event.action.phase == flamewm_ui_x11::ActionPhase::Release
             && self.center == Some(event.surface)
             && notification_center::outside_press_closes(
@@ -906,6 +913,18 @@ impl NotificationHost {
                 self.apply_center_command(command, runtime);
             }
             return true;
+        }
+        // Secondary release on the notification bell is owned by the taskbar context menu.
+        // Keep primary releases on the normal center-toggle path below.
+        if event.action.action == notification_center::OPEN_ACTION
+            && event.action.phase == flamewm_ui_x11::ActionPhase::Release
+            && !notification_center::opens_center_on_release(
+                &event.action.action,
+                event.action.button,
+            )
+        {
+            self.closed_by_press = None;
+            return false;
         }
         if event.action.action == notification_center::OPEN_ACTION {
             // Secondary belongs to the tray context menu: let the shell router open it.

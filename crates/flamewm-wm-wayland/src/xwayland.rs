@@ -137,9 +137,9 @@ pub enum Kind {
 struct ResourceLines {
     /// The `Xft.dpi` value FlameWM last wrote, if any; a return to 1.0 clears only that write.
     dpi: Option<u32>,
-    /// The `Xft.*` lines last asked for, from the XSETTINGS input.
+    /// The `Xft.*` lines and scaled `Xcursor.size` last asked for.
     xft: Vec<(&'static str, String)>,
-    /// The `Xft.*` keys FlameWM wrote itself. A line of any other key is the user's and is kept.
+    /// The resource keys FlameWM wrote itself. A line of any other key is the user's and is kept.
     owned: Vec<&'static str>,
 }
 
@@ -738,19 +738,29 @@ impl Props {
             AtomEnum::CARDINAL,
             &[thousandths],
         )?;
-        // Xlib and Xft clients read `Xft.dpi`, the `Xft.*` hinting keys and `Xcursor.size` (cursor x scale,
-        // as Plasma writes it) from RESOURCE_MANAGER when they connect. libXcursor prefers XCURSOR_SIZE
-        // over Xcursor.size, so a child whose environment carries the nominal XCURSOR_SIZE keeps it. FlameWM's
-        // own text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
-        // a DPI FlameWM wrote is cleared; a user's own `xrdb` lines are left alone.
+        // Xlib and Xft clients read `Xft.dpi`, the `Xft.*` hints and `Xcursor.size` from
+        // RESOURCE_MANAGER. FlameWM publishes a device-sized cursor to match its scaled shell and
+        // compositor. Child `XCURSOR_SIZE` is also set to device size because libXcursor prefers it.
+        // FlameWM's own text is opened by pixel size, so it does not apply DPI a second time; at 1.0
+        // only a DPI value FlameWM wrote is cleared.
         let dpi = ((factor - 1.0).abs() > f64::EPSILON).then(|| (96.0 * factor).round() as u32);
         let previous = self.resources.borrow().clone();
         if previous.dpi != dpi || previous.xft.as_slice() != xft {
-            let owned = self.publish_resource_lines(root, dpi, xft, &previous)?;
+            // `Xcursor.size` is compositor-owned and authoritative for XWayland, just like the
+            // device scale. Replace inherited/user duplicates so libXcursor cannot select stale size.
+            let mut owned = previous.owned.clone();
+            if !owned.contains(&"Xcursor.size") {
+                owned.push("Xcursor.size");
+            }
+            let prior = ResourceLines {
+                owned,
+                ..previous.clone()
+            };
+            let written = self.publish_resource_lines(root, dpi, xft, &prior)?;
             *self.resources.borrow_mut() = ResourceLines {
                 dpi,
                 xft: xft.to_vec(),
-                owned,
+                owned: written,
             };
         }
         self.conn.flush()?;
@@ -2369,6 +2379,9 @@ impl State {
             self.apply_output_percent(saved);
         }
         self.props = props;
+        // Publish the initial device-scale resources now that the properties connection exists.
+        // The earlier scale sync ran before this connection was attached to State.
+        self.sync_xwayland_client_scale();
         // The compositor has no DISPLAY of its own, so its launch announcements need this root.
         flamewm_applications::launch_feedback::set_broadcast_display(display);
         self.sync_xwayland_client_scale();
@@ -3363,6 +3376,22 @@ mod resource_manager_tests {
             (
                 b"Xft.antialias:\t1\nXft.rgba:\trgb\n".to_vec(),
                 vec!["Xft.antialias", "Xft.rgba"]
+            )
+        );
+    }
+
+    #[test]
+    fn scaled_cursor_size_replaces_stale_and_duplicate_resource_lines() {
+        let wanted = [("Xcursor.size", "30".to_owned())];
+        assert_eq!(
+            merge_xft_lines(
+                b"Xcursor.size: 24\nXterm*faceSize: 12\nXcursor.size: 48\n",
+                &wanted,
+                &["Xcursor.size"],
+            ),
+            (
+                b"Xterm*faceSize: 12\nXcursor.size:\t30\n".to_vec(),
+                vec!["Xcursor.size"]
             )
         );
     }

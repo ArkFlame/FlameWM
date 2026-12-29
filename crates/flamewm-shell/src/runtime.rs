@@ -882,6 +882,25 @@ pub fn x_rect_to_logical(rect: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
     )
 }
 
+/// Logical extent that covers an X-pixel raster after the renderer applies its device factor.
+/// Positions keep the usual native conversion; only the launch badge needs outward extent rounding.
+#[must_use]
+pub fn x_rect_to_logical_covering(rect: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let logical = panel_native_logical_rect(flamewm_api::Rect::new(rect.0, rect.1, 0, 0));
+    let (width, height) = x_extent_to_logical(rect.2, rect.3, flamewm_ui_x11::device_scale());
+    (logical.x, logical.y, width, height)
+}
+
+fn x_extent_to_logical(width: u32, height: u32, device_scale: f64) -> (u32, u32) {
+    let device_scale = if device_scale.is_finite() && device_scale > 0.0 {
+        device_scale
+    } else {
+        1.0
+    };
+    let cover = |extent: u32| (extent as f64 / device_scale).ceil().max(1.0) as u32;
+    (cover(width), cover(height))
+}
+
 /// The native device scale in thousandths, from the cache `flamewm_ui_x11::device_scale` reads.
 /// The cache only changes when `flamewm-render-x11` re-reads the root property (its refresh points).
 #[must_use]

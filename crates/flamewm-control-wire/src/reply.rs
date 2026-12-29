@@ -197,6 +197,8 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             | "SetOutputBrightness"
             | "BluetoothDevice"
             | "VpnConnection"
+            | "ForgetWifiProfile"
+            | "SetWifiProfileAutoconnect"
             | "BatteryMenuOpened"
             | "BatteryMenuClosed",
         )

@@ -1,5 +1,17 @@
 use super::*;
 
+fn parse_resource_cursor_size(text: &str) -> Option<u32> {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter_map(|(key, value)| {
+            (key.trim() == "Xcursor.size")
+                .then(|| value.trim().parse::<u32>().ok())
+                .flatten()
+                .filter(|size| (8..=256).contains(size))
+        })
+        .last()
+}
+
 /// Read the compositor-published device-pixel cursor size, not the inherited
 /// environment, which cannot change after a client starts.
 pub(crate) unsafe fn resource_cursor_size(display: *mut Display) -> Option<u32> {
@@ -32,16 +44,9 @@ pub(crate) unsafe fn resource_cursor_size(display: *mut Display) -> Option<u32> 
     };
     let size = if status == 0 && actual == 31 && format == 8 && remaining == 0 && !data.is_null() {
         let bytes = unsafe { std::slice::from_raw_parts(data, count as usize) };
-        std::str::from_utf8(bytes).ok().and_then(|text| {
-            text.lines()
-                .filter_map(|line| line.split_once(':'))
-                .find_map(|(key, value)| {
-                    (key.trim() == "Xcursor.size")
-                        .then(|| value.trim().parse::<u32>().ok())
-                        .flatten()
-                        .filter(|size| (8..=256).contains(size))
-                })
-        })
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(parse_resource_cursor_size)
     } else {
         None
     };
@@ -122,6 +127,24 @@ impl X11App {
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::parse_resource_cursor_size;
+
+    #[test]
+    fn resource_cursor_size_uses_last_valid_device_size() {
+        assert_eq!(
+            parse_resource_cursor_size("Xcursor.size: 24\nXcursor.size: 30\n"),
+            Some(30)
+        );
+        assert_eq!(
+            parse_resource_cursor_size("Xcursor.size: 24\nXcursor.size: invalid\n"),
+            Some(24)
+        );
+        assert_eq!(parse_resource_cursor_size("Xcursor.size: 7\n"), None);
+    }
+}
+
 pub(crate) fn cursor_shape(kind: CursorKind) -> u32 {
     match kind {
         CursorKind::Default => XC_LEFT_PTR,

@@ -32,7 +32,7 @@ pub const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
 pub const CLOSE_LATCH_TTL: Duration = Duration::from_secs(1);
 
 /// True when a release on the bell opens the centre. Only non-secondary buttons do: a secondary
-/// release belongs to the tray context menu (the shared "Disable icon" row).
+/// release belongs to the notification context menu.
 #[must_use]
 pub fn opens_center_on_release(action: &str, button: u32) -> bool {
     action == OPEN_ACTION
@@ -806,6 +806,13 @@ mod tests {
             },
             0,
         );
+    }
+
+    #[test]
+    fn bell_secondary_release_is_left_for_context_menu_and_primary_opens_center() {
+        assert!(!opens_center_on_release(OPEN_ACTION, 3));
+        assert!(opens_center_on_release(OPEN_ACTION, 1));
+        assert!(!opens_center_on_release("other.action", 1));
     }
 
     #[test]
