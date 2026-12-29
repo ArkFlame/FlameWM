@@ -270,8 +270,8 @@ impl SurfaceController {
             .find(|instance| instance.role == SurfaceRole::Dock)
             .map(|instance| {
                 (
-                    instance.origin.0,
-                    instance.origin.1,
+                    super::pump::x_origin(instance.origin).0,
+                    super::pump::x_origin(instance.origin).1,
                     instance.app.width,
                     instance.app.height,
                 )

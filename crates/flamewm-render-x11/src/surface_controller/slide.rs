@@ -446,8 +446,8 @@ impl SurfaceController {
     pub(super) fn popup_root_rect(&mut self, id: SurfaceId) -> Result<WarpRect, String> {
         let instance = self.instance_mut(id)?;
         Ok(WarpRect {
-            x: f64::from(instance.origin.0),
-            y: f64::from(instance.origin.1),
+            x: f64::from(super::pump::x_origin(instance.origin).0),
+            y: f64::from(super::pump::x_origin(instance.origin).1),
             width: f64::from(instance.app.width),
             height: f64::from(instance.app.height),
         })

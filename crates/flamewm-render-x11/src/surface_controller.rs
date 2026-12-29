@@ -628,7 +628,7 @@ impl SurfaceController {
         dock: Option<(i32, i32, u32, u32)>,
         edge: SlideEdge,
     ) {
-        let at = instance.slide_drawn.unwrap_or(instance.origin);
+        let at = pump::x_origin(instance.slide_drawn.unwrap_or(instance.origin));
         let size = (instance.app.width, instance.app.height);
         let clip = panel_clip(dock, at, size, edge);
         // SAFETY: instance owns the live window; no geometry mutation here.

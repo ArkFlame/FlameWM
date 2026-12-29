@@ -25,7 +25,7 @@ impl SurfaceController {
         let (origin, size, shown) = {
             let instance = self.instance_ref(id)?;
             (
-                instance.origin,
+                super::pump::x_origin(instance.origin),
                 (instance.app.width, instance.app.height),
                 instance.shown,
             )
@@ -120,7 +120,7 @@ impl SurfaceController {
             // The first close frame is clipped too, not only frames after the first tick.
             let dock = self.dock_rect();
             let instance = self.instance_mut(id)?;
-            let origin = instance.slide_drawn.unwrap_or(instance.origin);
+            let origin = super::pump::x_origin(instance.slide_drawn.unwrap_or(instance.origin));
             let clip = panel_clip(
                 dock,
                 origin,

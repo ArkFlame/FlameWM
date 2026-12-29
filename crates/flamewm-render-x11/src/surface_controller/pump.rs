@@ -143,11 +143,11 @@ impl SurfaceController {
         ))
     }
 
-    /// Native root-space origin of a surface; (0, 0) when the surface is unknown.
+    /// Root-space origin of a surface in X pixels (the retained origin is logical); (0, 0) when unknown.
     pub(super) fn origin_of(&self, id: SurfaceId) -> (i32, i32) {
         self.surfaces
             .get(&id)
-            .map(|instance| instance.origin)
+            .map(|instance| x_origin(instance.origin))
             .unwrap_or((0, 0))
     }
 
@@ -221,4 +221,9 @@ impl SurfaceController {
     pub fn is_pointer_grabbed(&self, id: SurfaceId) -> Result<bool, String> {
         Ok(self.instance_ref(id)?.app.pointer_grabbed)
     }
+}
+
+/// A retained (logical) surface origin in X root pixels, the unit of window sizes and node rects.
+pub(super) fn x_origin((x, y): (i32, i32)) -> (i32, i32) {
+    (crate::device_scale::to_x(x), crate::device_scale::to_x(y))
 }
