@@ -124,6 +124,10 @@ pub struct ProductSettings {
     pub dock_auto_hide_covered: bool,
     /// `dock.launchBounce`: the dock icon hops while its launch is pending (default off).
     pub dock_launch_bounce: bool,
+    /// `launchFeedback`: the launching app's icon follows the pointer while a launch is pending (default on).
+    pub launch_feedback: bool,
+    /// `launchFeedbackAnimation`: how that icon moves: static, bouncing or fading (default none).
+    pub launch_feedback_animation: LaunchFeedbackAnimation,
     /// `dock.autoHide`: slide the dock away when idle; reveal on pointer push to its edge.
     pub dock_auto_hide: bool,
     /// `dock.reserveSpace`: windows keep clear of the dock. Ignored while `dock.autoHide` is on.
@@ -479,6 +483,8 @@ impl Default for ProductSettings {
             dock_hover_scale: false,
             dock_auto_hide_covered: false,
             dock_launch_bounce: false,
+            launch_feedback: true,
+            launch_feedback_animation: LaunchFeedbackAnimation::None,
             dock_auto_hide: false,
             dock_reserve_space: false,
             dock_corner_style: DockCornerStyle::Rounded,

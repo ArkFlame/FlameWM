@@ -22,6 +22,15 @@ pub fn squeeze(phase: f64) -> f64 {
     ((phase - 0.25) * PI).cos().powi(2) * 24.0 - 12.0
 }
 
+/// Lowest opacity of the fade pulse: the icon never disappears completely while its launch is pending.
+pub const FADE_FLOOR: f64 = 0.3;
+
+/// Opacity of the fade pulse at `phase`: one smooth dip to [`FADE_FLOOR`] per cycle, full at phase 0.
+#[must_use]
+pub fn fade(phase: f64) -> f64 {
+    FADE_FLOOR + (1.0 - FADE_FLOOR) * 0.5 * (1.0 + (2.0 * PI * phase).cos())
+}
+
 /// One frame of the bounce: the icon's per-axis scale and its vertical lift in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounce {

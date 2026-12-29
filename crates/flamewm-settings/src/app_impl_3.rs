@@ -1251,6 +1251,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         accent,
                     )?;
                 }
+                if let Some(accent) = accent {
+                    highlight_options(
+                        document,
+                        text("launchFeedbackAnimation").as_deref(),
+                        &[
+                            ("none", "launch-feedback-anim-none"),
+                            ("bounce", "launch-feedback-anim-bounce"),
+                            ("fade", "launch-feedback-anim-fade"),
+                        ],
+                        accent,
+                    )?;
+                }
                 // Night Shift owns three dependent rows: the schedule switch needs Night Shift, and
                 // the two times need the schedule. Nothing else on the page moves.
                 let night_shift = self.bool_setting("nightShift");

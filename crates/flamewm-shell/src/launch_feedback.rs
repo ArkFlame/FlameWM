@@ -224,7 +224,11 @@ impl LaunchFeedback {
         // One expiry for every launch still running (silent ones included). `None` when
         // the last launch ended, which disarms the badge timer completely.
         let expiry = self.sequences.next_deadline();
-        if !badge_shown(self.sequences.visible().is_some(), self.game_mode) {
+        // `launchFeedback` off: the badge stays hidden, but the launches still expire on their deadline.
+        let enabled = settings.is_none_or(|snapshot| {
+            flamewm_api::settings::setting_bool(snapshot, "launchFeedback", true)
+        });
+        if !enabled || !badge_shown(self.sequences.visible().is_some(), self.game_mode) {
             // No visible launch, or a fullscreen app holds focus. A SILENT launch still
             // needs its expiry deadline, without pointer polling.
             self.hide(runtime)?;

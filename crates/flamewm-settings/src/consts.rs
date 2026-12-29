@@ -437,6 +437,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "launchFeedback",
+        "launch-feedback-on",
+        "launch-feedback-off",
+        true,
+    ),
+    (
         "dock.autoHide",
         "dock-autohide-on",
         "dock-autohide-off",

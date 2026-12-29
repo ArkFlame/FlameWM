@@ -467,7 +467,7 @@ impl State {
         // A pending launch badge is paced like a ring: it bounces once per frame until it retires.
         let ring_visible = self.snap_preview.is_visible()
             || self.desktop_marquee.is_visible()
-            || self.launch_badge.borrow().is_visible();
+            || self.launch_badge.borrow().is_animated();
         let resizing = matches!(self.grab, Some(Grab::Resize { .. }));
         if cursor_paint_paced(resizing, ring_visible) {
             let now = std::time::Instant::now();

@@ -1501,7 +1501,7 @@ pub fn append_launch_badge(state: &State, renderer: &mut GlowRenderer, out: &mut
             rect,
             now,
         ));
-        badge.is_visible()
+        badge.is_animated()
     };
     if keep_frames {
         state.request_cursor_paint();
