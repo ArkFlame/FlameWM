@@ -72,15 +72,15 @@ impl ShellLoop {
             let snapshot = self.shell.snapshot();
             // The output the dock sits on (by its centre), and the panel on that output, not the
             // first panel's output.
-            let dock_centre = flamewm_api::Point::new(
-                rect.0 + rect.2 as i32 / 2,
-                rect.1 + rect.3 as i32 / 2,
-            );
+            let dock_centre =
+                flamewm_api::Point::new(rect.0 + rect.2 as i32 / 2, rect.1 + rect.3 as i32 / 2);
             let fresh = snapshot
                 .displays
                 .outputs
                 .iter()
-                .find(|o| flamewm_shell::runtime::logical_rect_to_native(o.geometry).contains(dock_centre))
+                .find(|o| {
+                    flamewm_shell::runtime::logical_rect_to_native(o.geometry).contains(dock_centre)
+                })
                 .and_then(|output| {
                     let geometry = flamewm_shell::runtime::logical_rect_to_native(output.geometry);
                     output_bounds = Some(geometry);
@@ -89,7 +89,11 @@ impl ShellLoop {
                         flamewm_shell::runtime::output_x_scale_percent(Some(output)),
                     );
                     let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
-                    let panel = snapshot.panels.panels.iter().find(|p| p.output == output.id);
+                    let panel = snapshot
+                        .panels
+                        .panels
+                        .iter()
+                        .find(|p| p.output == output.id);
                     let inset = match panel {
                         Some(panel) if taskbar_shown && dock_edge(panel.edge) == frame.edge => {
                             if frame.edge.is_vertical() {

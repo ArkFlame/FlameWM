@@ -268,12 +268,7 @@ pub fn corner_at(frame: Rect, grips: Grips, px: f64, py: f64) -> Option<ResizeEd
 }
 
 /// [`corner_at`] for a point the caller already proved lies inside [`handle_reach`].
-pub(super) fn corner_at_reached(
-    frame: Rect,
-    grips: Grips,
-    px: f64,
-    py: f64,
-) -> Option<ResizeEdge> {
+pub(super) fn corner_at_reached(frame: Rect, grips: Grips, px: f64, py: f64) -> Option<ResizeEdge> {
     let grip = f64::from(grips.corner);
     let edge = f64::from(RESIZE_EDGE_RB);
     let bottom = py >= f64::from(frame.y + frame.h) - edge;

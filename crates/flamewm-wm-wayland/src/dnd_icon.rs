@@ -72,9 +72,9 @@ pub fn elements(
         1.0,
         Kind::Unspecified,
     )
-        .into_iter()
-        .map(Elem::Surface)
-        .collect()
+    .into_iter()
+    .map(Elem::Surface)
+    .collect()
 }
 
 /// Applies one commit of the icon surface to the slot. `delta` is the buffer offset that commit

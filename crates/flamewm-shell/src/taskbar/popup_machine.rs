@@ -596,7 +596,12 @@ mod tests {
         let now = Instant::now();
         for kind in [task(4), ContextMenuKind::Taskbar] {
             let mut machine = PopupMachine::default();
-            machine.handle(PopupEvent::MenuDismissed { closed: Some(&kind) }, now);
+            machine.handle(
+                PopupEvent::MenuDismissed {
+                    closed: Some(&kind),
+                },
+                now,
+            );
             let requested = menu(kind.clone(), Some("A"));
             assert_eq!(
                 machine.handle(

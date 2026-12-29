@@ -277,10 +277,13 @@ fn show_password_dialog(
     } else {
         DIALOG_HEIGHT
     };
-    let Some(rect) = surfaces
-        .network_work_area
-        .and_then(|area| dialog_rect(area, crate::runtime::logical_per_css(percent), design_height))
-    else {
+    let Some(rect) = surfaces.network_work_area.and_then(|area| {
+        dialog_rect(
+            area,
+            crate::runtime::logical_per_css(percent),
+            design_height,
+        )
+    }) else {
         flamewm_api::diag_eprintln!(
             "flamewm-quick-control: Wi-Fi password dialog has no work area to open on"
         );

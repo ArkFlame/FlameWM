@@ -286,7 +286,10 @@ fn top_edge_of_a_decorated_frame_resizes_and_the_rest_of_the_titlebar_drags() {
     let mid_x = f64::from(frame.x + frame.w / 2);
     let top_y = f64::from(frame.y) + 2.0;
     assert_eq!(model.hit(mid_x, top_y), Some(Hit::Resize(1)));
-    assert_eq!(resize_edge_at(frame, rect, Grips::UNIT, mid_x, top_y), top_edge);
+    assert_eq!(
+        resize_edge_at(frame, rect, Grips::UNIT, mid_x, top_y),
+        top_edge
+    );
     // Below the grip the titlebar still drags.
     let below = f64::from(frame.y + RESIZE_GRIP) + 2.0;
     assert_eq!(model.hit(mid_x, below), Some(Hit::Titlebar(1)));

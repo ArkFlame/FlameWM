@@ -58,7 +58,11 @@ fn top_left_corner_follows_the_output_scale() {
             f64::from(frame.x + corner - 1),
             f64::from(frame.y + corner - 1),
         );
-        assert_eq!(model.hit(px, py), Some(Hit::Resize(1)), "{pct}%: corner {corner}px");
+        assert_eq!(
+            model.hit(px, py),
+            Some(Hit::Resize(1)),
+            "{pct}%: corner {corner}px"
+        );
         let grips = model.grips_for_rect(model.get(1).unwrap().rect);
         let edge = resize_edge_at(frame, model.get(1).unwrap().rect, grips, px, py);
         assert!(edge.left && edge.top, "{pct}%: corner sets both axes");

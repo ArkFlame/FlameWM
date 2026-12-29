@@ -400,9 +400,7 @@ mod tests {
         assert_eq!(role("/usr/bin/flamewm-desktop"), Some("desktop"));
         assert_eq!(role("flamewm-shell"), Some("shell"));
         assert_eq!(role("/usr/bin/firefox"), None);
-        assert!(
-            ComponentOwner::start(0, "wayland-test", &["flamewm-shell".into()], 24).is_err()
-        );
+        assert!(ComponentOwner::start(0, "wayland-test", &["flamewm-shell".into()], 24).is_err());
         assert!(
             ComponentOwner::start(
                 0,

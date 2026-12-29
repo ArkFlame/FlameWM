@@ -954,10 +954,7 @@ pub(super) fn active_output_target(
     match flamewm_shell::osd::target_output(preferred, &outputs) {
         // The card is placed in logical px (`move_resize`); OutputSnapshot.geometry is already logical.
         // The scale stays the document scale: `apply_output_scale` returns the logical per CSS px.
-        Some(target) => (
-            target.geometry,
-            f32::from(target.scale_percent) / 100.0,
-        ),
+        Some(target) => (target.geometry, f32::from(target.scale_percent) / 100.0),
         None => (surfaces.work_area(), 1.0),
     }
 }

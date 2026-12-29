@@ -656,11 +656,7 @@ impl ShellLoop {
         let _ = runtime.with_document(popup, |document| {
             document.text("dock-tip-text", name.to_owned())
         });
-        Self::apply_label_backdrop(
-            runtime,
-            popup,
-            (x, y, label_w, label_h),
-        );
+        Self::apply_label_backdrop(runtime, popup, (x, y, label_w, label_h));
         let _ = runtime.show(popup);
         let _ = runtime.redraw(popup);
         self.dock_stage.label_shown = Some((name.to_owned(), (x, y)));
