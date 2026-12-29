@@ -70,30 +70,38 @@ impl ShellLoop {
         let mut output_bounds = None;
         {
             let snapshot = self.shell.snapshot();
-            let fresh = snapshot.panels.panels.first().and_then(|panel| {
-                let output = snapshot
-                    .displays
-                    .outputs
-                    .iter()
-                    .find(|o| o.id == panel.output)?;
-                let geometry = output.geometry;
-                output_bounds = Some(geometry);
-                let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
-                let scale = flamewm_shell::runtime::panel_ui_scale(
-                    flamewm_shell::runtime::output_x_scale_percent(Some(output)),
-                );
-                let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
-                let inset = if taskbar_shown && dock_edge(panel.edge) == frame.edge {
-                    if frame.edge.is_vertical() {
-                        panel.geometry.width
-                    } else {
-                        panel.geometry.height
-                    }
-                } else {
-                    0
-                };
-                Some(dock::place(frame, output_rect, scale, inset))
-            });
+            // The output the dock sits on (by its centre), and the panel on that output, not the
+            // first panel's output.
+            let dock_centre = flamewm_api::Point::new(
+                rect.0 + rect.2 as i32 / 2,
+                rect.1 + rect.3 as i32 / 2,
+            );
+            let fresh = snapshot
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.geometry.contains(dock_centre))
+                .and_then(|output| {
+                    let geometry = output.geometry;
+                    output_bounds = Some(geometry);
+                    let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
+                    let scale = flamewm_shell::runtime::panel_ui_scale(
+                        flamewm_shell::runtime::output_x_scale_percent(Some(output)),
+                    );
+                    let taskbar_shown = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
+                    let panel = snapshot.panels.panels.iter().find(|p| p.output == output.id);
+                    let inset = match panel {
+                        Some(panel) if taskbar_shown && dock_edge(panel.edge) == frame.edge => {
+                            if frame.edge.is_vertical() {
+                                panel.geometry.width
+                            } else {
+                                panel.geometry.height
+                            }
+                        }
+                        _ => 0,
+                    };
+                    Some(dock::place(frame, output_rect, scale, inset))
+                });
             if fresh != Some(*rect) {
                 return;
             }
@@ -144,7 +152,8 @@ impl ShellLoop {
         );
         let menu = match self.dock_menu {
             Some(menu) => {
-                let _ = runtime.move_resize(menu, geometry.0, geometry.1, geometry.2, geometry.3);
+                let logical = flamewm_shell::runtime::x_rect_to_logical(geometry);
+                let _ = runtime.move_resize(menu, logical.0, logical.1, logical.2, logical.3);
                 menu
             }
             None => match flamewm_shell::runtime::create_dock_menu_surface(runtime, geometry) {

@@ -163,7 +163,7 @@ pub fn fullscreen_focus_target(snapshot: &ShellSnapshot) -> Option<(Rect, f32)> 
         .find(|candidate| candidate.id == output && candidate.connected)
         .map(|candidate| {
             (
-                candidate.geometry,
+                crate::runtime::panel_native_logical_rect(candidate.geometry),
                 f32::from(crate::runtime::x_px_scale_percent(
                     candidate.shell_scale_percent,
                 )) / 100.0,
@@ -184,7 +184,7 @@ pub fn output_targets(snapshot: &ShellSnapshot) -> Vec<(Rect, f32)> {
         })
         .map(|output| {
             (
-                output.geometry,
+                crate::runtime::panel_native_logical_rect(output.geometry),
                 f32::from(crate::runtime::x_px_scale_percent(
                     output.shell_scale_percent,
                 )) / 100.0,
@@ -716,7 +716,8 @@ impl SwitcherController {
                 let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
                 runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
             }
-            let icon_px = switcher_icon_device_px(scale);
+            // `scale` is logical px per CSS px; the icon raster is in device px, so it multiplies back.
+            let icon_px = switcher_icon_device_px(scale * flamewm_ui_x11::device_scale() as f32);
             let surface_rows_changed = rows_changed || fresh;
             let surface_previous = if fresh { None } else { previous };
             runtime.with_document(surface, |document| {

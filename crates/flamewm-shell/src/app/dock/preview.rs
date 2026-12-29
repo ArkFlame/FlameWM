@@ -143,14 +143,17 @@ impl ShellLoop {
             .collect();
         let scale = placed.2 as f32 / frame.width.max(1.0);
         let (x, y, w, h) = dock::preview_popup_rect(&frame, placed, index, cards.len(), scale);
-        let output_bounds = snapshot.panels.panels.first().and_then(|panel| {
-            snapshot
-                .displays
-                .outputs
-                .iter()
-                .find(|output| output.id == panel.output)
-                .map(|output| output.geometry)
-        });
+        // Clamp to the output the dock itself sits on (its centre), not the first panel's output.
+        let dock_centre = flamewm_api::Point::new(
+            placed.0 + placed.2 as i32 / 2,
+            placed.1 + placed.3 as i32 / 2,
+        );
+        let output_bounds = snapshot
+            .displays
+            .outputs
+            .iter()
+            .find(|output| output.geometry.contains(dock_centre))
+            .map(|output| output.geometry);
         let wanted = flamewm_api::Rect::new(x, y, w as i32, h as i32);
         let clamped = output_bounds.map_or(wanted, |bounds| wanted.clamp_inside(bounds));
         let geometry = (
@@ -161,8 +164,8 @@ impl ShellLoop {
         );
         let preview = match self.dock_preview {
             Some(preview) => {
-                let _ =
-                    runtime.move_resize(preview, geometry.0, geometry.1, geometry.2, geometry.3);
+                let logical = flamewm_shell::runtime::x_rect_to_logical(geometry);
+                let _ = runtime.move_resize(preview, logical.0, logical.1, logical.2, logical.3);
                 preview
             }
             None => match flamewm_shell::runtime::create_dock_preview_surface(runtime, geometry) {

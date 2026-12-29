@@ -121,18 +121,19 @@ pub(crate) fn submit_hidden_join(
     crate::control_actions::enqueue_network_action(dispatcher, "Join", request);
 }
 
-/// Logical dialog rect centred on `area`. The design size is in logical px, so it scales with the
-/// output scale like every other shell surface.
+/// Logical dialog rect centred on `area` (logical px). `logical_per_css` is the logical px per CSS
+/// px of the dialog's document, so the design size scales with the output like every other shell
+/// surface without a second device-factor multiply.
 fn dialog_rect(
     area: flamewm_api::Rect,
-    scale: f32,
+    logical_per_css: f32,
     design_height: i32,
 ) -> Option<flamewm_api::Rect> {
     if area.width <= 0 || area.height <= 0 {
         return None;
     }
-    let width = ((DIALOG_WIDTH as f32 * scale).round() as i32).min(area.width);
-    let height = ((design_height as f32 * scale).round() as i32).min(area.height);
+    let width = ((DIALOG_WIDTH as f32 * logical_per_css).round() as i32).min(area.width);
+    let height = ((design_height as f32 * logical_per_css).round() as i32).min(area.height);
     Some(flamewm_api::Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -269,7 +270,8 @@ fn show_password_dialog(
     snapshot: &QuickControlSnapshot,
     id: (u64, u64),
 ) -> bool {
-    let scale = crate::runtime::panel_ui_scale(surfaces.network_scale_percent.unwrap_or(100));
+    let percent = surfaces.network_scale_percent.unwrap_or(100);
+    let scale = crate::runtime::panel_ui_scale(percent);
     let design_height = if hidden_join_active(snapshot) {
         HIDDEN_DIALOG_HEIGHT
     } else {
@@ -277,7 +279,7 @@ fn show_password_dialog(
     };
     let Some(rect) = surfaces
         .network_work_area
-        .and_then(|area| dialog_rect(area, scale, design_height))
+        .and_then(|area| dialog_rect(area, crate::runtime::logical_per_css(percent), design_height))
     else {
         flamewm_api::diag_eprintln!(
             "flamewm-quick-control: Wi-Fi password dialog has no work area to open on"

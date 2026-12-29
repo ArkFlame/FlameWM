@@ -112,10 +112,10 @@ impl TipHover {
     }
 }
 
-/// Card rect in device px for a button inside a panel strip. The card sits on the screen side of
-/// the strip, centred on the button along the strip, and stays inside `screen`. The authored CSS
-/// size and gap are multiplied by `scale`, the output's UI scale (`panel_ui_scale`) that the card
-/// document is laid out with, so the card is 125% of its 1x size on a 125% output.
+/// Card rect in logical px for a button inside a panel strip. `button`, `strip` and `screen` are
+/// logical px. The card sits on the screen side of the strip, centred on the button along the
+/// strip, and stays inside `screen`. The authored CSS size and gap are multiplied by `scale`, the
+/// logical px per CSS px of the card (callers pass the document scale over the device scale).
 #[must_use]
 pub fn card_rect(button: Rect, strip: Rect, edge: PanelEdge, screen: Rect, scale: f32) -> Rect {
     let width = scaled(CARD_WIDTH, scale);

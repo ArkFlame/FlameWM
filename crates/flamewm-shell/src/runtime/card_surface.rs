@@ -7,7 +7,7 @@ use flamewm_api::OutputId;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
 
 use super::launcher_surface::launcher_rect;
-use super::{panel_ui_scale, ui_error, x_px_scale_percent, ShellSurfaces};
+use super::{logical_per_css, panel_ui_scale, ui_error, x_px_scale_percent, ShellSurfaces};
 use crate::popup_controller;
 
 /// Logical width of a card, the fixed width of a prompt dialog (KDE polkit-kde-agent precedent).
@@ -29,12 +29,16 @@ impl ShellSurfaces {
         let placement = self.placement();
         let work_area = placement.work_area;
         let output = placement.output.id.clone();
-        let scale = panel_ui_scale(x_px_scale_percent(placement.output.shell_scale_percent));
+        let x_scale = x_px_scale_percent(placement.output.shell_scale_percent);
         runtime
-            .apply_output_scale(surface, scale)
+            .apply_output_scale(surface, panel_ui_scale(x_scale))
             .map_err(ui_error)?;
+        // The work area is logical, so the card's logical width is its CSS width at the logical
+        // px per CSS px of this output (the document scale over the device factor).
         let mut card_area = work_area;
-        card_area.width = card_area.width.min((CARD_WIDTH * scale).round() as i32);
+        card_area.width = card_area
+            .width
+            .min((CARD_WIDTH * logical_per_css(x_scale)).round() as i32);
         let size = popup_controller::measure_node(runtime, surface, node_id, card_area)
             .map_err(|error| error.to_string())?;
         let rect = launcher_rect(work_area, size);
