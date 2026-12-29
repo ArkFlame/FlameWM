@@ -1,4 +1,32 @@
 use super::*;
+use flamewm_window_core::resize_chrome::resize_chrome;
+
+/// Logical resize band and corner length for one output scale: the Breeze/KWin table in
+/// `flamewm_window_core::resize_chrome`, read at the scale of the output a window is homed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grips {
+    /// Side and top band, and the outside ring of a frame-less window.
+    pub band: i32,
+    /// Corner square length along each side.
+    pub corner: i32,
+}
+
+impl Grips {
+    /// Grips at `scale_pct` percent (snapped to the supported 5 % steps).
+    pub fn at_scale_pct(scale_pct: u32) -> Self {
+        let chrome = resize_chrome(scale_pct);
+        Self {
+            band: chrome.band_logical(),
+            corner: chrome.corner_logical(),
+        }
+    }
+
+    /// The 100 % grips, the reference every test expects unless it sets a scale.
+    pub const UNIT: Self = Self {
+        band: RESIZE_GRIP,
+        corner: CORNER_GRIP,
+    };
+}
 
 /// Rectangle centre, the anchor the X11 directional search compares window positions by.
 pub(super) fn centre(rect: Rect) -> (i32, i32) {
@@ -203,11 +231,11 @@ pub(super) fn button_at(frame: Rect, px: f64, py: f64) -> Option<Button> {
 
 /// Client rect inside a grip band along any edge starts a resize. The right and bottom bands are
 /// only [`RESIZE_EDGE_RB`] deep, so client scrollbars keep their clicks.
-pub(super) fn in_resize_grip(rect: Rect, decorated: bool, px: f64, py: f64) -> bool {
+pub(super) fn in_resize_grip(rect: Rect, grips: Grips, decorated: bool, px: f64, py: f64) -> bool {
     if !rect.contains(px, py) {
         return false;
     }
-    let mut edge = ResizeEdge::at(rect, px, py);
+    let mut edge = ResizeEdge::at(rect, grips, px, py);
     // A decorated window resizes from the top of its titlebar only, never from the first rows of
     // the client area under the bar.
     if decorated {
@@ -232,16 +260,21 @@ pub(super) fn handle_reach(frame: Rect) -> Rect {
 /// titlebar band, outside the client rect [`in_resize_grip`] inspects. The close button starts at
 /// the same frame corner, so only the square it shares with that handle resizes. Bottom corners
 /// reach only [`RESIZE_EDGE_RB`] into the client, so the client's scrollbar arrows stay clickable.
-pub fn corner_at(frame: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
+pub fn corner_at(frame: Rect, grips: Grips, px: f64, py: f64) -> Option<ResizeEdge> {
     if !handle_reach(frame).contains(px, py) {
         return None;
     }
-    corner_at_reached(frame, px, py)
+    corner_at_reached(frame, grips, px, py)
 }
 
 /// [`corner_at`] for a point the caller already proved lies inside [`handle_reach`].
-pub(super) fn corner_at_reached(frame: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
-    let grip = f64::from(CORNER_GRIP);
+pub(super) fn corner_at_reached(
+    frame: Rect,
+    grips: Grips,
+    px: f64,
+    py: f64,
+) -> Option<ResizeEdge> {
+    let grip = f64::from(grips.corner);
     let edge = f64::from(RESIZE_EDGE_RB);
     let bottom = py >= f64::from(frame.y + frame.h) - edge;
     let left = px < f64::from(frame.x) + grip;
@@ -256,16 +289,16 @@ pub(super) fn corner_at_reached(frame: Rect, px: f64, py: f64) -> Option<ResizeE
     })
 }
 
-/// The frame's top handle: the first `RESIZE_GRIP` rows of the frame, which sit in the titlebar
+/// The frame's top handle: the first `grips.band` rows of the frame, which sit in the titlebar
 /// band above the client rect. The rest of the titlebar drags. Same depth as the left handle.
-pub(super) fn in_top_grip(frame: Rect, px: f64, py: f64) -> bool {
-    frame.contains(px, py) && py < f64::from(frame.y + RESIZE_GRIP)
+pub(super) fn in_top_grip(frame: Rect, grips: Grips, px: f64, py: f64) -> bool {
+    frame.contains(px, py) && py < f64::from(frame.y + grips.band)
 }
 
 /// Edges of a frame-less window's outside resize ring around `rect` that holds `(px, py)`.
-/// `None` inside the client rect (the client owns it) and beyond [`FRAMELESS_RING`].
-pub(super) fn ring_edge_at(rect: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
-    let ring = f64::from(FRAMELESS_RING);
+/// `None` inside the client rect (the client owns it) and beyond the band depth.
+pub(super) fn ring_edge_at(rect: Rect, grips: Grips, px: f64, py: f64) -> Option<ResizeEdge> {
+    let ring = f64::from(grips.band);
     let (x0, y0) = (f64::from(rect.x), f64::from(rect.y));
     let (x1, y1) = (x0 + f64::from(rect.w), y0 + f64::from(rect.h));
     if px < x0 - ring || px >= x1 + ring || py < y0 - ring || py >= y1 + ring {
@@ -283,19 +316,19 @@ pub(super) fn ring_edge_at(rect: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
 /// Resize edges for a press on `frame`, whose client rect is `rect`: a frame corner square wins
 /// over the client grip band, so a corner drag from the titlebar resizes both axes. The top
 /// handle lives in the titlebar band, so it is read from the frame, not the client rect.
-pub fn resize_edge_at(frame: Rect, rect: Rect, px: f64, py: f64) -> ResizeEdge {
+pub fn resize_edge_at(frame: Rect, rect: Rect, grips: Grips, px: f64, py: f64) -> ResizeEdge {
     if frame == rect
-        && let Some(edge) = ring_edge_at(rect, px, py)
+        && let Some(edge) = ring_edge_at(rect, grips, px, py)
     {
         return edge;
     }
-    corner_at(frame, px, py).unwrap_or_else(|| {
-        let mut edge = ResizeEdge::at(rect, px, py);
+    corner_at(frame, grips, px, py).unwrap_or_else(|| {
+        let mut edge = ResizeEdge::at(rect, grips, px, py);
         // The band under a titlebar is not a top handle; only the titlebar's own top rows are.
         if frame.y < rect.y {
             edge.top = false;
         }
-        edge.top |= in_top_grip(frame, px, py);
+        edge.top |= in_top_grip(frame, grips, px, py);
         edge
     })
 }
@@ -338,8 +371,8 @@ fn floor_to_grid(extent: i32, base: i32, inc: i32) -> i32 {
 impl ResizeEdge {
     /// Edges under `(px, py)` inside the grip band of `rect`; right and bottom bands are
     /// [`RESIZE_EDGE_RB`] deep and also reach outside the rect.
-    pub fn at(rect: Rect, px: f64, py: f64) -> Self {
-        let grip = f64::from(RESIZE_GRIP);
+    pub fn at(rect: Rect, grips: Grips, px: f64, py: f64) -> Self {
+        let grip = f64::from(grips.band);
         let edge = f64::from(RESIZE_EDGE_RB);
         Self {
             left: px < f64::from(rect.x) + grip,

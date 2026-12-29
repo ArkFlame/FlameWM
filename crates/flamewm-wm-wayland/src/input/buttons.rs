@@ -445,7 +445,13 @@ impl State {
                             // edge, so the frame keeps its grab offset and its top tracks the
                             // pointer because the titlebar shift is constant.
                             start: rect,
-                            edge: resize_edge_at(window.frame(), rect, location.x, location.y),
+                            edge: resize_edge_at(
+                                window.frame(),
+                                rect,
+                                self.model.grips_for_rect(rect),
+                                location.x,
+                                location.y,
+                            ),
                             client_owned: false,
                         };
                         self.begin_pointer_grab(grab);

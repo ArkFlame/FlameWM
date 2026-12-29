@@ -25,8 +25,8 @@ use std::cell::RefCell;
 use smithay::utils::{Logical, Point};
 
 use crate::model::{
-    BUTTON_GAP, BUTTON_SIZE, CORNER_GRIP, FRAMELESS_RING, Hit, Managed, Mode, RESIZE_EDGE_RB,
-    RESIZE_GRIP, RESIZE_OUTSIDE, TITLEBAR_HEIGHT, WindowId, WindowModel,
+    BUTTON_GAP, BUTTON_SIZE, Grips, Hit, Managed, Mode, RESIZE_EDGE_RB, RESIZE_OUTSIDE,
+    TITLEBAR_HEIGHT, WindowId, WindowModel,
 };
 
 /// Identity of one model state. Two lookups with equal generations see the same stack and geometry.
@@ -203,7 +203,8 @@ fn region_for(model: &WindowModel, px: f64, py: f64, hit: Option<Hit>) -> HitReg
         if window.workspace != model.current_workspace() || window.minimized {
             continue;
         }
-        narrow_by_window(&mut region, window, px, py);
+        let grips = model.grips_for_rect(window.rect);
+        narrow_by_window(&mut region, window, grips, px, py);
         if Some(window.id) == target {
             break;
         }
@@ -214,7 +215,7 @@ fn region_for(model: &WindowModel, px: f64, py: f64, hit: Option<Hit>) -> HitReg
 /// Every threshold `WindowModel::hit` compares `window`'s geometry against, on both axes. A
 /// superset is safe: extra thresholds only shrink the region. The grips, corners, reach, frame,
 /// client rect and titlebar button rectangles are all covered.
-fn narrow_by_window(region: &mut HitRegion, window: &Managed, px: f64, py: f64) {
+fn narrow_by_window(region: &mut HitRegion, window: &Managed, grips: Grips, px: f64, py: f64) {
     let frame = window.frame();
     let rect = window.rect;
     let frame_right = frame.x + frame.w;
@@ -228,17 +229,17 @@ fn narrow_by_window(region: &mut HitRegion, window: &Managed, px: f64, py: f64) 
         frame_right,
         frame_right + RESIZE_OUTSIDE,
         // Corner squares (left, right depth for a top and a bottom corner).
-        frame.x + CORNER_GRIP,
-        frame_right - CORNER_GRIP,
+        frame.x + grips.corner,
+        frame_right - grips.corner,
         frame_right - RESIZE_EDGE_RB,
         // Client rectangle and its grip bands.
         rect.x,
         rect_right,
-        rect.x + RESIZE_GRIP,
+        rect.x + grips.band,
         rect_right - RESIZE_EDGE_RB,
         // Frame-less outside resize ring.
-        rect.x - FRAMELESS_RING,
-        rect_right + FRAMELESS_RING,
+        rect.x - grips.band,
+        rect_right + grips.band,
     ] {
         region.narrow_x(px, f64::from(x));
     }
@@ -255,17 +256,17 @@ fn narrow_by_window(region: &mut HitRegion, window: &Managed, px: f64, py: f64) 
         frame.y,
         frame_bottom,
         frame_bottom + RESIZE_OUTSIDE,
-        frame.y + CORNER_GRIP,
-        frame.y + RESIZE_GRIP,
+        frame.y + grips.corner,
+        frame.y + grips.band,
         frame_bottom - RESIZE_EDGE_RB,
         frame.y + TITLEBAR_HEIGHT,
         rect.y,
         rect_bottom,
-        rect.y + RESIZE_GRIP,
+        rect.y + grips.band,
         rect_bottom - RESIZE_EDGE_RB,
         // Frame-less outside resize ring.
-        rect.y - FRAMELESS_RING,
-        rect_bottom + FRAMELESS_RING,
+        rect.y - grips.band,
+        rect_bottom + grips.band,
     ] {
         region.narrow_y(py, f64::from(y));
     }

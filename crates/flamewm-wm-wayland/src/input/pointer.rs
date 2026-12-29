@@ -823,6 +823,7 @@ impl State {
                 resize_cursor(resize_edge_at(
                     window.frame(),
                     window.rect,
+                    self.model.grips_for_rect(window.rect),
                     location.x,
                     location.y,
                 ))
