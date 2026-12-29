@@ -339,13 +339,9 @@ impl ShellSurfaces {
         let panel = self
             .for_output(output)
             .ok_or_else(|| self.output_unavailable("context menu", output))?;
-        // A device-scale refresh leaves the scale percent unchanged, so the size stays valid.
-        let percent = x_px_scale_percent(panel.placement.output.shell_scale_percent);
-        let logical = context_menu_size(rows);
-        let size = flamewm_api::Size::new(
-            flamewm_platform::panel::logical_to_physical(logical.width.max(0) as u16, percent),
-            flamewm_platform::panel::logical_to_physical(logical.height.max(0) as u16, percent),
-        );
+        // Logical: `move_resize` applies the X scale itself; scaling here made the window 1.25x the
+        // menu drawn in it at 125%.
+        let size = context_menu_size(rows);
         // A12-1: clamp inside the panel-aware work area so a menu opened near
         // the panel stops above the panel strip instead of under it.
         let rect = context_menu_rect_for_placement(&panel.placement, state.anchor, size);
