@@ -1,4 +1,83 @@
 use super::*;
+
+/// Read the compositor-published device-pixel cursor size, not the inherited
+/// environment, which cannot change after a client starts.
+pub(crate) unsafe fn resource_cursor_size(display: *mut Display) -> Option<u32> {
+    let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
+    let scale = intern_cached(display, "_FLAMEWM_DEVICE_SCALE", true);
+    if scale == 0 {
+        return None;
+    }
+    let resource = intern_cached(display, "RESOURCE_MANAGER", true);
+    if resource == 0 {
+        return None;
+    }
+    let (mut actual, mut format, mut count, mut remaining, mut data) =
+        (0, 0, 0, 0, std::ptr::null_mut());
+    let status = unsafe {
+        crate::xlib_ext::XGetWindowProperty(
+            display,
+            root,
+            resource,
+            0,
+            16384,
+            0,
+            31,
+            &mut actual,
+            &mut format,
+            &mut count,
+            &mut remaining,
+            &mut data,
+        )
+    };
+    let size = if status == 0 && actual == 31 && format == 8 && remaining == 0 && !data.is_null() {
+        let bytes = unsafe { std::slice::from_raw_parts(data, count as usize) };
+        std::str::from_utf8(bytes).ok().and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(key, value)| {
+                    (key.trim() == "Xcursor.size")
+                        .then(|| value.trim().parse::<u32>().ok())
+                        .flatten()
+                        .filter(|size| (8..=256).contains(size))
+                })
+        })
+    } else {
+        None
+    };
+    if !data.is_null() {
+        unsafe { XFree(data.cast()) };
+    }
+    size
+}
+
+#[repr(C)]
+struct CursorPropertyEvent {
+    type_: std::os::raw::c_int,
+    serial: std::os::raw::c_ulong,
+    send_event: std::os::raw::c_int,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+}
+
+/// Consume root resource updates before the window event filter sees them.
+pub(crate) unsafe fn sync_cursor_resource_event(display: *mut Display, event: &XEvent) -> bool {
+    if unsafe { event.type_ } != 28 {
+        return false;
+    }
+    let property = unsafe { &*(event as *const XEvent).cast::<CursorPropertyEvent>() };
+    let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
+    if property.window != root || property.atom != intern_cached(display, "RESOURCE_MANAGER", true)
+    {
+        return false;
+    }
+    if let Some(size) = unsafe { resource_cursor_size(display) } {
+        crate::external_decoration::apply_cursor_size(size);
+    }
+    true
+}
+
 impl X11App {
     pub(crate) fn update_cursor(&mut self, document: &RuntimeDocument, hover: Option<u32>) {
         let kind = hover

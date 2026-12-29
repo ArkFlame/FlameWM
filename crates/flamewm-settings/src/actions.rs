@@ -340,7 +340,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 93] = [
+pub(crate) const TOGGLE_KEYS: [&str; 94] = [
     "adaptivePriorityEnabled",
     "launchFeedback",
     "gameModeQuotasEnabled",
@@ -429,6 +429,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "cursorCustom",
     "lockBackgroundCustom",
     "lockClockCustom",
+    "automount",
     "screensaverEnabled",
     "windowsCustom",
     "panelCustom",

@@ -679,21 +679,6 @@ fn device_paths_are_validated_before_spawning() {
 }
 
 #[test]
-fn refused_unmount_or_eject_keeps_a_still_mounted_drive_remembered() {
-    // A mount settles to remembered on success and changes nothing on failure.
-    assert_eq!(remembered_after_action("mount", true, false), Some(true));
-    assert_eq!(remembered_after_action("mount", false, false), None);
-    // A successful unmount or eject forgets the drive, so the remount pass leaves it alone.
-    assert_eq!(remembered_after_action("unmount", true, false), Some(false));
-    assert_eq!(remembered_after_action("eject", true, false), Some(false));
-    // A refused unmount or eject that left the filesystem mounted keeps the drive remembered.
-    assert_eq!(remembered_after_action("unmount", false, true), Some(true));
-    assert_eq!(remembered_after_action("eject", false, true), Some(true));
-    // A refused eject after the filesystem was unmounted (only the power-off failed) forgets it.
-    assert_eq!(remembered_after_action("eject", false, false), Some(false));
-}
-
-#[test]
 fn failed_power_off_after_unmount_says_the_filesystem_is_already_unmounted() {
     let mut calls = Vec::new();
     let result = eject_filesystem_then_drive("/dev/sdb1", "/dev/sdb", |action, device| {

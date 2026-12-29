@@ -1,13 +1,10 @@
-//! Remembered removable filesystems: the UUIDs the user mounted, so they are mounted again when
-//! present. The session's `RemovableMountWorker` runs the remount passes; the explorer shares the
-//! mountinfo/sysfs/udisks2 helpers here. This module owns the state file and the pure rules.
+//! Remembered filesystem UUIDs, mounted again when present. The session's
+//! `RemovableMountWorker` runs remount passes; Explorer shares the helpers here.
 //!
-//! Rules, per present removable filesystem:
-//! - mounted now: remember it;
-//! - unmounted, remembered, and not seen mounted at the previous pass: mount it;
-//! - unmounted, remembered, and seen mounted at the previous pass: the user unmounted it, so forget it.
-//!
-//! An explicit user eject or unmount forgets the UUID before the action runs.
+//! Mounted removable filesystems are remembered, as are filesystems explicitly mounted in
+//! Explorer. A manual unmount or eject is suppressed for the rest of the login session, or
+//! until the device disappears and is replugged. Suppression entries are tagged with the
+//! boot and login session, so a later login starts clean.
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
@@ -38,7 +35,6 @@ pub struct Device {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub remember: Vec<String>,
-    pub forget: Vec<String>,
     pub mount: Vec<String>,
 }
 
@@ -90,13 +86,18 @@ static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Writes the list through a temporary file, so a crash never leaves a truncated state file.
 pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut text = String::new();
     for uuid in known.iter().filter(|uuid| valid_uuid(uuid)) {
         text.push_str(uuid);
         text.push('\n');
+    }
+    write_atomic(path, &text)
+}
+
+/// Atomically replaces `path` with `text` through a per-writer temporary file.
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
     // The explorer and the session worker both save this file. A shared temporary name lets one
     // writer truncate or rename the other's file mid-write, so each save gets `<pid>.<n>.tmp`
@@ -133,11 +134,11 @@ fn open_lock(path: &Path) -> Option<fs::File> {
 
 /// One read-modify-write of the state file. `edit` sees the file as it is now, under the exclusive
 /// lock, so the explorer and the session worker cannot drop each other's change. The file is saved
-/// when `edit` reports a change. Without a lock (an unwritable state directory) the edit still runs,
-/// as it did before the lock existed, and the save reports any error. A state file that cannot be read
-/// fails the update before `edit` runs, and the file is left as it is.
+/// when `edit` reports a change. A missing lock or an unreadable state file fails the update before
+/// `edit` runs, and the file is left as it is: two writers must never race on this file.
 pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> (bool, T)) -> io::Result<T> {
-    let _lock = open_lock(path);
+    let _lock = open_lock(path)
+        .ok_or_else(|| io::Error::other("cannot lock remembered filesystem state"))?;
     let mut memory = Memory {
         known: read_known(path)?,
         seen_mounted: BTreeSet::new(),
@@ -147,6 +148,124 @@ pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> (bool, T)) -> io
         save(path, &memory.known)?;
     }
     Ok(value)
+}
+
+/// Session-scoped suppression list, protected by the same lock as the remembered list.
+fn suppression_path(path: &Path) -> PathBuf {
+    path.with_extension("suppressed")
+}
+
+/// Login-session identity: the kernel boot id plus the login session id, falling back to the
+/// session supervisor pid when `XDG_SESSION_ID` is absent. A new login changes this token even
+/// without a reboot; a window-manager restart inside one login keeps it.
+fn current_session_token() -> String {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "unknown-boot".to_owned());
+    let session = ["XDG_SESSION_ID", "FLAMEWM_SESSION_SUPERVISOR_PID"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key).ok().and_then(|value| {
+                let value = value.trim();
+                (!value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+                .then(|| value.to_owned())
+            })
+        })
+        .unwrap_or_else(|| "unknown-session".to_owned());
+    format!("{boot}:{session}")
+}
+
+/// Parses a suppression file for `token`. A missing or other-session file has no active entries.
+fn parse_suppressed(text: &str, token: &str) -> Vec<String> {
+    let expected = format!("v1 {token}");
+    let mut lines = text.lines().map(str::trim);
+    if lines.next() != Some(expected.as_str()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if valid_uuid(line) && !out.iter().any(|known| known == line) {
+            out.push(line.to_owned());
+        }
+    }
+    out
+}
+
+/// Reads the active suppression entries for `token`; a missing file is empty.
+fn read_suppressed(path: &Path, token: &str) -> io::Result<Vec<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(parse_suppressed(&String::from_utf8_lossy(&bytes), token)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes suppression entries tagged with `token`, atomically.
+fn write_suppressed(path: &Path, token: &str, entries: &[String]) -> io::Result<()> {
+    let mut text = format!("v1 {token}\n");
+    for uuid in entries.iter().filter(|uuid| valid_uuid(uuid)) {
+        text.push_str(uuid);
+        text.push('\n');
+    }
+    write_atomic(path, &text)
+}
+
+/// Edits the active suppression list. The caller holds the state lock.
+fn update_suppressed_locked(
+    path: &Path,
+    token: &str,
+    edit: impl FnOnce(&mut Vec<String>) -> bool,
+) -> io::Result<()> {
+    let suppression = suppression_path(path);
+    let mut entries = read_suppressed(&suppression, token)?;
+    if edit(&mut entries) {
+        write_suppressed(&suppression, token, &entries)?;
+    }
+    Ok(())
+}
+
+/// Sets or clears one suppression entry for `token`, under the state lock.
+fn suppress_at(path: &Path, token: &str, uuid: &str, suppressed: bool) -> io::Result<()> {
+    if !valid_uuid(uuid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid filesystem UUID",
+        ));
+    }
+    let _lock = open_lock(path)
+        .ok_or_else(|| io::Error::other("cannot lock remembered filesystem state"))?;
+    update_suppressed_locked(path, token, |entries| {
+        let present = entries.iter().any(|entry| entry == uuid);
+        if present == suppressed {
+            return false;
+        }
+        entries.retain(|entry| entry != uuid);
+        if suppressed {
+            entries.push(uuid.to_owned());
+        }
+        true
+    })
+}
+
+/// Drops suppression entries whose device vanished, so a replugged drive automounts again.
+/// The caller holds the state lock.
+fn prune_suppressed_locked(state: &Path, token: &str, devices: &[Device]) -> io::Result<()> {
+    update_suppressed_locked(state, token, |entries| {
+        let before = entries.len();
+        entries.retain(|uuid| devices.iter().any(|device| &device.uuid == uuid));
+        entries.len() != before
+    })
+}
+
+/// Set or clear explicit user intent before operating on a filesystem. Suppression lasts for
+/// the current login session, or until the device disappears and is replugged.
+pub fn suppress(uuid: &str, suppressed: bool) -> io::Result<()> {
+    suppress_at(&state_path(), &current_session_token(), uuid, suppressed)
 }
 
 impl Memory {
@@ -169,42 +288,34 @@ impl Memory {
     /// Applies a pass result to the remembered list and records what is mounted now.
     pub fn apply(&mut self, plan: &Plan, devices: &[Device]) -> bool {
         let mut changed = false;
-        for uuid in &plan.forget {
-            changed |= self.forget(uuid);
-        }
         for uuid in &plan.remember {
             changed |= self.remember(uuid);
         }
-        self.seen_mounted = devices
-            .iter()
-            .filter(|d| d.removable && d.mounted)
-            .map(|d| d.uuid.clone())
-            .collect();
+        // Retain a mounted observation until the device disappears. An unmount while
+        // present suppresses subsequent automatic mounts, without forgetting the UUID.
+        self.seen_mounted
+            .retain(|uuid| devices.iter().any(|device| &device.uuid == uuid));
+        self.seen_mounted
+            .extend(devices.iter().filter(|d| d.mounted).map(|d| d.uuid.clone()));
         changed
     }
 }
 
-/// Decides the mounts, remembers and forgets for one pass. Pure: no udisks, no filesystem access.
+/// Decides the mounts and remembers for one pass. Pure: no udisks, no filesystem access.
 #[must_use]
 pub fn plan(memory: &Memory, devices: &[Device]) -> Plan {
     let mut plan = Plan::default();
-    for device in devices
-        .iter()
-        .filter(|d| d.removable && valid_uuid(&d.uuid))
-    {
+    for device in devices.iter().filter(|d| valid_uuid(&d.uuid)) {
         let known = memory.known.contains(&device.uuid);
         if device.mounted {
-            if !known && !plan.remember.contains(&device.uuid) {
+            if device.removable && !known && !plan.remember.contains(&device.uuid) {
                 plan.remember.push(device.uuid.clone());
             }
-        } else if known {
-            if memory.seen_mounted.contains(&device.uuid) {
-                if !plan.forget.contains(&device.uuid) {
-                    plan.forget.push(device.uuid.clone());
-                }
-            } else if !plan.mount.contains(&device.block) {
-                plan.mount.push(device.block.clone());
-            }
+        } else if known
+            && !memory.seen_mounted.contains(&device.uuid)
+            && !plan.mount.contains(&device.block)
+        {
+            plan.mount.push(device.block.clone());
         }
     }
     plan
@@ -486,25 +597,27 @@ pub struct Session {
 }
 
 /// One remount pass. Under the state lock it reads the mount table, reloads the file (the explorer may
-/// have forgotten or remembered a UUID since the last pass), applies the plan and saves when it changed.
-/// Then it asks udisks2 to mount what the plan lists, skipping UUIDs still inside their failure backoff.
+/// have changed the remembered list since the last pass), applies the plan and saves when it changed.
+/// Then it asks udisks2 to mount what the plan lists, skipping UUIDs still inside their failure backoff
+/// or suppressed by a manual unmount.
 /// Blocks on udisks2, so it runs on a background thread only.
 pub fn remount_pass(state: &Mutex<Session>) {
     // A poisoned lock only means another pass panicked; the session holds plain maps and sets, so keep serving.
     let mut session = state.lock().unwrap_or_else(PoisonError::into_inner);
     let path = state_path();
+    let token = current_session_token();
     let now = Instant::now();
     let mut devices = Vec::new();
     let mut settled = Plan::default();
     let saved = {
         let session = &mut *session;
-        // The mount table is read under the file lock: an explorer unmount records its forget under the same
+        // The mount table is read under the file lock: Explorer records mount intent under the same
         // lock, so a plan can never judge a device by a table that predates that record.
         update(&path, |disk| {
             let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
                 Ok(text) => text,
                 Err(error) => {
-                    // Without the mount table every mounted drive would read as unmounted and be forgotten.
+                    // Without the mount table every mounted drive would read as unmounted and be remounted.
                     eprintln!("removable-mounts: mount table unreadable, pass skipped: {error}");
                     return (false, ());
                 }
@@ -517,6 +630,10 @@ pub fn remount_pass(state: &Mutex<Session>) {
             // Pruned only once the devices are read: an empty list would drop every failed
             // mount's backoff, so each would be retried at the next device event.
             session.retries.retain_present(&devices);
+            // A suppression ends when the device disappears, so its replug mounts it again.
+            if let Err(error) = prune_suppressed_locked(&path, &token, &devices) {
+                eprintln!("removable-mounts: pruning suppression state failed: {error}");
+            }
             disk.seen_mounted.clone_from(&session.memory.seen_mounted);
             settled = plan(disk, &devices);
             let changed = disk.apply(&settled, &devices);
@@ -531,10 +648,22 @@ pub fn remount_pass(state: &Mutex<Session>) {
             path.display()
         );
     }
+    let enabled = flamewm_platform::settings::load_settings(
+        &flamewm_api::paths::settings_path().0,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .settings
+    .automount;
     let due: Vec<(String, String)> = settled
         .mount
         .iter()
         .filter_map(|block| {
+            if !enabled {
+                return None;
+            }
             let uuid = devices.iter().find(|d| &d.block == block)?.uuid.clone();
             session
                 .retries
@@ -546,7 +675,22 @@ pub fn remount_pass(state: &Mutex<Session>) {
     // release the lock first and let a device event queue behind a flush instead of behind all mounts.
     drop(session);
     for (uuid, block) in due {
+        // Serialize the final intent check and the mount with Explorer's explicit unmount.
+        // If the state cannot be read or locked, fail closed rather than undoing that intent.
+        let Some(_lock) = open_lock(&path) else {
+            eprintln!("removable-mounts: cannot lock state; skipping automatic mount");
+            continue;
+        };
+        match read_suppressed(&suppression_path(&path), &token) {
+            Ok(suppressed) if !suppressed.contains(&uuid) => {}
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("removable-mounts: cannot read suppression state: {error}");
+                continue;
+            }
+        }
         let result = udisks_action("mount", &format!("/dev/{block}"));
+        drop(_lock);
         let mut session = state.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(_) => session.retries.clear(&uuid),
@@ -626,6 +770,13 @@ mod tests {
         }
     }
 
+    fn temp_state(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-removable-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("removable-mounts")
+    }
+
     #[test]
     fn known_unmounted_device_is_mounted_again() {
         let plan = plan(
@@ -636,7 +787,6 @@ mod tests {
             plan,
             Plan {
                 remember: vec![],
-                forget: vec![],
                 mount: vec!["sdb1".into()]
             }
         );
@@ -650,13 +800,26 @@ mod tests {
     }
 
     #[test]
-    fn unmount_while_present_is_respected_and_forgotten() {
-        let plan = plan(
-            &memory(&["abc"], &["abc"]),
-            &[device("abc", "sdb1", true, false)],
-        );
-        assert_eq!(plan.forget, vec!["abc".to_owned()]);
-        assert_eq!(plan.mount.len(), 0);
+    fn unmount_while_present_is_not_remounted_and_uuid_stays_remembered() {
+        let devices = [device("abc", "sdb1", true, false)];
+        let mut state = memory(&["abc"], &["abc"]);
+        let plan = plan(&state, &devices);
+        assert_eq!(plan, Plan::default());
+        assert!(!state.apply(&plan, &devices));
+        assert_eq!(state.known, vec!["abc".to_owned()]);
+        assert!(state.seen_mounted.contains("abc"));
+    }
+
+    #[test]
+    fn replugged_unmounted_device_is_mounted_again() {
+        let mut state = memory(&["abc"], &["abc"]);
+        let present = [device("abc", "sdb1", true, false)];
+        let plan = plan(&state, &present);
+        assert_eq!(plan, Plan::default());
+        state.apply(&plan, &[]);
+        assert!(state.seen_mounted.is_empty());
+        let plan = plan(&state, &present);
+        assert_eq!(plan.mount, vec!["sdb1".to_owned()]);
     }
 
     #[test]
@@ -665,16 +828,86 @@ mod tests {
             device("new", "sdc1", true, false),
             device("int", "nvme0n1p6", false, false),
         ];
-        let plan = plan(&memory(&["int"], &[]), &devices);
+        let plan = plan(&memory(&[], &[]), &devices);
         assert_eq!(plan, Plan::default());
     }
 
     #[test]
-    fn explicit_eject_forgets_so_reinsertion_does_not_mount() {
-        let mut state = memory(&["abc"], &["abc"]);
-        assert!(state.forget("abc"));
-        let plan = plan(&state, &[device("abc", "sdb1", true, false)]);
-        assert_eq!(plan, Plan::default());
+    fn a_known_uuid_mounts_even_when_sysfs_does_not_mark_the_disk_removable() {
+        // Some USB SSDs report removable=0; once the user has mounted one it is remembered.
+        let plan = plan(
+            &memory(&["usb-ssd"], &[]),
+            &[device("usb-ssd", "sdb1", false, false)],
+        );
+        assert_eq!(plan.mount, vec!["sdb1".to_owned()]);
+    }
+
+    #[test]
+    fn suppression_is_scoped_to_the_login_session() {
+        let path = temp_state("suppressed-session");
+        suppress_at(&path, "boot:one", "abc", true).expect("suppress first session");
+        assert_eq!(
+            read_suppressed(&suppression_path(&path), "boot:one").expect("read"),
+            vec!["abc".to_owned()]
+        );
+        assert!(
+            read_suppressed(&suppression_path(&path), "boot:two")
+                .expect("read")
+                .is_empty(),
+            "a new login must not inherit the previous session's suppression"
+        );
+        suppress_at(&path, "boot:two", "def", true).expect("suppress second session");
+        assert_eq!(
+            read_suppressed(&suppression_path(&path), "boot:two").expect("read"),
+            vec!["def".to_owned()]
+        );
+        assert!(
+            read_suppressed(&suppression_path(&path), "boot:one")
+                .expect("read")
+                .is_empty(),
+            "writing a new session replaces the stale session entries"
+        );
+        suppress_at(&path, "boot:two", "def", false).expect("clear second session");
+        assert!(
+            read_suppressed(&suppression_path(&path), "boot:two")
+                .expect("read")
+                .is_empty()
+        );
+        let _ = fs::remove_dir_all(path.parent().expect("state dir"));
+    }
+
+    #[test]
+    fn suppression_ends_when_the_device_disappears_so_replug_mounts_again() {
+        let path = temp_state("suppressed-replug");
+        let token = "boot:session";
+        suppress_at(&path, token, "abc", true).expect("suppress");
+        let present = [device("abc", "sdb1", true, false)];
+        prune_suppressed_locked(&path, token, &present).expect("prune present");
+        assert_eq!(
+            read_suppressed(&suppression_path(&path), token).expect("read"),
+            vec!["abc".to_owned()],
+            "the device is still present, so the unmount stays suppressed"
+        );
+        prune_suppressed_locked(&path, token, &[]).expect("prune absent");
+        assert!(
+            read_suppressed(&suppression_path(&path), token)
+                .expect("read")
+                .is_empty(),
+            "unplugging clears the suppression, so the replug is mounted"
+        );
+        let _ = fs::remove_dir_all(path.parent().expect("state dir"));
+    }
+
+    #[test]
+    fn suppression_parser_keeps_only_valid_entries_for_its_session() {
+        let text = "v1 boot:session\nabc\nbad uuid\nabc\ndef\n";
+        assert_eq!(
+            parse_suppressed(text, "boot:session"),
+            vec!["abc".to_owned(), "def".to_owned()]
+        );
+        assert!(parse_suppressed(text, "boot:other").is_empty());
+        assert!(parse_suppressed("abc\n", "boot:session").is_empty());
+        assert!(parse_suppressed("", "boot:session").is_empty());
     }
 
     #[test]

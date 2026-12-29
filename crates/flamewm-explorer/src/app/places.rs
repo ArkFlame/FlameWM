@@ -79,11 +79,16 @@ impl ExplorerApp {
         self.spawn_background(move || {
             // Read the UUID while the device is still present: an eject removes its by-uuid link.
             let uuid = bookmarks::uuid_of(&device);
-            // A user unmount or eject is an explicit choice: no automatic remount until the user mounts it again.
-            if let Some(uuid) = uuid.as_deref()
-                && verb != "mount"
+            // A user unmount or eject is an explicit choice: no automatic remount until the device
+            // is replugged or the next login.
+            if verb != "mount"
+                && let Some(uuid) = uuid.as_deref()
+                && let Err(error) =
+                    flamewm_integrations_linux::removable_mounts::suppress(uuid, true)
             {
-                bookmarks::set_remembered(uuid, false);
+                return WorkerResult::DeviceDone(Err(format!(
+                    "Could not record unmount intent for {label}: {error}"
+                )));
             }
             // Writes must reach the drive before it is unmounted or powered off: a failed flush refuses the action.
             let flushed = if verb == "mount" {
@@ -96,16 +101,18 @@ impl ExplorerApp {
                 Ok(()) if verb == "eject" => bookmarks::eject_device_confirmed(&device),
                 Ok(()) => bookmarks::udisks_action(verb, &device),
             };
-            // Settle the record after the action too: a remount pass that read the mount table while the
-            // unmount was running may have remembered the drive again. A refused unmount or eject leaves the
-            // filesystem mounted, so the drive stays remembered and comes back on the next replug.
             if let Some(uuid) = uuid.as_deref() {
-                let still_mounted =
-                    done.is_err() && verb != "mount" && bookmarks::filesystem_mounted(&device);
-                if let Some(remember) =
-                    bookmarks::remembered_after_action(verb, done.is_ok(), still_mounted)
+                let mounted = verb == "mount" && done.is_ok();
+                let refused_while_mounted =
+                    verb != "mount" && done.is_err() && bookmarks::filesystem_mounted(&device);
+                if mounted {
+                    bookmarks::set_remembered(uuid, true);
+                }
+                if (mounted || refused_while_mounted)
+                    && let Err(error) =
+                        flamewm_integrations_linux::removable_mounts::suppress(uuid, false)
                 {
-                    bookmarks::set_remembered(uuid, remember);
+                    eprintln!("removable-mounts: clearing suppression failed: {error}");
                 }
             }
             WorkerResult::DeviceDone(match done {

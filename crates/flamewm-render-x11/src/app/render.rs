@@ -300,7 +300,8 @@ impl X11App {
                 .and_then(|cached| cached.interaction.active),
             self.interaction.active,
         );
-        let force_full = std::mem::take(&mut self.region_force_full) || gesture_ended;
+        let explicit_force_full = std::mem::take(&mut self.region_force_full);
+        let mut force_full = explicit_force_full || gesture_ended;
         // The Expose fast-path latch (`region_base_valid`) is consumed here and rewritten at finish,
         // exactly as before. Planning reads its own latch, which stays valid across Region frames.
         // A Skip frame presents nothing, so it must carry this value back unchanged instead of
@@ -381,6 +382,27 @@ impl X11App {
                 spans.clear();
             }
             let previous = self.cached_paint.take();
+            // A release normally scrubs incremental paints. If the last presented frame was
+            // Full, there is nothing to scrub, and an input-only release with identical commands
+            // cannot change its pixels. Keep the scrub for any uncertain or changed scene.
+            if gesture_ended
+                && !explicit_force_full
+                && expose_base_valid
+                && interaction_only
+                && previous.as_ref().is_some_and(|old| {
+                    matches!(
+                        super::damage_plan::diff_commands_at(
+                            &old.commands,
+                            &fresh,
+                            (self.width, self.height),
+                            scale,
+                        ),
+                        CommandDiff::Identical
+                    )
+                })
+            {
+                force_full = false;
+            }
             let mut span_diff = previous.as_ref().and_then(|old| {
                 if !interaction_only
                     || old.scroll_fingerprint != scroll_fp

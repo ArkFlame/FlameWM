@@ -368,6 +368,13 @@ impl X11App {
                 }
                 continue;
             }
+            if unsafe { crate::app::cursor::sync_cursor_resource_event(self.display, &event) } {
+                if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
+                    return Ok(());
+                }
+                continue;
+            }
             // The compositor republished the device scale on the root (or removed it): re-read it and
             // re-lay out. Handled before the window filter, which would put the root event back.
             if self.follow_device_scale

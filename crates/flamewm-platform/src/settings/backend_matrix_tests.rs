@@ -26,10 +26,16 @@ const ACTION_KEYS: &[&str] = &[
 ];
 
 /// Rows with no Wayland-session consumer, each with the reason it is not served.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "windowCloseAnimation",
-    "X11 only: flamewm-wm-x11 animation.rs. The Wayland close transition is not implemented (settings units 2-4).",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "windowCloseAnimation",
+        "X11 only: flamewm-wm-x11 animation.rs. The Wayland close transition is not implemented (settings units 2-4).",
+    ),
+    (
+        "automount",
+        "X11 only: the removable mount worker starts in flamewm-wm-x11's LinuxIntegrationRuntime; the Wayland runtime does not start it.",
+    ),
+];
 
 const MATRIX: &[(&str, &str, &str)] = &[
     ("accent", "WXSLD", "flamewm-wm-wayland/snap_preview.rs"),
@@ -42,6 +48,11 @@ const MATRIX: &[(&str, &str, &str)] = &[
         "appearanceStyle",
         "S",
         "flamewm-shell/settings_projection/surfaces.rs",
+    ),
+    (
+        "automount",
+        "X",
+        "flamewm-integrations-linux/removable_mounts.rs",
     ),
     ("avatarImage", "L", "flamewm-lock/settings.rs"),
     (

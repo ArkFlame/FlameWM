@@ -10,6 +10,10 @@
 //!   `FLAMEWM_WHEEL_EXTENT=WxH` space, default `1280x800`), then sends one vertical wheel notch
 //!   (`FLAMEWM_WHEEL_VALUE`, default 15) followed by a frame. It prints `scrolled x y value`.
 //!
+//! Set `FLAMEWM_WHEEL_PROTOCOL=1` on the window to log pointer frame boundaries, axis
+//! metadata and timestamps as well. `FLAMEWM_WHEEL_SEAT_VERSION` selects the maximum seat
+//! version (default 5); use 8 or newer to observe `axis_value120` instead of `axis_discrete`.
+//!
 //! Output is one line per event, so a run is checked with text matching.
 
 use std::fs::OpenOptions;
@@ -77,7 +81,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
-                "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
+                "wl_seat" => {
+                    let max_version = env_or::<u32>("FLAMEWM_WHEEL_SEAT_VERSION", 5).clamp(1, 9);
+                    state.seat = Some(registry.bind(name, version.min(max_version), qh, ()));
+                }
                 "zwlr_virtual_pointer_manager_v1" => {
                     state.vp_manager = Some(registry.bind(name, 1, qh, ()));
                 }
@@ -115,12 +122,34 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let protocol = std::env::var_os("FLAMEWM_WHEEL_PROTOCOL").is_some();
         match event {
             wl_pointer::Event::Enter { .. } => println!("enter {}", state.name),
             wl_pointer::Event::Leave { .. } => println!("leave {}", state.name),
-            wl_pointer::Event::Motion { .. } => println!("motion {}", state.name),
-            wl_pointer::Event::Axis { axis, value, .. } => {
+            wl_pointer::Event::Motion { time, .. } => {
+                println!("motion {}", state.name);
+                if protocol {
+                    println!("motion_time {} {time}", state.name);
+                }
+            }
+            wl_pointer::Event::Axis { time, axis, value } => {
                 println!("axis {} {axis:?} {value:.2}", state.name);
+                if protocol {
+                    println!("axis_time {} {time}", state.name);
+                }
+            }
+            wl_pointer::Event::Frame if protocol => println!("frame {}", state.name),
+            wl_pointer::Event::AxisSource { axis_source } if protocol => {
+                println!("axis_source {} {axis_source:?}", state.name);
+            }
+            wl_pointer::Event::AxisStop { time, axis } if protocol => {
+                println!("axis_stop {} {time} {axis:?}", state.name);
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } if protocol => {
+                println!("axis_discrete {} {axis:?} {discrete}", state.name);
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } if protocol => {
+                println!("axis_value120 {} {axis:?} {value120}", state.name);
             }
             _ => {}
         }

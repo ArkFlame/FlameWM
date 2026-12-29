@@ -1,6 +1,14 @@
 use super::menu_popup::with_popup_document;
 use super::*;
 
+// Opt-in wall-clock timings for the selection handler only; rendering runs separately.
+fn selection_trace_start() -> Option<Instant> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENABLED
+        .get_or_init(|| std::env::var_os("FLAMEWM_SELECTION_TRACE").is_some())
+        .then(Instant::now)
+}
+
 /// False for actions that carry no pointer position: `keyboard.*` events, and keyboard focus
 /// activations, which ui-x11 `keyboard_focus.rs` emits with x = y = 0. A real pointer event at
 /// exactly (0, 0) is skipped as well; the next motion event restores the tracked output.
@@ -282,6 +290,8 @@ pub(crate) fn handle_surface(
     }
     match action.phase {
         UiActionPhase::Press => {
+            let selection_trace = selection_trace_start();
+            let selected_before = state.selection.selected().len();
             // Dismiss both the presentation and its semantic owner. Otherwise
             // a later document re-projection can resurrect an invisible menu.
             state.menu = None;
@@ -310,6 +320,14 @@ pub(crate) fn handle_surface(
             state.marquee.note_press();
             set_selection_overlay(document, state, None)?;
             sync_selection_visuals(document, state)?;
+            if let Some(started) = selection_trace {
+                eprintln!(
+                    "FLAMEWM_SELECTION stage=press wall_us={} selected_before={} selected_after={}",
+                    started.elapsed().as_micros(),
+                    selected_before,
+                    state.selection.selected().len()
+                );
+            }
         }
         UiActionPhase::Motion => {
             if state.selection_start.is_some() {
@@ -796,6 +814,8 @@ pub(crate) fn apply_pending_rubber(
         rubber_scan_hit();
         return Ok(());
     };
+    let trace = selection_trace_start();
+    let selected_before = state.selection.selected().len();
     let rect = normalized_selection_rect(start, point, rubber_bounds(state));
     // Equal-rect no-op lives in `apply_rubber_hits`, so release and motion share one guard.
     apply_rubber_hits(document, state, rect)?;
@@ -806,7 +826,16 @@ pub(crate) fn apply_pending_rubber(
     if visible {
         selection_visible_counter().increment();
     }
-    set_selection_overlay(document, state, visible.then_some(rect))
+    set_selection_overlay(document, state, visible.then_some(rect))?;
+    if let Some(started) = trace {
+        eprintln!(
+            "FLAMEWM_SELECTION stage=motion_apply wall_us={} selected_before={} selected_after={}",
+            started.elapsed().as_micros(),
+            selected_before,
+            state.selection.selected().len()
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn pointer_point(action: &UiActionEvent, bounds: Rect) -> Point {

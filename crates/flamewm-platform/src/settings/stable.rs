@@ -157,6 +157,7 @@ stable_settings! {
     (false, taskbar, "taskbarShowWorkspaces", taskbar_show_workspaces),
     (false, taskbar, "workspaceOsd", workspace_osd),
     (false, taskbar, "workspaceWrap", workspace_wrap),
+    (false, desktop, "automount", automount),
     (false, taskbar, "taskbarShowDesktopButton", taskbar_show_desktop_button),
     (false, taskbar, "showAllProgramsByDefault", show_all_programs_by_default),
     (false, taskbar, "start.showAllProgramsButton", start_show_all_programs_button),

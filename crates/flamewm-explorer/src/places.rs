@@ -805,9 +805,9 @@ pub fn uuid_of(device: &str) -> Option<String> {
         .find_map(|(uuid, name)| (name == block).then_some(uuid))
 }
 
-/// Records a user mount (`remember`) or unmount/eject (`!remember`) of the filesystem `uuid` in the
-/// remembered list. Reads the state file fresh: the session's remount worker saves the same file, under
-/// the same lock. A failed update is reported on stderr, since the device action has already run.
+/// Records (`remember`) or forgets (`!remember`) the filesystem `uuid` in the remembered list.
+/// Reads the state file fresh: the session's remount worker saves the same file, under the same
+/// lock. A failed update is reported on stderr, since the device action has already run.
 pub fn set_remembered(uuid: &str, remember: bool) {
     let result = removable_mounts::update(&removable_mounts::state_path(), |known| {
         let changed = if remember {
@@ -819,20 +819,6 @@ pub fn set_remembered(uuid: &str, remember: bool) {
     });
     if let Err(error) = result {
         eprintln!("removable-mounts: updating the remembered drives failed: {error}");
-    }
-}
-
-/// Whether the remembered list should hold a UUID after one user mount, unmount or eject. A mount is
-/// remembered. A successful unmount or eject forgets it, so the remount pass does not mount it back. A refused
-/// unmount or eject keeps it remembered while the filesystem is still mounted, as it was before the action, so
-/// the next replug mounts it again. `None` leaves the list alone (a refused mount changes nothing).
-#[must_use]
-pub fn remembered_after_action(verb: &str, succeeded: bool, still_mounted: bool) -> Option<bool> {
-    match (verb, succeeded) {
-        ("mount", true) => Some(true),
-        ("mount", false) => None,
-        (_, true) => Some(false),
-        (_, false) => Some(still_mounted),
     }
 }
 

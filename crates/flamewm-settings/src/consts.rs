@@ -74,6 +74,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "cursor-custom-on",
     "lock-background-custom-on",
     "lock-clock-custom-on",
+    "automount-on",
     "screensaver-enabled-on",
     "windows-custom-on",
     "panel-custom-on",
@@ -201,6 +202,7 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "lock-clock-custom-off",
         false,
     ),
+    ("automount", "automount-on", "automount-off", true),
     (
         "screensaverEnabled",
         "screensaver-enabled-on",

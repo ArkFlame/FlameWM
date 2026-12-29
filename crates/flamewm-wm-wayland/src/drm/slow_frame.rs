@@ -81,6 +81,8 @@ struct Window {
     slow_frames: u64,
     slow_dispatch: u64,
     missed_vblank: u64,
+    /// Accepted flips that arrived over 1.5 vblanks after the previous one with none skipped.
+    late_flips: u64,
     deferred: u64,
     /// Componentwise worst stage times over the slow frames.
     worst_stages: Frame,
@@ -238,7 +240,7 @@ impl Window {
     }
 
     fn any_slow(&self) -> bool {
-        self.slow_frames + self.slow_dispatch + self.missed_vblank > 0
+        self.slow_frames + self.slow_dispatch + self.missed_vblank + self.late_flips > 0
     }
 }
 
@@ -267,8 +269,8 @@ fn window_end(live: &mut Live, now: Instant) {
     };
     flamewm_api::diag_eprintln!(
         "flamewm-wayland: slow-frame window_s={} budget_us={} frames={} slow_frames={} \
-         slow_dispatch={} missed_vblank={} deferred={} worst_total_us={} worst_outputs={:#x} \
-         worst_prep_us={} worst_render_us={} worst_fence_us={} worst_submit_us={} \
+         slow_dispatch={} missed_vblank={} late_flips={} deferred={} worst_total_us={} \
+         worst_outputs={:#x} worst_prep_us={} worst_render_us={} worst_fence_us={} worst_submit_us={} \
          worst_input_age_us={} worst_dispatch={}:{} worst_refusal={} refusals={}",
         WINDOW.as_secs(),
         micros(live.budget),
@@ -276,6 +278,7 @@ fn window_end(live: &mut Live, now: Instant) {
         window.slow_frames,
         window.slow_dispatch,
         window.missed_vblank,
+        window.late_flips,
         window.deferred,
         micros(window.worst_frame.total),
         window.worst_frame.outputs,
@@ -399,6 +402,19 @@ pub(crate) fn note_missed_vblank() {
     with(|live| {
         live.window.start(now);
         live.window.missed_vblank += 1;
+    });
+}
+
+/// An accepted fixed-refresh flip arrived over 1.5 nominal periods after the previous flip despite
+/// consecutive sequence numbers. This flags unusual timestamp cadence, not proof of a dropped frame.
+pub(crate) fn note_late_flip() {
+    if mode() == Mode::Off {
+        return;
+    }
+    let now = Instant::now();
+    with(|live| {
+        live.window.start(now);
+        live.window.late_flips += 1;
     });
 }
 

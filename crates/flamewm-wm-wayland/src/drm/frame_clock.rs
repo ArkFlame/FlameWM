@@ -97,6 +97,9 @@ pub(crate) struct FrameClock {
     anchor: Option<Flip>,
     missed: u64,
     resyncs: u64,
+    /// Fixed-mode flips whose gap from the previous flip exceeded 1.5 vblanks with no vblank skipped:
+    /// the flip itself came late. Lifetime count, like `resyncs`.
+    late: u64,
     /// Presentation target of the frame planned for the next paint. A late wake reschedules its render
     /// start against this target instead of planning a new vblank. Cleared on submit, cancel and mode change.
     held_target_ns: Option<u64>,
@@ -109,6 +112,7 @@ impl FrameClock {
             anchor: None,
             missed: 0,
             resyncs: 0,
+            late: 0,
             held_target_ns: None,
         }
     }
@@ -127,6 +131,12 @@ impl FrameClock {
     /// quarter vblank (panel clock drift, timestamp jump). Lifetime count, kept across mode changes.
     pub(crate) fn drift_resyncs(&self) -> u64 {
         self.resyncs
+    }
+
+    /// Fixed-mode flips that arrived more than 1.5 vblanks after the previous flip with none skipped
+    /// (see `FrameClock::late`). Lifetime count.
+    pub(crate) fn late_flips(&self) -> u64 {
+        self.late
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -170,6 +180,10 @@ impl FrameClock {
             let drift = ts_ns.abs_diff(predicted);
             if drift > step / DRIFT_RESYNC_DIVISOR {
                 self.resyncs += 1;
+            }
+            // Same rule as `frame_timing::classify`: a gap over 1.5 periods with no skipped vblank.
+            if ts_ns.saturating_sub(prev.ts_ns).saturating_mul(2) > step.saturating_mul(3) {
+                self.late += 1;
             }
         }
         self.anchor = Some(Flip { seq, ts_ns });

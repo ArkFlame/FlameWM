@@ -39,7 +39,7 @@ mod clip;
 // Region planner and counters; the live redraw path adopts them once region clipping is enabled.
 mod backbuffer_pool;
 mod color;
-mod cursor;
+pub(crate) mod cursor;
 mod cursor_theme;
 mod damage_plan;
 mod events;
@@ -648,9 +648,13 @@ impl X11App {
         }
         let xcursor = {
             let theme = std::env::var("XCURSOR_THEME").ok();
-            let size = std::env::var("XCURSOR_SIZE")
-                .ok()
-                .and_then(|value| value.parse::<std::os::raw::c_int>().ok());
+            let size = unsafe { cursor::resource_cursor_size(display) }
+                .and_then(|size| std::os::raw::c_int::try_from(size).ok())
+                .or_else(|| {
+                    std::env::var("XCURSOR_SIZE")
+                        .ok()
+                        .and_then(|value| value.parse::<std::os::raw::c_int>().ok())
+                });
             let backend = unsafe { XcursorBackend::with_theme(display, theme.as_deref(), size) };
             let uses_xcursor = backend.uses_xcursor();
             let session = NativeCursorSession::wrap(backend);
@@ -677,6 +681,9 @@ impl X11App {
                 theme,
             )
         };
+        // Define the themed default immediately; otherwise an idle desktop keeps the
+        // initial core-font cursor until its first pointer-kind change.
+        xcursor.borrow_mut().define(CursorKind::Default);
         let presentation = if initially_visible {
             PresentationState::Projected
         } else {

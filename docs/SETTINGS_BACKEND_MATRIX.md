@@ -1,6 +1,6 @@
 # Settings backend matrix
 
-The settings UI (`ui/settings.html`) writes 106 setting keys, and three more
+The settings UI (`ui/settings.html`) writes 113 setting keys, and three more
 keys are written by actions (`startAnimation`, `windowOpenAnimation`,
 `windowCloseAnimation`). The source of truth for which backend reads each key is
 `crates/flamewm-platform/src/settings/backend_matrix_tests.rs` (the `MATRIX`
@@ -34,6 +34,7 @@ fails if the list and the table disagree in either direction.
 | Key                      | Backend | Reason |
 |--------------------------|---------|--------|
 | `windowCloseAnimation`   | X11     | Applied by `flamewm-wm-x11` `animation.rs`. The Wayland close transition is not implemented yet (settings units 2-4). |
+| `automount`              | X11     | The removable mount worker starts in `flamewm-wm-x11`'s `LinuxIntegrationRuntime`; the Wayland runtime does not start it. |
 
 ## Tests
 

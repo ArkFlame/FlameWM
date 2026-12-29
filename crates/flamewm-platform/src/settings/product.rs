@@ -205,6 +205,8 @@ pub struct ProductSettings {
     pub switcher_all_workspaces: bool,
     /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges (default on).
     pub workspace_wrap: bool,
+    /// Automatically mount remembered filesystems at login and on hotplug.
+    pub automount: bool,
     /// Encoded weather location (`lat\tlon\tcountry\tname`); empty means unset.
     pub weather_location: String,
     /// `celsius` or `fahrenheit`.
@@ -531,6 +533,7 @@ impl Default for ProductSettings {
             workspace_osd: false,
             switcher_all_workspaces: false,
             workspace_wrap: true,
+            automount: true,
             weather_location: String::new(),
             weather_units: "celsius".to_owned(),
             weather_refresh_minutes: 15,

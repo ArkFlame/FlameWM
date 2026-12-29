@@ -39,6 +39,9 @@ impl SurfaceController {
                 continue;
             }
             if unsafe { event.xany.window } == root {
+                if unsafe { crate::app::cursor::sync_cursor_resource_event(self.display, &event) } {
+                    continue;
+                }
                 // Foreign root children coming and going change what lies under a pseudo-transparency
                 // bar; our own surfaces are excluded by is_foreign_root_child_change.
                 let kind = unsafe { event.type_ };

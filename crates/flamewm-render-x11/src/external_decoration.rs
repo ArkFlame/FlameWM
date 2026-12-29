@@ -616,6 +616,26 @@ thread_local! {
         RefCell::new(CursorThemeRegistry::default());
 }
 
+/// Applies a device-pixel size published by the compositor to all live cursor owners.
+pub(crate) fn apply_cursor_size(size: u32) {
+    CURSOR_THEME_REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let theme = registry
+            .applied
+            .clone()
+            .filter(|theme| !theme.is_empty())
+            .or_else(|| {
+                env::var("XCURSOR_THEME")
+                    .ok()
+                    .filter(|theme| !theme.is_empty())
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        for error in registry.apply(&theme, Some(size)) {
+            eprintln!("flamewm: cursor size reload failed: {error}");
+        }
+    });
+}
+
 /// Applies a session-resolved cursor theme to every registered owner, keeping each
 /// owner's current cursor size. Returns one message per failed owner; empty when
 /// nothing changed or all succeeded.

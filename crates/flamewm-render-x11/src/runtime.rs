@@ -290,11 +290,9 @@ where
                     return Err(error.to_string());
                 }
             };
-        // Root PropertyNotify for the device scale reaches `event_loop` only while this window follows it.
-        let follow_scale = app.follow_device_scale;
-        if follow_scale {
-            crate::device_scale::watch(display);
-        }
+        // All windows follow cursor resource changes, even desktop windows whose
+        // geometry does not follow the device scale.
+        crate::device_scale::watch(display);
         let result = {
             let _batch_end = BatchEndScope::enter(&app);
             app.event_loop_with_reactor(
@@ -312,9 +310,7 @@ where
                 &mut on_press,
             )
         };
-        if follow_scale {
-            crate::device_scale::unwatch(display);
-        }
+        crate::device_scale::unwatch(display);
         let remove_result = reactor.remove(token).map_err(|error| error.to_string());
         drop(portal_parent);
         let deferred_native = app.take_deferred_native_libraries();
