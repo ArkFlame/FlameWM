@@ -415,7 +415,7 @@ if [[ "${1:-}" == --inside ]]; then
             (( my + mh <= py + 1 )) && above=1
             if (( inside == 1 && above == 1 )); then okm=0; why="ok"; else why="menu outside its output or not above the taskbar"; fi
         fi
-        xwd -root -display "$INNER" | convert xwd:- "$OUT/taskbar-menu-$SC-$name.png"
+        xwd -root -display "$INNER" | convert xwd:- "$OUT/taskbar-menu-$SC-$name.png" 2>/dev/null || true # rootless XWayland may refuse root capture
         check "taskbar-menu-$name" "$okm" "$why; pointer=$pointer (asked $aim_x,$aim_y); menu=${menu:-none} ${mw:-0}x${mh:-0}+${mx:-0}+${my:-0} on output x=$ox..$((ox + ow)) y=0..$oh; panel top=$py bottom=$((py + ph)); image $OUT/taskbar-menu-$SC-$name.png"
         # Escape closes the open menu. The key goes to the focused surface, which is the outer window under
         # the pointer. Then reopen it so the outside press below still has an open menu to dismiss.
