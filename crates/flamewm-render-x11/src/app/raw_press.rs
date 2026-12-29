@@ -43,7 +43,7 @@ impl X11App {
 
     /// Records one root RawButtonPress while armed. `event` is a GenericEvent
     /// already checked against the selection's XI opcode by the caller.
-    pub(crate) unsafe fn record_raw_press(&mut self, event: &XEvent, scale: f32) {
+    pub(crate) unsafe fn record_raw_press(&mut self, event: &XEvent) {
         if !self.press_observed {
             return;
         }
@@ -82,9 +82,11 @@ impl X11App {
         if on_screen == 0 {
             return;
         }
+        // Root space is logical px (RawPress contract), like the observer path: X px go through the
+        // device scale, not the document's UI scale (which a desktop document leaves at 1.0).
         self.raw_presses.push(RawPress {
-            x: x as f32 / scale,
-            y: y as f32 / scale,
+            x: crate::device_scale::from_x(x) as f32,
+            y: crate::device_scale::from_x(y) as f32,
             button: raw.detail as u32,
             time_ms: raw.time as u64,
         });

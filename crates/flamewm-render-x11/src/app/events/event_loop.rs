@@ -360,7 +360,7 @@ impl X11App {
                     == self.press_selection.opcode()
                 {
                     // SAFETY: the event is a GenericEvent of the selected XI extension.
-                    unsafe { self.record_raw_press(&event, document.ui_scale()) };
+                    unsafe { self.record_raw_press(&event) };
                 }
                 if self.single_event {
                     self.end_batch_if_drained(document, on_action)?;

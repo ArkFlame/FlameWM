@@ -538,13 +538,28 @@ if [[ "${1:-}" == --inside ]]; then
             (( w > 1 && h > 1 )) || continue
             grep -qxF "$id|$name|$w|$h|$x|$y" <<<"$before" && continue
             menu="$id $name ${w}x${h}+${x}+${y}"
-            mx=$x; my=$y
+            mx=$x; my=$y; mw=$w; mh=$h
         done < <(inner_windows)
         if [[ -n "$menu" ]]; then
             if (( mx == px && my == py )); then
                 check menu-at-pointer 0 "menu $menu at pointer root=$px,$py"
             else
                 check menu-at-pointer 1 "menu $menu, pointer root=$px,$py"
+            fi
+            # Click the second row ("New Folder") of the blank desktop menu and check its effect: a
+            # folder appears on the Desktop. Row 1 centre in logical px is padding 5 + row 31 + 15.5;
+            # the window is X px at the 125% device scale, so the centre is (5 + 31 + 15) * 5 / 4.
+            folders_before="$(find "$HOME/Desktop" -maxdepth 1 -name 'New Folder*' 2>/dev/null | wc -l)"
+            row_x=$(( mx + mw / 2 )); row_y=$(( my + (5 + 31 + 15) * 5 / 4 ))
+            read -r row_ox row_oy <<<"$(aim "$row_x" "$row_y")"
+            "$XINJECT" --display "$D" move "$row_ox" "$row_oy" click 1 >/dev/null
+            settle 1.5
+            folders_after="$(find "$HOME/Desktop" -maxdepth 1 -name 'New Folder*' 2>/dev/null | wc -l)"
+            row_pointer="$("$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p')"
+            if (( folders_after > folders_before )); then
+                check menu-row-click 0 "click on New Folder row (inner $row_x,$row_y, pointer $row_pointer) created $folders_after folder(s)"
+            else
+                check menu-row-click 1 "click on New Folder row (inner $row_x,$row_y, pointer $row_pointer) created no folder (count $folders_before -> $folders_after)"
             fi
         else
             check menu-at-pointer 1 "no new window after right-click; pointer root=$px,$py"
