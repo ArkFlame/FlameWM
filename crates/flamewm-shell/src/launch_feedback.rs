@@ -436,7 +436,9 @@ impl LaunchFeedback {
             self.scale_applied = Some(scale);
         }
         if placement_changed(self.placed, (x, y, side)) {
-            runtime.move_resize(surface, x, y, side, side)?;
+            // `side` and the origin are X px (the raster and XShape are device px); the request is logical.
+            let logical = crate::runtime::x_rect_to_logical((x, y, side, side));
+            runtime.move_resize(surface, logical.0, logical.1, logical.2, logical.3)?;
             self.placed = Some((x, y, side));
         }
         let was_visible = self.visible;

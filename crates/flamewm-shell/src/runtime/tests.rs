@@ -1771,3 +1771,12 @@ fn right_click_opens_the_task_menu_for_pinned_and_running_entries_only_when_list
         "pinned not-running right-click must open the Unpin menu"
     );
 }
+
+#[test]
+fn x_px_panel_rect_converts_to_logical_at_125_percent() {
+    // A 125% X root: the native bar is 55 X px tall at y=1296 and reads as 44 logical px at y=1036.
+    let native = Rect::new(0, 1296, 2400, 55);
+    assert_eq!(panel_logical_rect_at(native, 1250), Rect::new(0, 1036, 1920, 44));
+    // Identity at 100%.
+    assert_eq!(panel_logical_rect_at(native, 1000), native);
+}

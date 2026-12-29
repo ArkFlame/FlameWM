@@ -601,11 +601,11 @@ impl ShellLoop {
                     .get(index)
                     .copied()
                     .filter(|label| label.w > 0.0 && !name.is_empty())
-                    .map(|label| (name, placed, label))
+                    .map(|label| (name, placed, label, state.0.width))
             }
             _ => None,
         };
-        let Some((name, placed, label)) = shown else {
+        let Some((name, placed, label, frame_width)) = shown else {
             if self.dock_stage.label_shown.take().is_some() {
                 if let Some(popup) = self.dock_stage.label {
                     let _ = runtime.hide(popup);
@@ -613,8 +613,13 @@ impl ShellLoop {
             }
             return;
         };
-        let x = placed.0 + label.x.round() as i32;
-        let y = placed.1 + label.y.round() as i32;
+        // `placed` is device px and the label is laid out in logical px: scale the offset and the
+        // popup size to device px, the same ratio the preview and menu use.
+        let scale = placed.2 as f32 / frame_width.max(1.0);
+        let label_w = (dock::LABEL_W * scale).round() as u32;
+        let label_h = (dock::LABEL_H * scale).round() as u32;
+        let x = placed.0 + (label.x * scale).round() as i32;
+        let y = placed.1 + (label.y * scale).round() as i32;
         // Unchanged text and place: the popup already shows it, so skip the per-tick re-map and
         // repaint that made the label flicker over window content. Compare borrowed: pointer
         // motion is the bulk of the event stream and must not allocate a label string per event.
@@ -632,7 +637,7 @@ impl ShellLoop {
             Some(popup) => popup,
             None => match flamewm_shell::runtime::create_dock_label_surface(
                 runtime,
-                (x, y, dock::LABEL_W as u32, dock::LABEL_H as u32),
+                (x, y, label_w, label_h),
             ) {
                 Ok(popup) => {
                     self.dock_stage.label = Some(popup);
@@ -646,14 +651,15 @@ impl ShellLoop {
         };
         // Hidden while it moves and captures: a capture of a mapped label would bake the label itself.
         let _ = runtime.hide(popup);
-        let _ = runtime.move_resize(popup, x, y, dock::LABEL_W as u32, dock::LABEL_H as u32);
+        let logical = flamewm_shell::runtime::x_rect_to_logical((x, y, label_w, label_h));
+        let _ = runtime.move_resize(popup, logical.0, logical.1, logical.2, logical.3);
         let _ = runtime.with_document(popup, |document| {
             document.text("dock-tip-text", name.to_owned())
         });
         Self::apply_label_backdrop(
             runtime,
             popup,
-            (x, y, dock::LABEL_W as u32, dock::LABEL_H as u32),
+            (x, y, label_w, label_h),
         );
         let _ = runtime.show(popup);
         let _ = runtime.redraw(popup);

@@ -180,13 +180,19 @@ impl ShellLoop {
         // The helper lays the popup out at the shared X scale, as the shell lays out its own surfaces.
         let scale_percent =
             crate::runtime::x_px_scale_percent(placement.output.shell_scale_percent);
-        // Retained panel rect: the helper clips slide transit frames against the dock.
+        // Retained panel rect, logical like `work_area` and `anchor`: the helper clips slide
+        // transit frames against the dock. `surface_device_rect` is X px and converts here.
         let dock = self
             .surfaces
             .panel_for_output(&output)
             .and_then(|panel| runtime.surface_device_rect(panel).ok())
             .map(|r| {
-                flamewm_api::Rect::new(r.x as i32, r.y as i32, r.width as i32, r.height as i32)
+                crate::runtime::panel_native_logical_rect(flamewm_api::Rect::new(
+                    r.x as i32,
+                    r.y as i32,
+                    r.width as i32,
+                    r.height as i32,
+                ))
             });
         if kind == QuickControlKind::Weather {
             // Fetch on this open; the feed goes out before OPEN on the same ordered channel.

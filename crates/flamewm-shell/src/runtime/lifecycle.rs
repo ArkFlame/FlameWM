@@ -29,7 +29,11 @@ impl ShellSurfaces {
         let metrics = ShellMetrics::default();
         let primary_panel = create_panel_surface(runtime, &primary_placement)?;
         let output = primary_placement.output.clone();
-        let panel_snapshot = primary_placement.panel.clone();
+        // Placeholder popups are created at the output origin in logical px (`create_surface`).
+        let logical_origin = panel_native_logical_rect(output.geometry);
+        // The status anchors are logical like the popup they place: the panel rect converts too.
+        let mut panel_snapshot = primary_placement.panel.clone();
+        panel_snapshot.geometry = panel_native_logical_rect(panel_snapshot.geometry);
         let start = create_surface(
             runtime,
             START_ARTIFACT,
@@ -54,7 +58,7 @@ impl ShellSurfaces {
             popup_config(
                 "FlameWM task menu",
                 SurfaceRole::DropdownMenu,
-                flamewm_api::Rect::new(output.geometry.x, output.geometry.y, 217, 180),
+                flamewm_api::Rect::new(logical_origin.x, logical_origin.y, 217, 180),
             ),
         )?;
         let media = create_surface(
@@ -81,7 +85,7 @@ impl ShellSurfaces {
             popup_config(
                 "FlameWM launcher",
                 SurfaceRole::PopupMenu,
-                flamewm_api::Rect::new(output.geometry.x, output.geometry.y, 600, 360),
+                flamewm_api::Rect::new(logical_origin.x, logical_origin.y, 600, 360),
             ),
         )?;
         let clipboard = create_surface(
@@ -90,7 +94,7 @@ impl ShellSurfaces {
             popup_config(
                 "FlameWM clipboard history",
                 SurfaceRole::PopupMenu,
-                flamewm_api::Rect::new(output.geometry.x, output.geometry.y, 600, 360),
+                flamewm_api::Rect::new(logical_origin.x, logical_origin.y, 600, 360),
             ),
         )?;
         let polkit = create_surface(
@@ -99,7 +103,7 @@ impl ShellSurfaces {
             popup_config(
                 "FlameWM authentication",
                 SurfaceRole::PopupMenu,
-                flamewm_api::Rect::new(output.geometry.x, output.geometry.y, 420, 260),
+                flamewm_api::Rect::new(logical_origin.x, logical_origin.y, 420, 260),
             ),
         )?;
         let bluetooth = create_surface(
@@ -108,7 +112,7 @@ impl ShellSurfaces {
             popup_config(
                 "FlameWM Bluetooth pairing",
                 SurfaceRole::PopupMenu,
-                flamewm_api::Rect::new(output.geometry.x, output.geometry.y, 420, 260),
+                flamewm_api::Rect::new(logical_origin.x, logical_origin.y, 420, 260),
             ),
         )?;
         let mut panels = vec![PanelSurfaceRecord {

@@ -1,9 +1,11 @@
-//! Notification placement in the same device coordinates as the owning panel.
+//! Notification placement in logical px, the space `SurfaceRuntime` takes. The output and panel
+//! work area are converted from X px first; sizes are CSS px times the document scale over the
+//! device scale, so a toast is its 1x size times the output's UI scale on screen.
 
 use flamewm_api::{PanelEdge, Rect};
 use flamewm_shell_core::popup::work_area_for_panel;
 
-use flamewm_shell::runtime::panel_ui_scale;
+use flamewm_shell::runtime::logical_per_css;
 
 use super::{
     ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH, NOTIFICATION_HEIGHT,
@@ -35,7 +37,7 @@ impl NotificationPlacement {
     /// `TOAST_STACK_LIMIT` rects come back.
     pub(super) fn toast_stack(&self, heights: &[u32]) -> Vec<Rect> {
         let area = self.area;
-        let scale = panel_ui_scale(self.scale_percent);
+        let scale = logical_per_css(self.scale_percent);
         let scaled = |value: u32| (value as f32 * scale).round() as i32;
         let gap = scaled(16);
         let spacing = scaled(TOAST_STACK_GAP);
@@ -132,7 +134,7 @@ pub(super) fn for_output(
             })?,
     };
     place_with_visibility(
-        output.geometry,
+        flamewm_shell::runtime::panel_native_logical_rect(output.geometry),
         panel.map(|panel| {
             (
                 flamewm_shell::runtime::panel_native_logical_rect(panel.geometry),
@@ -185,7 +187,7 @@ fn place_with_visibility(
     if !area.is_valid() {
         return None;
     }
-    let scale = panel_ui_scale(scale_percent);
+    let scale = logical_per_css(scale_percent);
     let scaled = |value: u32| (value as f32 * scale).round() as i32;
     let gap = scaled(16);
     let rect = |width, height| {

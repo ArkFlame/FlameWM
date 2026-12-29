@@ -165,7 +165,8 @@ pub fn target_output(panel: Option<OsdOutput>, outputs: &[OsdOutput]) -> Option<
         .or_else(|| outputs.first().copied())
 }
 
-/// Device-px size of the card at one output scale (rounded per axis, at least one pixel).
+/// Logical size of the card at `scale` logical px per CSS px (rounded per axis, at least one px).
+/// `scale` is what `apply_output_scale` returns.
 #[must_use]
 pub fn device_size(scale: f32) -> (u32, u32) {
     // A zero extent is an X protocol error (BadValue) at `move_resize`, so a scale small enough

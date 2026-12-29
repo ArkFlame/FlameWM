@@ -26,7 +26,8 @@ impl ShellLoop {
         let offset = (model.offset() * extent as f32).round() as i32;
         let moved = dock::slide_rect(placed, frame.edge, offset);
         if self.dock_stage.placed != Some(moved) {
-            let _ = runtime.move_resize(surface, moved.0, moved.1, moved.2, moved.3);
+            let logical = flamewm_shell::runtime::x_rect_to_logical(moved);
+            let _ = runtime.move_resize(surface, logical.0, logical.1, logical.2, logical.3);
             self.dock_stage.placed = Some(moved);
         }
         // Default: each slide tick keys and captures on the rect the dock occupies. Opt-in reuse
@@ -46,13 +47,8 @@ impl ShellLoop {
         }
         let reveal_rect = dock::reveal_rect(placed, output, frame.edge, scale);
         if self.dock_stage.reveal_placed != Some(reveal_rect) {
-            let _ = runtime.move_resize(
-                reveal,
-                reveal_rect.0,
-                reveal_rect.1,
-                reveal_rect.2,
-                reveal_rect.3,
-            );
+            let logical = flamewm_shell::runtime::x_rect_to_logical(reveal_rect);
+            let _ = runtime.move_resize(reveal, logical.0, logical.1, logical.2, logical.3);
             self.dock_stage.reveal_placed = Some(reveal_rect);
             // The reveal strip never gets a projection, so it needs one paint before it can hit-test.
             let _ = runtime.redraw(reveal);

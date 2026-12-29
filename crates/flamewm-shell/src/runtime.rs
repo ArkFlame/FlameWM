@@ -399,11 +399,13 @@ impl PanelPlacementContext {
         panels_revision: u64,
     ) -> Self {
         let device_scale_thousandths = native_device_scale_thousandths();
+        // Work area and Start layout are logical: the output (X px) and panel (X px) both convert.
         let layout_panel = panel_logical_rect_at(panel.geometry, device_scale_thousandths);
-        let work_area = work_area_for_panel(output.geometry, layout_panel, panel.edge);
+        let layout_output = panel_logical_rect_at(output.geometry, device_scale_thousandths);
+        let work_area = work_area_for_panel(layout_output, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
-            output.geometry,
+            layout_output,
             layout_panel,
             panel.edge,
             ShellMetrics::default(),
@@ -838,6 +840,33 @@ pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
     panel_logical_rect_at(rect, native_device_scale_thousandths())
 }
 
+/// Logical px per CSS px of a surface whose document is scaled by `scale_percent` (the X scale of
+/// its output). The document renders CSS px at that scale in X px, and `move_resize` and
+/// `create_surface` apply the device factor once, so the logical size is the CSS size times the
+/// scale over the device factor (1.0 when the output matches the X root).
+#[must_use]
+pub fn logical_per_css(scale_percent: u16) -> f32 {
+    panel_ui_scale(scale_percent) / (flamewm_ui_x11::device_scale() as f32).max(f32::EPSILON)
+}
+
+/// An X-pixel (device px) rect as the logical `(x, y, width, height)` that `SurfaceRuntime`
+/// `create_surface` and `move_resize` take. Dock, menu and preview geometry is laid out in device px.
+#[must_use]
+pub fn x_rect_to_logical(rect: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let logical = panel_native_logical_rect(flamewm_api::Rect::new(
+        rect.0,
+        rect.1,
+        rect.2 as i32,
+        rect.3 as i32,
+    ));
+    (
+        logical.x,
+        logical.y,
+        logical.width.max(1) as u32,
+        logical.height.max(1) as u32,
+    )
+}
+
 /// The native device scale in thousandths, from the cache `flamewm_ui_x11::device_scale` reads.
 /// The cache only changes when `flamewm-render-x11` re-reads the root property (its refresh points).
 #[must_use]
@@ -862,6 +891,7 @@ pub fn create_dock_label_surface(
     runtime: &mut SurfaceRuntime,
     rect: (i32, i32, u32, u32),
 ) -> Result<SurfaceHandle, String> {
+    let rect = x_rect_to_logical(rect);
     create_surface(
         runtime,
         DOCK_LABEL_ARTIFACT,
@@ -884,6 +914,7 @@ pub fn create_dock_menu_surface(
     runtime: &mut SurfaceRuntime,
     rect: (i32, i32, u32, u32),
 ) -> Result<SurfaceHandle, String> {
+    let rect = x_rect_to_logical(rect);
     create_surface(
         runtime,
         DOCK_MENU_ARTIFACT,
@@ -900,6 +931,7 @@ pub fn create_dock_preview_surface(
     runtime: &mut SurfaceRuntime,
     rect: (i32, i32, u32, u32),
 ) -> Result<SurfaceHandle, String> {
+    let rect = x_rect_to_logical(rect);
     create_surface(
         runtime,
         DOCK_PREVIEW_ARTIFACT,
@@ -912,7 +944,8 @@ pub fn create_dock_preview_surface(
 }
 
 /// Hover tooltip for a task button: a passthrough overlay above or below the panel, so it never
-/// takes pointer input or focus. Starts hidden; `rect` is device px.
+/// takes pointer input or focus. Starts hidden; `rect` is logical px (the card rect from
+/// `taskbar::tooltip::card_rect`).
 pub fn create_taskbar_tip_surface(
     runtime: &mut SurfaceRuntime,
     rect: (i32, i32, u32, u32),
@@ -934,11 +967,13 @@ pub fn create_taskbar_tip_surface(
     )
 }
 
+/// Dock surface at `rect` (device px) with its document scaled to `scale`. Starts hidden.
 pub fn create_dock_surface(
     runtime: &mut SurfaceRuntime,
     rect: (i32, i32, u32, u32),
     scale: f32,
 ) -> Result<SurfaceHandle, String> {
+    let rect = x_rect_to_logical(rect);
     let surface = create_surface(
         runtime,
         DOCK_ARTIFACT,
