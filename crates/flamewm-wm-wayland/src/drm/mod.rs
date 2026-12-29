@@ -3181,9 +3181,8 @@ impl Drm {
         }
         let stats_before = presentation_stats();
         // The protocol global belongs to the live scanout device: create it once, retarget its
-        // timelines after a resume/rebuild, and retire queued eventfd sources on this loop.
+        // timelines after a resume/rebuild. Acquire sources are armed by the event loop (main.rs).
         state.ensure_drm_syncobj(self.device.device_fd());
-        sync::drain_pending_sources(&self.handle, state);
         // Temporary-mode lease requests from the focus and fullscreen paths (G19), default-off.
         self.apply_mode_leases(state);
         // Settle the hardware path before building each output's scene. An output with a

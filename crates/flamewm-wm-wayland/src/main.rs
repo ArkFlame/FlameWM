@@ -938,10 +938,16 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     // Non-fatal stall reporter and the periodic health line; see `stall_watch` and `health`.
     handle.insert_source(stall_watch::PhaseMarker, |(), (), _| {})?;
     stall_watch::start();
+    #[cfg(feature = "drm")]
+    let sync_handle = event_loop.handle();
     let result = event_loop.run(None, &mut state, |state| {
         watchdog::beat();
         stall_watch::progress();
         watchdog::set_parked(false);
+        // Arm the acquire fences of commits dispatched this turn. Never tie this to a paint: a blocked
+        // commit requests no redraw, so with nothing else damaging the screen it would stay blocked.
+        #[cfg(feature = "drm")]
+        drm::sync::drain_pending_sources(&sync_handle, state);
         let flush_span = profile::wayland_flush();
         let _ = state.display.flush_clients();
         drop(flush_span);
