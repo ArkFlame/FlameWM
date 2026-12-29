@@ -152,8 +152,8 @@ impl ShellLoop {
             .displays
             .outputs
             .iter()
-            .find(|output| output.geometry.contains(dock_centre))
-            .map(|output| output.geometry);
+            .map(|output| flamewm_shell::runtime::logical_rect_to_native(output.geometry))
+            .find(|bounds| bounds.contains(dock_centre));
         let wanted = flamewm_api::Rect::new(x, y, w as i32, h as i32);
         let clamped = output_bounds.map_or(wanted, |bounds| wanted.clamp_inside(bounds));
         let geometry = (

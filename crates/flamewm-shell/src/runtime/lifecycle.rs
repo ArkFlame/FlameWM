@@ -30,7 +30,7 @@ impl ShellSurfaces {
         let primary_panel = create_panel_surface(runtime, &primary_placement)?;
         let output = primary_placement.output.clone();
         // Placeholder popups are created at the output origin in logical px (`create_surface`).
-        let logical_origin = panel_native_logical_rect(output.geometry);
+        let logical_origin = output.geometry;
         // The status anchors are logical like the popup they place: the panel rect converts too.
         let mut panel_snapshot = primary_placement.panel.clone();
         panel_snapshot.geometry = panel_native_logical_rect(panel_snapshot.geometry);

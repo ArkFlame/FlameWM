@@ -399,9 +399,10 @@ impl PanelPlacementContext {
         panels_revision: u64,
     ) -> Self {
         let device_scale_thousandths = native_device_scale_thousandths();
-        // Work area and Start layout are logical: the output (X px) and panel (X px) both convert.
+        // Work area and Start layout are logical. OutputSnapshot.geometry is already logical;
+        // only the panel rect is X px and needs converting.
         let layout_panel = panel_logical_rect_at(panel.geometry, device_scale_thousandths);
-        let layout_output = panel_logical_rect_at(output.geometry, device_scale_thousandths);
+        let layout_output = output.geometry;
         let work_area = work_area_for_panel(layout_output, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
@@ -838,6 +839,20 @@ fn create_panel_surface(
 #[must_use]
 pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
     panel_logical_rect_at(rect, native_device_scale_thousandths())
+}
+
+/// A logical rect (`OutputSnapshot.geometry`) as X pixels, the space dock and panel rects are laid
+/// out in. The inverse of [`panel_native_logical_rect`].
+#[must_use]
+pub fn logical_rect_to_native(rect: flamewm_api::Rect) -> flamewm_api::Rect {
+    let thousandths = i64::from(native_device_scale_thousandths());
+    let convert = |value: i32| ((i64::from(value) * thousandths + 500) / 1000) as i32;
+    flamewm_api::Rect::new(
+        convert(rect.x),
+        convert(rect.y),
+        convert(rect.width),
+        convert(rect.height),
+    )
 }
 
 /// Logical px per CSS px of a surface whose document is scaled by `scale_percent` (the X scale of
