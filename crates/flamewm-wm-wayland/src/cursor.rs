@@ -80,7 +80,7 @@ impl DebugSlot {
 }
 
 /// Scale of the client that owns a cursor surface; 1.0 for a surface without one.
-fn cursor_client_scale(
+pub(crate) fn cursor_client_scale(
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
 ) -> f64 {
     use smithay::reexports::wayland_server::Resource;
@@ -629,6 +629,7 @@ fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
     // Take the chosen image's pixel buffer instead of copying it: the parser already allocated
     // exactly the Vec this frame needs.
     let image = images.swap_remove(index);
+    let nominal = image.size;
     let (width, height) = (
         i32::try_from(image.width).ok()?,
         i32::try_from(image.height).ok()?,
@@ -647,12 +648,69 @@ fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
     ));
     let mut pixels = image.pixels_rgba;
     pixels.truncate(bytes);
-    Some(Frame {
+    Some(fit_frame(
+        Frame {
+            width,
+            height,
+            hotspot,
+            pixels,
+        },
+        nominal,
+        size,
+    ))
+}
+
+/// Scales a frame drawn at its theme size `nominal` to `device` pixels, the way KWin does. The nearest
+/// theme size is often not the device size: Breeze ships 36 and 42 but a 30 nominal at 1.25 asks for
+/// 38, so an unscaled 36 px image would show 28.8 logical px instead of 30. Bilinear sampling on
+/// premultiplied pixels keeps alpha correct; the hotspot scales with the image. Exact sizes pass through.
+fn fit_frame(frame: Frame, nominal: u32, device: u32) -> Frame {
+    if nominal == 0 || nominal == device || frame.width <= 0 || frame.height <= 0 {
+        return frame;
+    }
+    let factor = f64::from(device) / f64::from(nominal);
+    let width = ((f64::from(frame.width) * factor).round() as i32).max(1);
+    let height = ((f64::from(frame.height) * factor).round() as i32).max(1);
+    let hotspot = Point::from((
+        (f64::from(frame.hotspot.x) * factor).round() as i32,
+        (f64::from(frame.hotspot.y) * factor).round() as i32,
+    ));
+    let pixels = resample_bgra(
+        &frame.pixels,
+        (frame.width as usize, frame.height as usize),
+        (width as usize, height as usize),
+    );
+    Frame {
         width,
         height,
         hotspot,
         pixels,
-    })
+    }
+}
+
+/// Bilinear resample of 4-byte pixels from `src` (`(w, h)`) to `dst` (`(w, h)`). Each channel is
+/// interpolated on its own, so premultiplied values stay premultiplied.
+fn resample_bgra(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize)) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    let (xs, ys) = (sw as f64 / dw as f64, sh as f64 / dh as f64);
+    for dy in 0..dh {
+        let fy = ((dy as f64 + 0.5) * ys - 0.5).max(0.0);
+        let (y0, wy) = (fy.floor() as usize, fy.fract());
+        let (y0, y1) = (y0.min(sh - 1), (y0 + 1).min(sh - 1));
+        for dx in 0..dw {
+            let fx = ((dx as f64 + 0.5) * xs - 0.5).max(0.0);
+            let (x0, wx) = (fx.floor() as usize, fx.fract());
+            let (x0, x1) = (x0.min(sw - 1), (x0 + 1).min(sw - 1));
+            for channel in 0..4 {
+                let at = |x: usize, y: usize| f64::from(src[(y * sw + x) * 4 + channel]);
+                let top = at(x0, y0) * (1.0 - wx) + at(x1, y0) * wx;
+                let bottom = at(x0, y1) * (1.0 - wx) + at(x1, y1) * wx;
+                out[(dy * dw + dx) * 4 + channel] =
+                    (top * (1.0 - wy) + bottom * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Width and height of [`FALLBACK_ARROW`].
@@ -1006,6 +1064,41 @@ mod tests {
                 .contains_key(&(CursorIcon::Pointer, DEFAULT_SIZE)),
             "the lookup is remembered"
         );
+    }
+
+    #[test]
+    fn fit_frame_reaches_the_device_size_and_keeps_premultiplied_pixels() {
+        // A 2x2 opaque frame at theme size 2 drawn at device size 4: 4x4, hotspot doubled, still opaque.
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            hotspot: Point::from((1, 1)),
+            pixels: vec![255; 16],
+        };
+        let fitted = fit_frame(frame, 2, 4);
+        assert_eq!((fitted.width, fitted.height), (4, 4));
+        assert_eq!(fitted.hotspot, Point::from((2, 2)));
+        assert_eq!(fitted.pixels.len(), 64);
+        assert!(fitted.pixels.iter().all(|&byte| byte == 255));
+        // The Breeze case: a 36 image asked for 38 device pixels is 38 wide, not 36.
+        let breeze = Frame {
+            width: 36,
+            height: 36,
+            hotspot: Point::from((0, 0)),
+            pixels: vec![0; 36 * 36 * 4],
+        };
+        let fitted = fit_frame(breeze, 36, 38);
+        assert_eq!((fitted.width, fitted.height), (38, 38));
+        assert_eq!(fitted.pixels.len(), 38 * 38 * 4);
+        // An exact size is passed through untouched.
+        let exact = Frame {
+            width: 4,
+            height: 4,
+            hotspot: Point::from((1, 2)),
+            pixels: vec![7; 64],
+        };
+        let same = fit_frame(exact, 4, 4);
+        assert_eq!((same.width, same.hotspot.x, same.hotspot.y), (4, 1, 2));
     }
 
     #[test]

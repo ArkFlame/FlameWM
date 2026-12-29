@@ -61,7 +61,17 @@ pub fn elements(
         return Vec::new();
     }
     let at = icon_origin(pointer, icon.offset, scale);
-    render_elements_from_surface_tree(renderer, &icon.surface, at, scale, 1.0, Kind::Unspecified)
+    // An XWayland icon commits device pixels (see `cursor::cursor_client_scale`): draw it at the output
+    // scale over that client scale, as the cursor surface is drawn, or it is 1.25x too large.
+    let draw_scale = scale / crate::cursor::cursor_client_scale(&icon.surface);
+    render_elements_from_surface_tree(
+        renderer,
+        &icon.surface,
+        at,
+        draw_scale,
+        1.0,
+        Kind::Unspecified,
+    )
         .into_iter()
         .map(Elem::Surface)
         .collect()

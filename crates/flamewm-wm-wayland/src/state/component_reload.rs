@@ -20,6 +20,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Component {
     program: String,
+    /// `XCURSOR_SIZE` for this X client: the device size, not the nominal one the compositor inherits.
+    cursor_size: u32,
     child: Option<Child>,
     pidfd: Option<OwnedFd>,
 }
@@ -77,6 +79,9 @@ impl Component {
             .env("QT_QPA_PLATFORM", "xcb")
             .env("SDL_VIDEODRIVER", "x11")
             .env("MOZ_ENABLE_WAYLAND", "0");
+        // The X clients are drawn in device pixels (XWayland runs at the client scale), so their theme is loaded at
+        // the device size like every other child (`state::process::child_cursor_size`).
+        command.env("XCURSOR_SIZE", self.cursor_size.to_string());
         // The shell inherits this, so its shortcut and button launches still find the Wayland socket.
         export_wayland_socket(&mut command, socket);
         ready.configure(&mut command);
@@ -303,6 +308,7 @@ impl ComponentOwner {
         display: u32,
         socket: &str,
         autostart: &[String],
+        cursor_size: u32,
     ) -> Result<(Self, Vec<String>), String> {
         let mut desktop = None;
         let mut shell = None;
@@ -327,6 +333,7 @@ impl ComponentOwner {
             .into_iter()
             .map(|program| Component {
                 program,
+                cursor_size,
                 child: None,
                 pidfd: None,
             })
@@ -364,6 +371,7 @@ mod tests {
     fn stopped_component(program: &str) -> Component {
         Component {
             program: program.into(),
+            cursor_size: 24,
             child: None,
             pidfd: None,
         }
@@ -392,12 +400,15 @@ mod tests {
         assert_eq!(role("/usr/bin/flamewm-desktop"), Some("desktop"));
         assert_eq!(role("flamewm-shell"), Some("shell"));
         assert_eq!(role("/usr/bin/firefox"), None);
-        assert!(ComponentOwner::start(0, "wayland-test", &["flamewm-shell".into()]).is_err());
+        assert!(
+            ComponentOwner::start(0, "wayland-test", &["flamewm-shell".into()], 24).is_err()
+        );
         assert!(
             ComponentOwner::start(
                 0,
                 "wayland-test",
-                &["flamewm-shell".into(), "flamewm-shell".into()]
+                &["flamewm-shell".into(), "flamewm-shell".into()],
+                24,
             )
             .is_err()
         );
