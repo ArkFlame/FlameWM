@@ -391,6 +391,36 @@ if [[ "${1:-}" == --inside ]]; then
 
     # ---- check 6: panel (taskbar) right-click menu per output: position and size ------------
     # The taskbar of each output is the FlameWM panel window on that output's bottom edge.
+    panel_popup() { # panel_popup NAME CLICK_X PANEL_Y PANEL_H: the window a panel click opens must touch the bar
+        local name="$1" pt id wname w h x y found="" fy=0 fh=0 ok=1 cx cy
+        pt=$(aim "$2" $(($3 + $4 / 2))); read -r cx cy <<<"$pt"
+        "$XINJECT" --display "$D" move "$cx" "$cy" click 1 >/dev/null
+        settle 2
+        while IFS='|' read -r id wname w h x y; do
+            [[ "$wname" == FlameWM* ]] && (( w > 100 && h > 100 )) || continue
+            DISPLAY="$INNER" xwininfo -id "$id" 2>/dev/null | grep -q IsViewable || continue
+            [[ "$wname" == *start* || "$wname" == *calendar* ]] || continue
+            found="$wname ${w}x${h}+${x}+${y}"; fy=$y; fh=$h
+        done < <(inner_windows)
+        # Bottom edge within the floating margin of the panel top.
+        [[ -n "$found" ]] && (( fy + fh <= $3 + 1 && $3 - (fy + fh) <= 24 )) && ok=0
+        check "$name" "$ok" "popup=${found:-none}; panel top=$3"
+        "$XINJECT" --display "$D" move "$cx" "$cy" click 1 >/dev/null
+        settle 1
+    }
+    screenshot_clickthrough() { # after a region screenshot the taskbar must still take clicks
+        local bin="$BINDIR/flamewm-screenshot" spid sx sy ex ey
+        DISPLAY="$INNER" env -u WAYLAND_DISPLAY "$bin" --region --copy --no-save >"$OUT/shot-$SC.log" 2>&1 &
+        spid=$!
+        settle 2
+        read -r sx sy <<<"$(aim 300 200)"; read -r ex ey <<<"$(aim 600 400)"
+        "$XINJECT" --display "$D" move "$sx" "$sy" down 1 move "$ex" "$ey" up 1 >/dev/null
+        settle 2
+        local alive=0; kill -0 "$spid" 2>/dev/null && alive=1
+        check screenshot-exits "$alive" "screenshot process running after selection: $alive"
+        kill "$spid" 2>/dev/null || true
+        panel_popup click-after-screenshot $((pp_x + 20)) "$pp_y" "$pp_h"
+    }
     taskbar_menu() { # taskbar_menu NAME PANEL_X PANEL_Y PANEL_W PANEL_H OUT_X OUT_W OUT_H
         local name=$1 px=$2 py=$3 pw=$4 ph=$5 ox=$6 ow=$7 oh=$8 pt aim_x aim_y before menu="" mx my mw mh
         aim_x=$((px + pw / 2 + 0)); aim_y=$((py + ph / 2))
@@ -451,6 +481,11 @@ if [[ "${1:-}" == --inside ]]; then
     read -r vp_x vp_y vp_w vp_h <<<"$(awk -F'|' -v o="$virt_origin" '$2 == "FlameWM panel" && $5 >= o {print $5, $6, $3, $4; exit}' "$OUT/windows-$SC-start.txt")"
     if [[ -n "${pp_x:-}" ]]; then taskbar_menu primary "$pp_x" "$pp_y" "$pp_w" "$pp_h" 0 "$primary_w" "$primary_h"; else check taskbar-menu-primary 1 "no primary panel window"; fi
     if [[ -n "${vp_x:-}" ]]; then taskbar_menu virtual "$vp_x" "$vp_y" "$vp_w" "$vp_h" "$virt_origin" "$virt_lw" "$virt_lh"; else check taskbar-menu-virtual 1 "no virtual panel window"; fi
+    if [[ -n "${pp_x:-}" ]]; then
+        panel_popup start-menu-primary $((pp_x + 20)) "$pp_y" "$pp_h"
+        panel_popup calendar-primary $((pp_x + pp_w - 45)) "$pp_y" "$pp_h"
+        screenshot_clickthrough
+    fi
 
     # ---- check 7: volume tray icon in each panel ---------------------------------------------
     # Crops of the root capture around the speaker glyph (between the network/help icons and the
