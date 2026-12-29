@@ -2369,6 +2369,8 @@ impl State {
             self.apply_output_percent(saved);
         }
         self.props = props;
+        // The compositor has no DISPLAY of its own, so its launch announcements need this root.
+        flamewm_applications::launch_feedback::set_broadcast_display(display);
         self.sync_xwayland_client_scale();
         if let Some(props) = self.props.as_ref() {
             match props.strut_event_source() {

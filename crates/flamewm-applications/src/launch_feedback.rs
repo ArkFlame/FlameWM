@@ -337,8 +337,28 @@ struct BroadcastSession {
 /// One cached session per process; a transport error drops it so the next call reconnects.
 static BROADCAST_SESSION: Mutex<Option<BroadcastSession>> = Mutex::new(None);
 
+/// The X display startup messages go to, when the process has no `DISPLAY` of its own. The
+/// compositor drops its inherited `DISPLAY` and sets this to its `XWayland` once that is ready, so
+/// its own launches are announced on the root that it listens on.
+static BROADCAST_DISPLAY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Points startup messages at `XWayland` display `:display`, and drops any cached connection so the
+/// next message reconnects there.
+pub fn set_broadcast_display(display: u32) {
+    *BROADCAST_DISPLAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(":{display}"));
+    *BROADCAST_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 fn open_broadcast_session() -> Option<BroadcastSession> {
-    let (conn, screen) = x11rb::connect(None).ok()?;
+    let display = BROADCAST_DISPLAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (conn, screen) = x11rb::connect(display.as_deref()).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
     let atom = |name: &[u8]| {
         conn.intern_atom(false, name)
