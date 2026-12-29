@@ -59,7 +59,7 @@ fn right_and_bottom_handles_leave_the_scrollbar_clickable() {
     assert_eq!(model.hit(right + 3.0, mid_y), None, "no outside reach");
     assert_eq!(model.hit(mid_x, bottom + 3.0), None, "no outside reach");
     // Bottom-right corner: both axes, inside and outside the client.
-    let corner = resize_edge_at(frame, rect, right + 3.0, bottom + 3.0);
+    let corner = resize_edge_at(frame, rect, Grips::UNIT, right + 3.0, bottom + 3.0);
     assert_eq!(
         corner,
         ResizeEdge {

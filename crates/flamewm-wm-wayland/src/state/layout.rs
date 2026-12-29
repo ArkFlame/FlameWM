@@ -220,6 +220,10 @@ impl State {
         self.model.set_primary_output(&self.primary_name);
         for (name, work) in &current {
             self.model.record_work_area(name, *work);
+            // Resize grips read the output's scale; the rect locates the output a window sits on.
+            let scale_pct = (self.scale_of_output(name).get() * 100.0).round() as u32;
+            let area = self.output_rect_on(name);
+            self.model.record_output(name, area, scale_pct);
         }
         self.model.retain_work_areas(&names);
         // An output that returned gets its suspended fullscreen windows back, re-requested with its

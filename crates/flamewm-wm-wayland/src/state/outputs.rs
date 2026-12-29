@@ -751,6 +751,9 @@ impl State {
         self.bump_stamp_generation();
         flamewm_api::diag_eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
         crate::presentation_scale::notify_scale_change(self, &before);
+        // The scale change moves the logical output size and the grips every window reads, so the
+        // model records the new scale through the same reflow the work-area changes use.
+        self.reflow_if_work_area_changed();
         self.request_redraw();
         true
     }
@@ -794,7 +797,7 @@ impl State {
     }
 
     /// Scale of the named output; the primary reads live, others come from the `output_scales` row.
-    fn scale_of_output(&self, name: &str) -> Scale {
+    pub(crate) fn scale_of_output(&self, name: &str) -> Scale {
         let factor = if name == self.primary_name.as_str() {
             self.output_scale()
         } else {

@@ -186,12 +186,12 @@ fn switcher_scope_keeps_recency_order_across_workspaces() {
 #[test]
 fn resize_edges_pick_sides_and_corners_in_the_grip_band() {
     let rect = Rect::new(100, 100, 300, 200);
-    let edge = ResizeEdge::at(rect, 101.0, 150.0);
+    let edge = ResizeEdge::at(rect, Grips::UNIT, 101.0, 150.0);
     assert!(edge.left && !edge.right && !edge.top && !edge.bottom);
-    let corner = ResizeEdge::at(rect, 398.0, 298.0);
+    let corner = ResizeEdge::at(rect, Grips::UNIT, 398.0, 298.0);
     assert!(corner.right && corner.bottom && !corner.left && !corner.top);
-    assert!(in_resize_grip(rect, false, 150.0, 101.0));
-    assert!(!in_resize_grip(rect, false, 200.0, 200.0));
+    assert!(in_resize_grip(rect, Grips::UNIT, false, 150.0, 101.0));
+    assert!(!in_resize_grip(rect, Grips::UNIT, false, 200.0, 200.0));
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn top_edge_of_a_decorated_frame_resizes_and_the_rest_of_the_titlebar_drags() {
     let mid_x = f64::from(frame.x + frame.w / 2);
     let top_y = f64::from(frame.y) + 2.0;
     assert_eq!(model.hit(mid_x, top_y), Some(Hit::Resize(1)));
-    assert_eq!(resize_edge_at(frame, rect, mid_x, top_y), top_edge);
+    assert_eq!(resize_edge_at(frame, rect, Grips::UNIT, mid_x, top_y), top_edge);
     // Below the grip the titlebar still drags.
     let below = f64::from(frame.y + RESIZE_GRIP) + 2.0;
     assert_eq!(model.hit(mid_x, below), Some(Hit::Titlebar(1)));
@@ -298,7 +298,7 @@ fn top_edge_of_a_decorated_frame_resizes_and_the_rest_of_the_titlebar_drags() {
         Some(Hit::Button(1, Button::Close))
     );
     // Corners keep their two-axis edges.
-    let corner = resize_edge_at(frame, rect, f64::from(frame.x) + 2.0, top_y);
+    let corner = resize_edge_at(frame, rect, Grips::UNIT, f64::from(frame.x) + 2.0, top_y);
     assert_eq!(
         corner,
         ResizeEdge {
@@ -313,7 +313,7 @@ fn top_edge_of_a_decorated_frame_resizes_and_the_rest_of_the_titlebar_drags() {
     let window = model.get(1).unwrap();
     let (frame, rect) = (window.frame(), window.rect);
     assert_eq!(frame, rect);
-    let edge = resize_edge_at(frame, rect, mid_x, f64::from(frame.y) + 2.0);
+    let edge = resize_edge_at(frame, rect, Grips::UNIT, mid_x, f64::from(frame.y) + 2.0);
     assert_eq!(edge, top_edge);
     assert_eq!(
         model.hit(mid_x, f64::from(frame.y) + 2.0),
@@ -428,7 +428,7 @@ fn resize_edges_pick_frame_corners_before_the_client_band() {
     ];
     for ((px, py), (left, right, top_edge, bottom_edge)) in corners {
         assert_eq!(
-            resize_edge_at(frame, rect, px, py),
+            resize_edge_at(frame, rect, Grips::UNIT, px, py),
             ResizeEdge {
                 left,
                 right,
@@ -440,7 +440,7 @@ fn resize_edges_pick_frame_corners_before_the_client_band() {
     }
     // Middle of the top frame edge and the left client band stay single-edge.
     assert_eq!(
-        resize_edge_at(frame, rect, 250.0, top),
+        resize_edge_at(frame, rect, Grips::UNIT, 250.0, top),
         ResizeEdge {
             left: false,
             right: false,
@@ -449,7 +449,7 @@ fn resize_edges_pick_frame_corners_before_the_client_band() {
         }
     );
     assert_eq!(
-        resize_edge_at(frame, rect, 101.0, 150.0),
+        resize_edge_at(frame, rect, Grips::UNIT, 101.0, 150.0),
         ResizeEdge {
             left: true,
             right: false,
@@ -465,7 +465,7 @@ fn resize_edges_pick_frame_corners_before_the_client_band() {
 fn top_corner_resize_moves_the_frame_top_from_the_client_rect() {
     let rect = Rect::new(100, 100, 300, 200);
     let frame = rect.frame();
-    let edge = resize_edge_at(frame, rect, 102.0, f64::from(frame.y + 2));
+    let edge = resize_edge_at(frame, rect, Grips::UNIT, 102.0, f64::from(frame.y + 2));
     assert!(edge.left && edge.top && !edge.right && !edge.bottom);
     let resized = edge.resized(rect, -10, 10);
     assert_eq!(resized, Rect::new(90, 110, 310, 190));
@@ -523,6 +523,8 @@ fn close_button_corner_wins_at_every_scale() {
     let frame = model.get(1).unwrap().frame();
     let close = button_rect(frame, Button::Close);
     for pct in (SCALE_MIN_PCT..=SCALE_MAX_PCT).step_by(5) {
+        model.record_output("OUT-1", Rect::new(0, 0, 4000, 4000), pct);
+        model.set_primary_output("OUT-1");
         let chrome = resize_chrome(pct);
         let corner = chrome.corner_logical();
         let band = chrome.band_logical();
@@ -539,12 +541,11 @@ fn close_button_corner_wins_at_every_scale() {
                 );
             }
         }
-        // Top band left of all three buttons. The live Wayland model is still at the 100 % constants
-        // (`RESIZE_GRIP`), so this checks only that band; the per-scale band is not wired yet.
+        // Top band left of all three buttons, at this output's band depth.
         assert_eq!(
             model.hit(
                 f64::from(frame.x + frame.w - 120),
-                f64::from(frame.y + RESIZE_GRIP - 1)
+                f64::from(frame.y + band - 1)
             ),
             Some(Hit::Resize(1)),
             "{pct}%: top band {band}px"
@@ -598,11 +599,11 @@ fn titlebar_resizes_from_its_top_only_not_the_band_below_it() {
     let rect = Rect::new(100, 130, 400, 300);
     let frame = Rect::new(100, 100, 400, 330);
     // First client rows under the titlebar: no top handle on a decorated window.
-    assert!(!in_resize_grip(rect, true, 300.0, 131.0));
-    assert!(in_resize_grip(rect, false, 300.0, 131.0));
-    assert!(!resize_edge_at(frame, rect, 300.0, 131.0).top);
+    assert!(!in_resize_grip(rect, Grips::UNIT, true, 300.0, 131.0));
+    assert!(in_resize_grip(rect, Grips::UNIT, false, 300.0, 131.0));
+    assert!(!resize_edge_at(frame, rect, Grips::UNIT, 300.0, 131.0).top);
     // The top rows of the titlebar still resize from the top.
-    assert!(resize_edge_at(frame, rect, 300.0, 102.0).top);
+    assert!(resize_edge_at(frame, rect, Grips::UNIT, 300.0, 102.0).top);
     // The lower part of the titlebar drags and does not resize.
-    assert!(!resize_edge_at(frame, rect, 300.0, 120.0).any());
+    assert!(!resize_edge_at(frame, rect, Grips::UNIT, 300.0, 120.0).any());
 }

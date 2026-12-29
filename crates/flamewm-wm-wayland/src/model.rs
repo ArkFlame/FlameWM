@@ -10,13 +10,14 @@ use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::workspace::{GridDirection, MAX_WORKSPACES, workspace_neighbor};
 use flamewm_window_core::edge_resize::{Axis, move_shared_edge};
 use flamewm_window_core::keyboard_tile::Direction;
+use flamewm_window_core::resize_chrome::SCALE_MIN_PCT;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 
 mod geometry;
 pub mod occlusion;
 mod shortcuts;
 use geometry::*;
-pub use geometry::{ResizeEdge, ResizeGrid, resize_edge_at};
+pub use geometry::{Grips, ResizeEdge, ResizeGrid, resize_edge_at};
 #[cfg(test)]
 use shortcuts::{Chord, parse_chord};
 pub use shortcuts::{Mods, Shortcuts};
@@ -28,8 +29,9 @@ pub const BUTTON_SIZE: i32 = flamewm_skin::recipes::window_chrome::WINDOW_CHROME
     .metrics
     .button_width as i32;
 pub const BUTTON_GAP: i32 = 0;
-/// Logical resize band on the left, top and bottom: Breeze `Normal` at 100 %
-/// (`flamewm_window_core::resize_chrome::resize_chrome(100).band_logical()`, `.vendor` refs there).
+/// Logical resize band on the left, top and bottom at 100 %: Breeze `Normal`
+/// (`flamewm_window_core::resize_chrome::resize_chrome(100).band_logical()`). Live hit tests read
+/// the band of their output's scale through [`Grips`]; this is the 100 % reference.
 pub const RESIZE_GRIP: i32 = 4;
 /// Client pixels a right or bottom handle may take. Scrollbars occupy the last client pixels, so
 /// these handles reach only this far inside the client and the rest of their reach lies outside.
@@ -38,13 +40,10 @@ pub const RESIZE_EDGE_RB: i32 = 2;
 /// no resize-only borders (`.vendor/breeze-main/kdecoration/breezedecoration.cpp:429-441`), so
 /// the handles stay inside the frame.
 pub const RESIZE_OUTSIDE: i32 = 0;
-/// Outside width of a client-side window's resize ring (CSD or no-frame windows). Their
-/// resize bands sit wholly outside the client rect, so the client's own controls (a Qt skin's
-/// close button, a scrollbar, a bottom-right grip) never start a resize.
-pub const FRAMELESS_RING: i32 = RESIZE_GRIP;
 /// Logical corner zone length at 100 %: `2 * gridUnit` (`.vendor/kdecoration-master/src/decoration.cpp:215`).
-/// A corner is the side band meeting the top or bottom band; it never spans the titlebar buttons,
-/// and [`Model::hit`] tests the buttons before any corner.
+/// Live corners use [`Grips::corner`] for the output scale. A corner is the side band meeting the
+/// top or bottom band; it never spans the titlebar buttons, and [`Model::hit`] tests the buttons
+/// before any corner.
 pub const CORNER_GRIP: i32 = 20;
 pub const MIN_CLIENT_W: i32 = 120;
 pub const MIN_CLIENT_H: i32 = 80;
@@ -366,6 +365,9 @@ pub struct WindowModel {
     /// Last-known work area per output name, reported by the shell from its output layout. The
     /// entry for `primary_output` answers [`WindowModel::work_area`].
     work_areas: std::collections::BTreeMap<String, Rect>,
+    /// Logical rect and scale percent per output, as the shell last reported them. Resize grips
+    /// follow the output a window is homed on; with no report every window is at 100 %.
+    outputs: std::collections::BTreeMap<String, (Rect, u32)>,
     /// Output name the primary accessor reads; empty until the shell names it.
     primary_output: String,
     /// Monotonic token for every accepted stacking, geometry, workspace and decoration change.
@@ -392,6 +394,7 @@ impl WindowModel {
             edge_snap: true,
             edge_snap_px: flamewm_window_core::EDGE_THRESHOLD,
             work_areas: std::collections::BTreeMap::new(),
+            outputs: std::collections::BTreeMap::new(),
             primary_output: String::new(),
             revision: 0,
         }
@@ -506,9 +509,10 @@ impl WindowModel {
     /// A fullscreen window whose owning output left `live` is suspended, not moved: it keeps its last
     /// valid rect and restore state until that output returns or the window is re-requested.
     pub fn retain_work_areas(&mut self, live: &[String]) {
-        let before = self.work_areas.len();
+        let before = self.work_areas.len() + self.outputs.len();
         self.work_areas.retain(|output, _| live.contains(output));
-        if self.work_areas.len() != before {
+        self.outputs.retain(|output, _| live.contains(output));
+        if self.work_areas.len() + self.outputs.len() != before {
             self.bump_revision();
         }
         for window in &mut self.windows {
@@ -522,6 +526,29 @@ impl WindowModel {
                 window.fullscreen_phase = FullscreenPhase::Suspended;
             }
         }
+    }
+
+    /// Records the logical rect and scale percent of output `output` as last reported by the shell.
+    pub fn record_output(&mut self, output: &str, rect: Rect, scale_pct: u32) {
+        if self.outputs.get(output) == Some(&(rect, scale_pct)) {
+            return;
+        }
+        self.outputs.insert(output.to_owned(), (rect, scale_pct));
+        self.bump_revision();
+    }
+
+    /// Grips of a window whose client rect is `rect`: the scale of the output holding its centre,
+    /// else of the primary output, else 100 %.
+    pub(crate) fn grips_for_rect(&self, rect: Rect) -> Grips {
+        let cx = f64::from(rect.x) + f64::from(rect.w) / 2.0;
+        let cy = f64::from(rect.y) + f64::from(rect.h) / 2.0;
+        let pct = self
+            .outputs
+            .values()
+            .find(|(area, _)| area.contains(cx, cy))
+            .or_else(|| self.outputs.get(&self.primary_output))
+            .map_or(SCALE_MIN_PCT, |(_, pct)| *pct);
+        Grips::at_scale_pct(pct)
     }
 
     /// Names the output whose work area the primary accessor reads.
@@ -869,6 +896,8 @@ impl WindowModel {
             if window.workspace != self.current || window.minimized {
                 continue;
             }
+            // Grip depths follow the scale of the output the window is on.
+            let grips = self.grips_for_rect(window.rect);
             // A maximized or fullscreen window cannot be resized from its edges, so its frame
             // corners, handles and client-edge grips are not resize zones: the press falls
             // through to the client or to whatever lies beneath (#547).
@@ -880,7 +909,7 @@ impl WindowModel {
                 if window.rect.contains(px, py) {
                     return Some(Hit::Client(window.id));
                 }
-                if resizable && geometry::ring_edge_at(window.rect, px, py).is_some() {
+                if resizable && geometry::ring_edge_at(window.rect, grips, px, py).is_some() {
                     return Some(Hit::Resize(window.id));
                 }
                 continue;
@@ -898,7 +927,7 @@ impl WindowModel {
             }
             // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
             // so the corner test does not repeat it.
-            if resizable && geometry::corner_at_reached(frame, px, py).is_some() {
+            if resizable && geometry::corner_at_reached(frame, grips, px, py).is_some() {
                 return Some(Hit::Resize(window.id));
             }
             // Right and bottom handles reach outside the frame; the client never covers them.
@@ -912,13 +941,13 @@ impl WindowModel {
                 return Some(match button_at(frame, px, py) {
                     Some(button) => Hit::Button(window.id, button),
                     // The top band of the titlebar resizes; the rest of the bar drags.
-                    None if resizable && geometry::in_top_grip(frame, px, py) => {
+                    None if resizable && geometry::in_top_grip(frame, grips, px, py) => {
                         Hit::Resize(window.id)
                     }
                     None => Hit::Titlebar(window.id),
                 });
             }
-            if resizable && in_resize_grip(window.rect, window.decorated(), px, py) {
+            if resizable && in_resize_grip(window.rect, grips, window.decorated(), px, py) {
                 return Some(Hit::Resize(window.id));
             }
             return Some(Hit::Client(window.id));

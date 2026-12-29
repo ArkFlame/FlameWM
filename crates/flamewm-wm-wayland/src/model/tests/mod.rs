@@ -27,3 +27,4 @@ mod part03;
 
 mod part04;
 mod resize_grid;
+mod resize_scale;
