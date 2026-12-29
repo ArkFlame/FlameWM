@@ -10,6 +10,8 @@
 #   mixed    primary 125%, virtual 100%: _FLAMEWM_DEVICE_SCALE 1250, per-output geometry (both taskbars
 #            44 logical = 55 X px), fullscreen above the dock, right-click menu at the pointer, selection.
 #   uniform  primary 125%, virtual 125%: _FLAMEWM_DEVICE_SCALE must read 1250.
+#   Both scenarios also open Start's Power / Session flyout and click Shut Down: the confirm strip must
+#            replace the rows and keep Start mapped. The strip's own button is never pressed.
 #
 # Input (pointer, clicks) only ever goes to the private outer display. The user's :0 session, its
 # settings and its sockets are never opened: the sandbox hides them and HOME points at a tmpfs.
@@ -135,7 +137,7 @@ if [[ "${1:-}" == --inside ]]; then
     fi
     write_settings "$PRIMARY"
     COMP_LOG="$OUT/compositor-$SC.log"
-    DISPLAY="$D" FLAMEWM_MARQUEE_TRACE=1 FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_WIDTH="$PHYSICAL_W" \
+    DISPLAY="$D" FLAMEWM_MARQUEE_TRACE=1 FLAMEWM_INPUT_TRACE=1 FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_WIDTH="$PHYSICAL_W" \
         FLAMEWM_WAYLAND_HEIGHT="$PHYSICAL_H" FLAMEWM_WAYLAND_SOCKET="wayland-flame-$SC" \
         FLAMEWM_WAYLAND_AUTOSTART="$BINDIR/flamewm-desktop:$BINDIR/flamewm-shell" \
         FLAMEWM_DEBUG_VIRTUAL_OUTPUTS="${VIRTUAL_LOGICAL_W}x800@${VIRTUAL_ORIGIN_X},0%$VIRT" \
@@ -485,6 +487,61 @@ if [[ "${1:-}" == --inside ]]; then
         panel_popup start-menu-primary $((pp_x + 20)) "$pp_y" "$pp_h"
         panel_popup calendar-primary $((pp_x + pp_w - 45)) "$pp_y" "$pp_h"
         screenshot_clickthrough
+    fi
+    # ---- check 6b: Power / Session flyout: Shut Down asks first and keeps Start open ---------
+    # The Power category opens the flyout beside the rail. Shut Down there asks first (the confirm
+    # setting is on by default), so the request must replace the rows with the confirm strip and
+    # leave Start and its flyout mapped. The strip's own button is never pressed: nothing ends
+    # the session, and the sandbox has no system bus to act on anyway.
+    window_geom() { # window_geom NAME: "x y w h" of the viewable window with exactly that name, or ""
+        local id wname w h x y found=""
+        while IFS='|' read -r id wname w h x y; do
+            [[ "$wname" == "$1" ]] || continue
+            DISPLAY="$INNER" xwininfo -id "$id" 2>/dev/null | grep -q IsViewable || continue
+            found="$x $y $w $h"
+        done < <(inner_windows)
+        echo "$found"
+    }
+    if [[ -n "${pp_x:-}" ]]; then
+        # Up to two tries: the first click after the taskbar menus can land before Start has mapped.
+        for attempt in 1 2; do
+            read -r st_x st_y st_w st_h <<<"$(window_geom 'FlameWM start')" || true
+            if [[ -z "$st_x" ]]; then
+                read -r ax ay <<<"$(aim $((pp_x + 20)) $((pp_y + pp_h / 2)))"
+                "$XINJECT" --display "$D" move "$ax" "$ay" click 1 >/dev/null; settle 2
+                read -r st_x st_y st_w st_h <<<"$(window_geom 'FlameWM start')" || true
+            fi
+            [[ -n "$st_x" ]] || break
+            # Power / Session is the last rail category: 30 logical px above the rail's bottom edge.
+            read -r ax ay <<<"$(aim $((st_x + st_w / 2)) $((st_y + st_h - 30)))"
+            "$XINJECT" --display "$D" move "$ax" "$ay" click 1 >/dev/null; settle 2
+            read -r fl_x fl_y fl_w fl_h <<<"$(window_geom 'FlameWM start flyout')" || true
+            [[ -n "$fl_x" ]] && break
+        done
+        if [[ -n "$st_x" ]]; then
+            if [[ -n "$fl_x" ]]; then
+                check power-flyout 0 "flyout ${fl_w}x${fl_h}+${fl_x}+${fl_y} beside start ${st_w}x${st_h}+${st_x}+${st_y}"
+                # Shut Down is the flyout's last row: 32 logical px above its bottom edge.
+                read -r ax ay <<<"$(aim $((fl_x + fl_w / 2)) $((fl_y + fl_h - 32)))"
+                "$XINJECT" --display "$D" move "$ax" "$ay" click 1 >/dev/null; settle 2
+                xwd -root -display "$INNER" | convert xwd:- "$OUT/power-confirm-$SC.png"
+                cf_x="" cf_y="" cf_w="" cf_h=""
+                read -r cf_x cf_y cf_w cf_h <<<"$(window_geom 'FlameWM start flyout')" || true
+                cs="$(window_geom 'FlameWM start')"
+                if [[ -n "$cf_x" && -n "$cs" ]] && (( cf_h >= 60 && cf_h != fl_h )); then
+                    check power-shutdown-confirm 0 "Shut Down kept Start open: flyout ${fl_w}x${fl_h} -> ${cf_w}x${cf_h} at ${cf_x},${cf_y} (confirm strip); image $OUT/power-confirm-$SC.png"
+                else
+                    check power-shutdown-confirm 1 "Shut Down closed Start: flyout=${cf_x:+mapped}${cf_x:-gone} start=${cs:-gone}; image $OUT/power-confirm-$SC.png"
+                fi
+                # Dismiss with an outside press on the desktop: the pending question goes with Start.
+                read -r ax ay <<<"$(aim 300 300)"
+                "$XINJECT" --display "$D" move "$ax" "$ay" click 1 >/dev/null; settle 1
+            else
+                check power-flyout 1 "no Power flyout after the Power / Session row click"
+            fi
+        else
+            check power-flyout 1 "start menu did not open from the panel"
+        fi
     fi
 
     # ---- check 7: volume tray icon in each panel ---------------------------------------------

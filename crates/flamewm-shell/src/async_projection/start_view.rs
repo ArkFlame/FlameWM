@@ -44,7 +44,9 @@ pub fn start_icon_device_px(scale: f32) -> u32 {
 /// (app slots, then session rows). The stylesheet owns the row height; the projection never
 /// re-encodes it. `None` only when the document currently has no visible Start row.
 fn start_app_row_height(document: &impl UiDocumentAccess) -> Option<u32> {
-    const ROW_IDS: [&str; 14] = [
+    // The confirm strip's buttons are the last resort: while a question is open the Power rows are
+    // hidden, and without them the flyout would size itself to its padding only (a 15 px sliver).
+    const ROW_IDS: [&str; 16] = [
         "start-app-slot-1",
         "start-app-slot-2",
         "start-app-slot-3",
@@ -59,6 +61,8 @@ fn start_app_row_height(document: &impl UiDocumentAccess) -> Option<u32> {
         "start-session-hibernate",
         "start-session-reboot",
         "start-session-shutdown",
+        "start-confirm-ok",
+        "start-confirm-cancel",
     ];
     ROW_IDS
         .into_iter()

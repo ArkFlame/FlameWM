@@ -482,13 +482,23 @@ impl ShellLoop {
                 self.context_menu.is_some(),
             );
         }
-        let decision = outside_release_decision(
+        let mut decision = outside_release_decision(
             action,
             event.action.phase == ActionPhase::Release,
             is_keyboard,
             event.action.inside,
             self.quick_audio_open,
         );
+        // The flyout's pointer grab delivers the release of a press that began inside it. A row
+        // that reflows the flyout (Power's confirm strip replaces the rows) moves the flyout under
+        // the pointer, so that release arrives "outside". It is the same click: it must not close Start.
+        if decision == OutsideReleaseDecision::Close
+            && action != OUTSIDE_RELEASE_ACTION
+            && event.surface == self.surfaces.start_flyout
+            && self.surfaces.is_start_flyout_shown()
+        {
+            decision = OutsideReleaseDecision::Ignore;
+        }
         if event.action.phase == ActionPhase::Release
             && event.action.inside
             && self
