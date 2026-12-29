@@ -316,20 +316,28 @@ fn minutes_setting(snapshot: &SettingsSnapshot, key: &str, max: u16) -> u16 {
     u16::try_from(minutes).unwrap_or(0)
 }
 
-/// Nominal `cursorSize` in pixels: 24 when absent, ill-typed or not a positive integer. X11 reads
-/// it for shake-to-locate, which restores this size after an enlarge. Wayland restores the size its
-/// compositor cursors were built at instead.
+/// Nominal `cursorSize` in pixels: 24 when absent, ill-typed or not a positive integer, otherwise the
+/// supported size it validates to (`flamewm-platform` product_validate: 28..=39 becomes 32). Every
+/// consumer (compositor cursors, XSETTINGS, child `XCURSOR_SIZE`) must read this same value, or the
+/// session carries two nominals. X11 reads it for shake-to-locate, which restores this size after an
+/// enlarge. Wayland restores the size its compositor cursors were built at instead.
 #[must_use]
 pub fn cursor_size_px(snapshot: &SettingsSnapshot) -> u32 {
     const DEFAULT_CURSOR_SIZE_PX: u32 = 24;
-    u32::try_from(setting_integer(
+    let size = u32::try_from(setting_integer(
         snapshot,
         "cursorSize",
         i64::from(DEFAULT_CURSOR_SIZE_PX),
     ))
     .ok()
     .filter(|size| *size > 0)
-    .unwrap_or(DEFAULT_CURSOR_SIZE_PX)
+    .unwrap_or(DEFAULT_CURSOR_SIZE_PX);
+    match size {
+        0..=27 => 24,
+        28..=39 => 32,
+        40..=55 => 48,
+        _ => 64,
+    }
 }
 
 #[cfg(test)]
