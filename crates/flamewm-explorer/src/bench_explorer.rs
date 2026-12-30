@@ -1,7 +1,8 @@
 //! Hot paths of a large folder: sort, filter, selection, scroll projection, type detection,
 //! listing, stat strategy and size scanning. All file IO stays inside a private temp directory.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -106,79 +107,6 @@ fn threaded_sort(entries: &mut [Entry], sort: ColumnSort) {
 
 #[test]
 #[ignore = "benchmark"]
-fn bench_sort_name() {
-    for n in SCALES {
-        let base = listing(n);
-        let run = |variant: &str, sorter: &dyn Fn(Vec<Entry>) -> Vec<Entry>| {
-            harness::bench("sort_name", variant, n, || {
-                black_box(sorter(black_box(base.clone())));
-            });
-        };
-        run("clone_only", &|v| v);
-        run("current", &|mut v| {
-            view::sort_entries(&mut v, by_name());
-            v
-        });
-        run("unstable", &|mut v| {
-            v.sort_unstable_by(|a, b| view::column_order(a, b, by_name()));
-            v
-        });
-        run("cached_natural_key", &|mut v| {
-            v.sort_by_cached_key(|e| (!e.directory, natural_key(&e.name), e.name.clone()));
-            v
-        });
-        run("index_sort", &|v| index_sort(v, by_name()));
-        run("threads8", &|mut v| {
-            threaded_sort(&mut v, by_name());
-            v
-        });
-        let mut sorted = base.clone();
-        view::sort_entries(&mut sorted, by_name());
-        harness::bench("sort_name_already_sorted", "is_sorted_check", n, || {
-            black_box(view::is_sorted_by(black_box(&sorted), by_name()));
-        });
-        harness::bench("sort_name_already_sorted", "clone_and_resort", n, || {
-            let mut v = black_box(sorted.clone());
-            view::sort_entries(&mut v, by_name());
-            black_box(v);
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_sort_columns() {
-    for n in SCALES {
-        let base = listing(n);
-        for (area, column) in [("sort_size", Column::Size), ("sort_type", Column::Type)] {
-            let sort = ColumnSort {
-                column,
-                descending: false,
-            };
-            harness::bench(area, "current", n, || {
-                let mut v = black_box(base.clone());
-                view::sort_entries(&mut v, sort);
-                black_box(v);
-            });
-            harness::bench(area, "unstable", n, || {
-                let mut v = black_box(base.clone());
-                v.sort_unstable_by(|a, b| view::column_order(a, b, sort));
-                black_box(v);
-            });
-            harness::bench(area, "index_sort", n, || {
-                black_box(index_sort(black_box(base.clone()), sort));
-            });
-            harness::bench(area, "threads8", n, || {
-                let mut v = black_box(base.clone());
-                threaded_sort(&mut v, sort);
-                black_box(v);
-            });
-        }
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
 fn bench_filter() {
     for n in SCALES {
         let entries = listing(n);
@@ -262,21 +190,6 @@ fn wildcard_alloc(pattern: &[char], name: &str) -> bool {
 fn bench_wildcard_and_typeahead() {
     for n in SCALES {
         let entries = listing(n);
-        let pattern = view::fold_wildcard("img_*photo ?.PNG");
-        harness::bench("select_wildcard", "current", n, || {
-            let hits = entries
-                .iter()
-                .filter(|e| view::wildcard_matches(black_box(&pattern), &e.name))
-                .count();
-            black_box(hits);
-        });
-        harness::bench("select_wildcard", "old_vec_per_name", n, || {
-            let hits = entries
-                .iter()
-                .filter(|e| wildcard_alloc(black_box(&pattern), &e.name))
-                .count();
-            black_box(hits);
-        });
         // Worst keystroke: nothing matches, so every name is visited.
         harness::bench("typeahead_miss", "current", n, || {
             black_box(view::typeahead_match_entries(
@@ -330,53 +243,6 @@ fn bench_path_index() {
     for n in SCALES {
         let entries = listing(n);
         let wanted = entries[n / 2].path.clone();
-        harness::bench("path_index_build", "current_pathbuf_keys", n, || {
-            let mut rows = HashMap::with_capacity(entries.len());
-            for (row, entry) in entries.iter().enumerate() {
-                rows.entry(entry.path.clone()).or_insert(row);
-            }
-            black_box(rows.get(&wanted));
-        });
-        harness::bench("path_index_build", "borrowed_path_keys", n, || {
-            let rows: HashMap<&Path, usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(row, e)| (e.path.as_path(), row))
-                .collect();
-            black_box(rows.get(wanted.as_path()));
-        });
-        harness::bench("path_index_build", "os_bytes_keys", n, || {
-            let rows: HashMap<&[u8], usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(row, e)| (e.path.as_os_str().as_bytes(), row))
-                .collect();
-            black_box(rows.get(wanted.as_os_str().as_bytes()));
-        });
-        harness::bench("path_index_build", "os_bytes_fnv", n, || {
-            let rows: HashMap<&[u8], usize, BuildHasherDefault<Fnv>> = entries
-                .iter()
-                .enumerate()
-                .map(|(row, e)| (e.path.as_os_str().as_bytes(), row))
-                .collect();
-            black_box(rows.get(wanted.as_os_str().as_bytes()));
-        });
-        harness::bench("path_index_build", "file_name_keys", n, || {
-            let rows: HashMap<&str, usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(row, e)| (e.name.as_str(), row))
-                .collect();
-            black_box(rows.get(entries[n / 2].name.as_str()));
-        });
-        harness::bench("path_index_build", "btree_os_bytes", n, || {
-            let rows: BTreeMap<&[u8], usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(row, e)| (e.path.as_os_str().as_bytes(), row))
-                .collect();
-            black_box(rows.get(wanted.as_os_str().as_bytes()));
-        });
         harness::bench("path_lookup_once", "linear_scan", n, || {
             black_box(
                 entries
@@ -400,57 +266,8 @@ fn bench_path_index() {
 fn bench_selection() {
     for n in SCALES {
         let entries = listing(n);
-        let all: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
         let mut tab = Tab::new(PathBuf::from("/home/user/Pictures/camera"));
         tab.set_entries(entries.clone());
-        harness::bench("select_all", "current", n, || {
-            tab.select_all_filtered();
-            black_box(tab.selected_paths.len());
-        });
-        harness::bench("select_all", "direct_hashset", n, || {
-            let set: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-            black_box(set.len());
-        });
-        // Each call flips between everything and nothing selected, so a pair averages both.
-        tab.clear_selection();
-        harness::bench("invert_selection", "current_x2", n, || {
-            tab.invert_selection_filtered();
-            tab.invert_selection_filtered();
-            black_box(tab.selected_paths.len());
-        });
-        let mut set = HashSet::new();
-        harness::bench("invert_selection", "old_clone_insert_x2", n, || {
-            for _ in 0..2 {
-                for entry in &entries {
-                    if !set.insert(entry.path.clone()) {
-                        set.remove(&entry.path);
-                    }
-                }
-            }
-            black_box(set.len());
-        });
-        harness::bench("ordered_selection", "current", n, || {
-            tab.selected_paths.clone_from(&all);
-            black_box(tab.ordered_selection());
-        });
-        harness::bench("ordered_selection", "old_stable_sort", n, || {
-            let mut paths: Vec<PathBuf> = all.iter().cloned().collect();
-            paths.sort();
-            black_box(paths);
-        });
-        harness::bench("ordered_selection", "os_bytes_sort", n, || {
-            let mut paths: Vec<PathBuf> = all.iter().cloned().collect();
-            paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-            black_box(paths);
-        });
-        harness::bench("ordered_selection", "listing_order_walk", n, || {
-            let paths: Vec<PathBuf> = entries
-                .iter()
-                .filter(|e| all.contains(&e.path))
-                .map(|e| e.path.clone())
-                .collect();
-            black_box(paths);
-        });
         harness::bench("rubber_band_update", "current", n, || {
             tab.band_begin(false);
             tab.band_update(Some((0, 20)), 40);
@@ -544,66 +361,6 @@ fn bench_type_detection() {
     }
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn bench_search_ranking() {
-    for n in SCALES {
-        let entries = listing(n);
-        harness::bench("search_rank_sort", "current_cached_key", n, || {
-            let mut rows: Vec<&Entry> = entries.iter().collect();
-            rows.sort_by_cached_key(|e| crate::search::result_order("photo", &e.name));
-            black_box(rows);
-        });
-        harness::bench("search_rank_sort", "uncached_key", n, || {
-            let mut rows: Vec<&Entry> = entries.iter().collect();
-            rows.sort_by_key(|e| crate::search::result_order("photo", &e.name));
-            black_box(rows);
-        });
-        harness::bench("search_rank_sort", "compare_without_fold_copy", n, || {
-            let mut rows: Vec<(u8, usize, &str)> = entries
-                .iter()
-                .map(|e| {
-                    (
-                        crate::search::rank_match("photo", &e.name).unwrap_or(u8::MAX),
-                        e.name.len(),
-                        e.name.as_str(),
-                    )
-                })
-                .collect();
-            rows.sort_unstable_by(|a, b| {
-                (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| {
-                    a.2.bytes()
-                        .map(|c| c.to_ascii_lowercase())
-                        .cmp(b.2.bytes().map(|c| c.to_ascii_lowercase()))
-                })
-            });
-            black_box(rows);
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_live_refresh() {
-    for n in SCALES {
-        let mut sorted = listing(n);
-        view::sort_entries(&mut sorted, by_name());
-        let mut tab = Tab::new(PathBuf::from("/home/user/Pictures/camera"));
-        tab.set_entries(sorted.clone());
-        tab.sort_entries(by_name());
-        harness::bench("refresh_unchanged", "current_merge_with_clone", n, || {
-            black_box(tab.apply_refresh(sorted.clone(), by_name()));
-        });
-        harness::bench("refresh_unchanged", "replace_listing", n, || {
-            tab.set_entries(sorted.clone());
-            black_box(tab.entries.len());
-        });
-        harness::bench("refresh_unchanged", "equality_check_with_clone", n, || {
-            black_box(sorted.clone() == tab.entries);
-        });
-    }
-}
-
 /// A private directory of `n` small files, removed on drop.
 struct Fixture(PathBuf);
 
@@ -640,30 +397,6 @@ fn bench_listing_and_stat() {
     for n in FS_SCALES {
         let fixture = Fixture::new("list", n);
         let dir = fixture.0.as_path();
-        harness::bench("open_folder", "current_streamed_names", n, || {
-            let mut rows = 0;
-            let _ = crate::list_directory_streamed(dir, false, |batch| {
-                rows += batch.len();
-                true
-            });
-            black_box(rows);
-        });
-        harness::bench("open_folder", "current_full_with_facts", n, || {
-            black_box(crate::list_directory(dir, false, crate::SortBy::Name).ok());
-        });
-        harness::bench("open_folder", "readdir_only", n, || {
-            black_box(fs::read_dir(dir).map(Iterator::count).ok());
-        });
-        harness::bench("open_folder", "readdir_with_metadata", n, || {
-            let total: u64 = fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.len())
-                .sum();
-            black_box(total);
-        });
 
         let mut rows = Vec::new();
         let _ = crate::list_directory_streamed(dir, false, |batch| {
@@ -743,6 +476,1278 @@ fn size_path_stack(dir: &Path) -> u64 {
     total
 }
 
+// ---- Areas compared across many implementations. Every variant must equal `current`. ----
+
+type Variant<'a, T> = (&'a str, Box<dyn FnMut() -> T + 'a>);
+
+/// A variant list; each push coerces its boxed closure to the list's result type.
+macro_rules! variants {
+    ($(($name:expr, $run:expr $(,)?)),* $(,)?) => {{
+        let mut list: Vec<Variant<'_, _>> = Vec::new();
+        $(list.push(($name, $run));)*
+        list
+    }};
+}
+
+/// Asserts every variant returns what `current` (first) returns, then times each.
+fn race<T: PartialEq>(area: &str, n: usize, mut variants: Vec<Variant<'_, T>>) {
+    let expected = (variants[0].1)();
+    for (name, run) in &mut variants {
+        assert!(run() == expected, "{area}/{name} differs from current");
+        harness::bench(area, name, n, || {
+            black_box(run());
+        });
+    }
+}
+
+fn merge_by<T>(a: Vec<T>, b: Vec<T>, order: impl Fn(&T, &T) -> Ordering) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let take_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => order(x, y) != Ordering::Greater,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return out,
+        };
+        out.extend(if take_a { a.next() } else { b.next() });
+    }
+}
+
+struct Ranked(Entry, ColumnSort);
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        view::column_order(&self.0, &other.0, self.1)
+    }
+}
+
+fn permute_swaps(mut entries: Vec<Entry>, sort: ColumnSort) -> Vec<Entry> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| view::column_order(&entries[a], &entries[b], sort));
+    for at in 0..order.len() {
+        let mut from = order[at];
+        while from < at {
+            from = order[from];
+        }
+        entries.swap(at, from);
+    }
+    entries
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_sort_areas() {
+    for n in SCALES {
+        let base = listing(n);
+        for (area, column) in [
+            ("sort_name", Column::Name),
+            ("sort_size", Column::Size),
+            ("sort_type", Column::Type),
+        ] {
+            let sort = ColumnSort {
+                column,
+                descending: false,
+            };
+            let base = &base;
+            let order = move |a: &Entry, b: &Entry| view::column_order(a, b, sort);
+            let mut variants: Vec<Variant<'_, Vec<Entry>>> = variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        view::sort_entries(&mut v, sort);
+                        v
+                    }),
+                ),
+                (
+                    "stable_comparator",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        v.sort_by(order);
+                        v
+                    }),
+                ),
+                (
+                    "unstable_comparator",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        v.sort_unstable_by(order);
+                        v
+                    }),
+                ),
+                (
+                    "index_sort",
+                    Box::new(move || index_sort(base.clone(), sort)),
+                ),
+                (
+                    "permute_swaps",
+                    Box::new(move || permute_swaps(base.clone(), sort)),
+                ),
+                (
+                    "threads8",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        threaded_sort(&mut v, sort);
+                        v
+                    }),
+                ),
+                (
+                    "partition_dirs_first",
+                    Box::new(move || {
+                        let (mut dirs, mut files): (Vec<Entry>, Vec<Entry>) =
+                            base.clone().into_iter().partition(|e| e.directory);
+                        dirs.sort_by(order);
+                        files.sort_by(order);
+                        dirs.append(&mut files);
+                        dirs
+                    }),
+                ),
+                (
+                    "binary_heap",
+                    Box::new(move || {
+                        let heap: BinaryHeap<Ranked> =
+                            base.clone().into_iter().map(|e| Ranked(e, sort)).collect();
+                        heap.into_sorted_vec().into_iter().map(|r| r.0).collect()
+                    }),
+                ),
+                (
+                    "btree_set",
+                    Box::new(move || {
+                        let set: BTreeSet<Ranked> =
+                            base.clone().into_iter().map(|e| Ranked(e, sort)).collect();
+                        set.into_iter().map(|r| r.0).collect()
+                    }),
+                ),
+                (
+                    "merge_halves",
+                    Box::new(move || {
+                        let mut left = base.clone();
+                        let mut right = left.split_off(left.len() / 2);
+                        left.sort_by(order);
+                        right.sort_by(order);
+                        merge_by(left, right, order)
+                    }),
+                ),
+                (
+                    "chunk64_then_stable",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        for part in v.chunks_mut(64) {
+                            part.sort_unstable_by(order);
+                        }
+                        v.sort_by(order);
+                        v
+                    }),
+                ),
+            ];
+            if column == Column::Name {
+                variants.push((
+                    "cached_natural_key",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        v.sort_by_cached_key(|e| {
+                            (!e.directory, natural_key(&e.name), e.name.clone())
+                        });
+                        v
+                    }),
+                ));
+            }
+            if column == Column::Size {
+                variants.push((
+                    "cached_size_key",
+                    Box::new(move || {
+                        let mut v = base.clone();
+                        v.sort_by_cached_key(|e| (!e.directory, e.size, e.name.clone()));
+                        v
+                    }),
+                ));
+            }
+            race(area, n, variants);
+        }
+        let mut sorted = base.clone();
+        view::sort_entries(&mut sorted, by_name());
+        harness::bench("sort_name_already_sorted", "is_sorted_check", n, || {
+            black_box(view::is_sorted_by(black_box(&sorted), by_name()));
+        });
+        harness::bench("sort_name_already_sorted", "clone_and_resort", n, || {
+            let mut v = black_box(sorted.clone());
+            view::sort_entries(&mut v, by_name());
+            black_box(v);
+        });
+    }
+}
+
+type RankKey = (u8, usize, String);
+
+fn rank_names<'a>(mut rows: Vec<(RankKey, &'a str)>) -> Vec<&'a str> {
+    rows.sort_unstable();
+    rows.into_iter().map(|row| row.1).collect()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_search_ranking() {
+    for n in SCALES {
+        let entries = listing(n);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let names = &names;
+        let key = |name: &str| crate::search::result_order("photo", name);
+        let decorated = move || names.iter().map(|&s| (key(s), s)).collect::<Vec<_>>();
+        race(
+            "search_rank_sort",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        let mut v = names.clone();
+                        v.sort_by_cached_key(|s| key(s));
+                        v
+                    }),
+                ),
+                (
+                    "uncached_key",
+                    Box::new(move || {
+                        let mut v = names.clone();
+                        v.sort_by_key(|s| key(s));
+                        v
+                    }),
+                ),
+                (
+                    "decorate_unstable",
+                    Box::new(move || rank_names(decorated())),
+                ),
+                (
+                    "decorate_stable",
+                    Box::new(move || {
+                        let mut v = decorated();
+                        v.sort();
+                        v.into_iter().map(|row| row.1).collect()
+                    }),
+                ),
+                (
+                    "compare_without_fold_copy",
+                    Box::new(move || {
+                        let mut v: Vec<(u8, usize, &str)> = names
+                            .iter()
+                            .map(|&s| {
+                                let rank = crate::search::rank_match("photo", s).unwrap_or(u8::MAX);
+                                (rank, s.chars().count(), s)
+                            })
+                            .collect();
+                        v.sort_unstable_by(|a, b| {
+                            (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| {
+                                a.2.bytes()
+                                    .map(|c| c.to_ascii_lowercase())
+                                    .cmp(b.2.bytes().map(|c| c.to_ascii_lowercase()))
+                            })
+                        });
+                        v.into_iter().map(|row| row.2).collect()
+                    }),
+                ),
+                (
+                    "btree_map",
+                    Box::new(move || {
+                        let map: BTreeMap<RankKey, &str> =
+                            names.iter().map(|&s| (key(s), s)).collect();
+                        map.into_values().collect()
+                    }),
+                ),
+                (
+                    "binary_heap",
+                    Box::new(move || {
+                        let mut heap: BinaryHeap<Reverse<(RankKey, &str)>> =
+                            names.iter().map(|&s| Reverse((key(s), s))).collect();
+                        let mut out = Vec::with_capacity(heap.len());
+                        while let Some(Reverse(row)) = heap.pop() {
+                            out.push(row.1);
+                        }
+                        out
+                    }),
+                ),
+                (
+                    "tier_buckets",
+                    Box::new(move || {
+                        let mut tiers: [Vec<(RankKey, &str)>; 4] = Default::default();
+                        for row in decorated() {
+                            tiers[usize::from(row.0.0.min(3))].push(row);
+                        }
+                        tiers.into_iter().flat_map(rank_names).collect()
+                    }),
+                ),
+                (
+                    "tier_length_btree_buckets",
+                    Box::new(move || {
+                        let mut buckets: BTreeMap<(u8, usize), Vec<(String, &str)>> =
+                            BTreeMap::new();
+                        for ((rank, len, lower), name) in decorated() {
+                            buckets.entry((rank, len)).or_default().push((lower, name));
+                        }
+                        buckets
+                            .into_values()
+                            .flat_map(|mut part| {
+                                part.sort_unstable();
+                                part.into_iter().map(|row| row.1)
+                            })
+                            .collect()
+                    }),
+                ),
+                (
+                    "merge_halves",
+                    Box::new(move || {
+                        let mut left = decorated();
+                        let mut right = left.split_off(left.len() / 2);
+                        left.sort_unstable();
+                        right.sort_unstable();
+                        merge_by(left, right, Ord::cmp)
+                            .into_iter()
+                            .map(|row| row.1)
+                            .collect()
+                    }),
+                ),
+                (
+                    "decorate_threads8",
+                    Box::new(move || {
+                        let chunk = names.len().div_ceil(8).max(1);
+                        let rows = thread::scope(|scope| {
+                            let workers: Vec<_> = names
+                                .chunks(chunk)
+                                .map(|part| {
+                                    scope.spawn(move || {
+                                        part.iter().map(|&s| (key(s), s)).collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            workers
+                                .into_iter()
+                                .filter_map(|w| w.join().ok())
+                                .flatten()
+                                .collect::<Vec<_>>()
+                        });
+                        rank_names(rows)
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+fn new_tab() -> Tab {
+    Tab::new(PathBuf::from("/home/user/Pictures/camera"))
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_select_all_and_order() {
+    for n in SCALES {
+        let entries = listing(n);
+        let entries = &entries;
+        let dir = Path::new("/home/user/Pictures/camera");
+        let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        let all: HashSet<PathBuf> = paths.iter().cloned().collect();
+        let (paths, all) = (&paths, &all);
+        let mut tab = new_tab();
+        tab.set_entries(entries.clone());
+        race(
+            "select_all",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        tab.select_all_filtered();
+                        std::mem::take(&mut tab.selected_paths)
+                    }),
+                ),
+                (
+                    "collect_direct",
+                    Box::new(move || {
+                        entries
+                            .iter()
+                            .map(|e| e.path.clone())
+                            .collect::<HashSet<_>>()
+                    }),
+                ),
+                (
+                    "with_capacity_insert",
+                    Box::new(move || {
+                        let mut set = HashSet::with_capacity(entries.len());
+                        for e in entries {
+                            set.insert(e.path.clone());
+                        }
+                        set
+                    }),
+                ),
+                (
+                    "grow_insert",
+                    Box::new(move || {
+                        let mut set = HashSet::new();
+                        for e in entries {
+                            set.insert(e.path.clone());
+                        }
+                        set
+                    }),
+                ),
+                (
+                    "vec_then_set",
+                    Box::new(move || {
+                        let rows: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+                        rows.into_iter().collect()
+                    }),
+                ),
+                (
+                    "cloned_path_slice",
+                    Box::new(move || paths.iter().cloned().collect()),
+                ),
+                ("set_clone", Box::new(move || all.clone())),
+                (
+                    "btree_then_set",
+                    Box::new(move || {
+                        let tree: BTreeSet<&Path> =
+                            entries.iter().map(|e| e.path.as_path()).collect();
+                        tree.into_iter().map(Path::to_path_buf).collect()
+                    }),
+                ),
+                (
+                    "join_dir_name",
+                    Box::new(move || entries.iter().map(|e| dir.join(&e.name)).collect()),
+                ),
+                (
+                    "os_string_rebuild",
+                    Box::new(move || {
+                        entries
+                            .iter()
+                            .map(|e| PathBuf::from(e.path.as_os_str().to_os_string()))
+                            .collect()
+                    }),
+                ),
+                (
+                    "threads8_clone",
+                    Box::new(move || {
+                        let chunk = entries.len().div_ceil(8).max(1);
+                        thread::scope(|scope| {
+                            let workers: Vec<_> = entries
+                                .chunks(chunk)
+                                .map(|part| {
+                                    scope.spawn(move || {
+                                        part.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            workers
+                                .into_iter()
+                                .filter_map(|w| w.join().ok())
+                                .flatten()
+                                .collect()
+                        })
+                    }),
+                ),
+            ],
+        );
+
+        let mut ordered = new_tab();
+        ordered.selected_paths.clone_from(all);
+        let mut listed_sorted: Vec<&PathBuf> = paths.iter().collect();
+        listed_sorted.sort();
+        let listed_sorted = &listed_sorted;
+        let owned = move || all.iter().cloned().collect::<Vec<PathBuf>>();
+        race(
+            "ordered_selection",
+            n,
+            variants![
+                ("current", Box::new(move || ordered.ordered_selection())),
+                (
+                    "stable_path_sort",
+                    Box::new(move || {
+                        let mut v = owned();
+                        v.sort();
+                        v
+                    }),
+                ),
+                (
+                    "unstable_path_sort",
+                    Box::new(move || {
+                        let mut v = owned();
+                        v.sort_unstable();
+                        v
+                    }),
+                ),
+                (
+                    "os_str_sort",
+                    Box::new(move || {
+                        let mut v = owned();
+                        v.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+                        v
+                    }),
+                ),
+                (
+                    "bytes_sort",
+                    Box::new(move || {
+                        let mut v = owned();
+                        v.sort_unstable_by(|a, b| {
+                            a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes())
+                        });
+                        v
+                    }),
+                ),
+                (
+                    "cached_byte_key",
+                    Box::new(move || {
+                        let mut v = owned();
+                        v.sort_by_cached_key(|p| p.as_os_str().as_bytes().to_vec());
+                        v
+                    }),
+                ),
+                (
+                    "btree_set",
+                    Box::new(move || {
+                        all.iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    }),
+                ),
+                (
+                    "binary_heap",
+                    Box::new(move || BinaryHeap::from(owned()).into_sorted_vec()),
+                ),
+                (
+                    "sort_refs_then_clone",
+                    Box::new(move || {
+                        let mut v: Vec<&PathBuf> = all.iter().collect();
+                        v.sort_unstable();
+                        v.into_iter().cloned().collect()
+                    }),
+                ),
+                (
+                    "presorted_listing_walk",
+                    Box::new(move || {
+                        listed_sorted
+                            .iter()
+                            .filter(|p| all.contains(**p))
+                            .map(|p| (*p).clone())
+                            .collect()
+                    }),
+                ),
+                (
+                    "merge_halves",
+                    Box::new(move || {
+                        let mut left = owned();
+                        let mut right = left.split_off(left.len() / 2);
+                        left.sort_unstable();
+                        right.sort_unstable();
+                        merge_by(left, right, Ord::cmp)
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+/// Two inversions from nothing selected: rows selected after the first, set after the second.
+type Flips = (usize, HashSet<PathBuf>);
+
+fn flip_twice<'a>(
+    mut invert: impl FnMut(&mut HashSet<PathBuf>) + 'a,
+) -> Box<dyn FnMut() -> Flips + 'a> {
+    Box::new(move || {
+        let mut set = HashSet::new();
+        invert(&mut set);
+        let first = set.len();
+        invert(&mut set);
+        (first, set)
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_invert_selection() {
+    for n in SCALES {
+        let entries = listing(n);
+        let entries = &entries;
+        let all: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        let all = &all;
+        let mut tab = new_tab();
+        tab.set_entries(entries.clone());
+        race(
+            "invert_selection",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        tab.invert_selection_filtered();
+                        let first = tab.selected_paths.len();
+                        tab.invert_selection_filtered();
+                        (first, std::mem::take(&mut tab.selected_paths))
+                    }),
+                ),
+                (
+                    "insert_clone_then_remove",
+                    flip_twice(move |set| {
+                        for e in entries {
+                            if !set.insert(e.path.clone()) {
+                                set.remove(&e.path);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "remove_then_insert",
+                    flip_twice(move |set| {
+                        for e in entries {
+                            if !set.remove(&e.path) {
+                                set.insert(e.path.clone());
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "contains_branch",
+                    flip_twice(move |set| {
+                        for e in entries {
+                            if set.contains(&e.path) {
+                                set.remove(&e.path);
+                            } else {
+                                set.insert(e.path.clone());
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "take_or_insert",
+                    flip_twice(move |set| {
+                        for e in entries {
+                            if set.take(&e.path).is_none() {
+                                set.insert(e.path.clone());
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "replace_then_remove",
+                    flip_twice(move |set| {
+                        for e in entries {
+                            if set.replace(e.path.clone()).is_some() {
+                                set.remove(&e.path);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "rebuild_complement",
+                    flip_twice(move |set| {
+                        *set = entries
+                            .iter()
+                            .filter(|e| !set.contains(&e.path))
+                            .map(|e| e.path.clone())
+                            .collect();
+                    }),
+                ),
+                (
+                    "symmetric_difference",
+                    flip_twice(move |set| {
+                        *set = set.symmetric_difference(all).cloned().collect();
+                    }),
+                ),
+                (
+                    "bitmap_then_materialize",
+                    flip_twice(move |set| {
+                        let keep: Vec<bool> =
+                            entries.iter().map(|e| !set.contains(&e.path)).collect();
+                        *set = entries
+                            .iter()
+                            .zip(keep)
+                            .filter(|(_, keep)| *keep)
+                            .map(|(e, _)| e.path.clone())
+                            .collect();
+                    }),
+                ),
+                (
+                    "empty_shortcut",
+                    flip_twice(move |set| {
+                        if set.is_empty() {
+                            set.clone_from(all);
+                        } else if set.len() == all.len() {
+                            set.clear();
+                        }
+                    }),
+                ),
+                (
+                    "vec_partition",
+                    flip_twice(move |set| {
+                        let (drop, add): (Vec<&Entry>, Vec<&Entry>) =
+                            entries.iter().partition(|e| set.contains(&e.path));
+                        for e in drop {
+                            set.remove(&e.path);
+                        }
+                        set.extend(add.into_iter().map(|e| e.path.clone()));
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+/// Greedy matcher over ASCII bytes.
+fn wildcard_bytes(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n, mut mark) = (0, 0, 0);
+    let mut star = None;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pattern.len()
+            && (pattern[p] == b'?' || pattern[p] == name[n].to_ascii_lowercase())
+        {
+            p += 1;
+            n += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+fn wildcard_recursive(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|at| wildcard_recursive(rest, &name[at..])),
+        Some((&c, rest)) => name.split_first().is_some_and(|(&first, tail)| {
+            (c == b'?' || c == first.to_ascii_lowercase()) && wildcard_recursive(rest, tail)
+        }),
+    }
+}
+
+fn wildcard_dp(pattern: &[u8], name: &[u8]) -> bool {
+    let mut row = vec![false; name.len() + 1];
+    row[0] = true;
+    for &c in pattern {
+        if c == b'*' {
+            for at in 1..row.len() {
+                row[at] |= row[at - 1];
+            }
+        } else {
+            for at in (1..row.len()).rev() {
+                row[at] = row[at - 1] && (c == b'?' || c == name[at - 1].to_ascii_lowercase());
+            }
+            row[0] = false;
+        }
+    }
+    row[name.len()]
+}
+
+/// Bit `i` set: the first `i` pattern bytes match the name read so far. Pattern under 64 bytes.
+fn wildcard_bits(pattern: &[u8], name: &[u8]) -> bool {
+    let close = |mut state: u64| {
+        for (i, &c) in pattern.iter().enumerate() {
+            if c == b'*' && state & (1 << i) != 0 {
+                state |= 1 << (i + 1);
+            }
+        }
+        state
+    };
+    let mut state = close(1);
+    for &byte in name {
+        let byte = byte.to_ascii_lowercase();
+        let mut next = 0;
+        for (i, &c) in pattern.iter().enumerate() {
+            if state & (1 << i) == 0 {
+                continue;
+            }
+            if c == b'*' {
+                next |= 1 << i;
+            } else if c == b'?' || c == byte {
+                next |= 1 << (i + 1);
+            }
+        }
+        state = close(next);
+    }
+    state & (1 << pattern.len()) != 0
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_select_wildcard() {
+    for n in SCALES {
+        let entries = listing(n);
+        let entries = &entries;
+        let pattern = view::fold_wildcard("img_*photo ?.PNG");
+        let pattern = &pattern;
+        let bytes: Vec<u8> = pattern.iter().map(|&c| c as u8).collect();
+        let bytes = &bytes;
+        let reversed: Vec<u8> = bytes.iter().rev().copied().collect();
+        let reversed = &reversed;
+        let folded: Vec<String> = entries
+            .iter()
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let folded = &folded;
+        let rows = move |matches: &dyn Fn(&str) -> bool| -> Vec<usize> {
+            (0..entries.len())
+                .filter(|&row| matches(&entries[row].name))
+                .collect()
+        };
+        race(
+            "select_wildcard",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || rows(&|s| view::wildcard_matches(pattern, s))),
+                ),
+                (
+                    "old_vec_per_name",
+                    Box::new(move || rows(&|s| wildcard_alloc(pattern, s))),
+                ),
+                (
+                    "ascii_bytes_greedy",
+                    Box::new(move || rows(&|s| wildcard_bytes(bytes, s.as_bytes()))),
+                ),
+                (
+                    "recursive",
+                    Box::new(move || rows(&|s| wildcard_recursive(bytes, s.as_bytes()))),
+                ),
+                (
+                    "dp_one_row",
+                    Box::new(move || rows(&|s| wildcard_dp(bytes, s.as_bytes()))),
+                ),
+                (
+                    "nfa_bitmask",
+                    Box::new(move || rows(&|s| wildcard_bits(bytes, s.as_bytes()))),
+                ),
+                (
+                    "reversed_greedy",
+                    Box::new(move || {
+                        rows(&|s| {
+                            let back: Vec<u8> = s.bytes().rev().collect();
+                            wildcard_bytes(reversed, &back)
+                        })
+                    }),
+                ),
+                (
+                    "suffix_reject_first",
+                    Box::new(move || {
+                        rows(&|s| {
+                            let s = s.as_bytes();
+                            s.len() >= 4
+                                && s[s.len() - 4..].eq_ignore_ascii_case(b".png")
+                                && wildcard_bytes(bytes, s)
+                        })
+                    }),
+                ),
+                (
+                    "prefolded_names",
+                    Box::new(move || {
+                        (0..folded.len())
+                            .filter(|&row| view::wildcard_matches(pattern, &folded[row]))
+                            .collect()
+                    }),
+                ),
+                (
+                    "lowercase_each_name",
+                    Box::new(move || rows(&|s| wildcard_bytes(bytes, s.to_lowercase().as_bytes()))),
+                ),
+                (
+                    "threads8",
+                    Box::new(move || {
+                        let chunk = entries.len().div_ceil(8).max(1);
+                        thread::scope(|scope| {
+                            let workers: Vec<_> = entries
+                                .chunks(chunk)
+                                .enumerate()
+                                .map(|(index, part)| {
+                                    scope.spawn(move || {
+                                        (0..part.len())
+                                            .filter(|&row| {
+                                                view::wildcard_matches(pattern, &part[row].name)
+                                            })
+                                            .map(|row| index * chunk + row)
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            workers
+                                .into_iter()
+                                .filter_map(|w| w.join().ok())
+                                .flatten()
+                                .collect()
+                        })
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+fn entry_hash(entry: &Entry) -> u64 {
+    let mut hasher = Fnv::default();
+    hasher.write(entry.path.as_os_str().as_bytes());
+    hasher.write(entry.name.as_bytes());
+    hasher.write(&entry.size.to_le_bytes());
+    hasher.write(&[
+        u8::from(entry.directory),
+        u8::from(entry.symlink),
+        u8::from(entry.locked),
+        u8::from(entry.facts_pending),
+    ]);
+    hasher.finish()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_refresh_unchanged() {
+    for n in SCALES {
+        let mut sorted = listing(n);
+        view::sort_entries(&mut sorted, by_name());
+        let sorted = &sorted;
+        let shown = sorted.clone();
+        let shown = &shown;
+        let mut tab = new_tab();
+        tab.set_entries(sorted.clone());
+        tab.sort_entries(by_name());
+        assert!(tab.entries == *sorted);
+        // Each variant receives its own copy of the new listing, as `apply_refresh` does.
+        let changed = move |differs: &dyn Fn(Vec<Entry>) -> bool| differs(sorted.clone());
+        race(
+            "refresh_unchanged",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || tab.apply_refresh(sorted.clone(), by_name())),
+                ),
+                ("vec_ne", Box::new(move || changed(&|new| new != *shown))),
+                (
+                    "iter_eq",
+                    Box::new(move || changed(&|new| !new.iter().eq(shown.iter()))),
+                ),
+                (
+                    "zip_any",
+                    Box::new(move || {
+                        changed(&|new| {
+                            new.len() != shown.len() || new.iter().zip(shown).any(|(a, b)| a != b)
+                        })
+                    }),
+                ),
+                (
+                    "reverse_compare",
+                    Box::new(move || {
+                        changed(&|new| {
+                            new.len() != shown.len()
+                                || new
+                                    .iter()
+                                    .rev()
+                                    .zip(shown.iter().rev())
+                                    .any(|(a, b)| a != b)
+                        })
+                    }),
+                ),
+                (
+                    "paths_then_rows",
+                    Box::new(move || {
+                        changed(&|new| {
+                            !new.iter()
+                                .map(|e| &e.path)
+                                .eq(shown.iter().map(|e| &e.path))
+                                || new != *shown
+                        })
+                    }),
+                ),
+                (
+                    "fingerprint_each_row",
+                    Box::new(move || {
+                        changed(&|new| !new.iter().map(entry_hash).eq(shown.iter().map(entry_hash)))
+                    }),
+                ),
+                (
+                    "path_map_lookup",
+                    Box::new(move || {
+                        changed(&|new| {
+                            let rows: HashMap<&[u8], &Entry> = shown
+                                .iter()
+                                .map(|e| (e.path.as_os_str().as_bytes(), e))
+                                .collect();
+                            new.len() != shown.len()
+                                || new
+                                    .iter()
+                                    .any(|e| rows.get(e.path.as_os_str().as_bytes()) != Some(&e))
+                        })
+                    }),
+                ),
+                (
+                    "sorted_merge_walk",
+                    Box::new(move || {
+                        changed(&|new| {
+                            let mut old = shown.iter().peekable();
+                            new.iter().any(|e| old.next() != Some(e)) || old.peek().is_some()
+                        })
+                    }),
+                ),
+                (
+                    "threads8_compare",
+                    Box::new(move || {
+                        changed(&|new| {
+                            let chunk = new.len().div_ceil(8).max(1);
+                            new.len() != shown.len()
+                                || thread::scope(|scope| {
+                                    let workers: Vec<_> = new
+                                        .chunks(chunk)
+                                        .zip(shown.chunks(chunk))
+                                        .map(|(a, b)| scope.spawn(move || a != b))
+                                        .collect();
+                                    workers.into_iter().any(|w| w.join().unwrap_or(true))
+                                })
+                        })
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+/// Rows of a listing as `(name, folder)`, in name order so walk order does not matter.
+type Names = Vec<(String, bool)>;
+
+fn named(mut rows: Names) -> Names {
+    rows.sort_unstable();
+    rows
+}
+
+fn entry_names(entries: Vec<Entry>) -> Names {
+    named(entries.into_iter().map(|e| (e.name, e.directory)).collect())
+}
+
+fn read_names(dir: &Path, is_dir: impl Fn(&fs::DirEntry) -> bool) -> Names {
+    named(
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), is_dir(&e)))
+            .collect(),
+    )
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_open_folder() {
+    for n in FS_SCALES {
+        let fixture = Fixture::new("open", n);
+        let dir = fixture.0.as_path();
+        let typed = |e: &fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
+        race(
+            "open_folder",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        let mut rows = Vec::new();
+                        let _ = crate::list_directory_streamed(dir, false, |batch| {
+                            rows.extend(batch);
+                            true
+                        });
+                        entry_names(rows)
+                    }),
+                ),
+                (
+                    "full_with_facts",
+                    Box::new(move || {
+                        entry_names(
+                            crate::list_directory(dir, false, crate::SortBy::Name)
+                                .unwrap_or_default(),
+                        )
+                    }),
+                ),
+                ("readdir_d_type", Box::new(move || read_names(dir, typed))),
+                (
+                    "readdir_metadata",
+                    Box::new(move || read_names(dir, |e| e.metadata().is_ok_and(|m| m.is_dir()))),
+                ),
+                (
+                    "readdir_symlink_metadata",
+                    Box::new(move || {
+                        read_names(dir, |e| {
+                            fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir())
+                        })
+                    }),
+                ),
+                (
+                    "readdir_path_is_dir",
+                    Box::new(move || read_names(dir, |e| e.path().is_dir())),
+                ),
+                (
+                    "readdir_stat_full",
+                    Box::new(move || {
+                        read_names(dir, |e| fs::metadata(e.path()).is_ok_and(|m| m.is_dir()))
+                    }),
+                ),
+                (
+                    "collect_then_type",
+                    Box::new(move || {
+                        let found: Vec<fs::DirEntry> =
+                            fs::read_dir(dir).into_iter().flatten().flatten().collect();
+                        named(
+                            found
+                                .iter()
+                                .map(|e| (e.file_name().to_string_lossy().into_owned(), typed(e)))
+                                .collect(),
+                        )
+                    }),
+                ),
+                (
+                    "btree_set",
+                    Box::new(move || {
+                        fs::read_dir(dir)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| (e.file_name().to_string_lossy().into_owned(), typed(&e)))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    }),
+                ),
+                (
+                    "threads8_metadata",
+                    Box::new(move || {
+                        let found: Vec<fs::DirEntry> =
+                            fs::read_dir(dir).into_iter().flatten().flatten().collect();
+                        let chunk = found.len().div_ceil(8).max(1);
+                        named(thread::scope(|scope| {
+                            let workers: Vec<_> = found
+                                .chunks(chunk)
+                                .map(|part| {
+                                    scope.spawn(move || {
+                                        part.iter()
+                                            .map(|e| {
+                                                (
+                                                    e.file_name().to_string_lossy().into_owned(),
+                                                    e.metadata().is_ok_and(|m| m.is_dir()),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            workers
+                                .into_iter()
+                                .filter_map(|w| w.join().ok())
+                                .flatten()
+                                .collect()
+                        }))
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+/// Size of one child and everything below it, without following links.
+fn child_size(child: &fs::DirEntry) -> u64 {
+    child.metadata().map_or(0, |meta| {
+        if meta.is_dir() {
+            meta.len() + size_recursive(&child.path())
+        } else {
+            meta.len()
+        }
+    })
+}
+
+fn size_threads(dir: &Path, threads: usize) -> u64 {
+    let children: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().collect();
+    let chunk = children.len().div_ceil(threads).max(1);
+    thread::scope(|scope| {
+        let workers: Vec<_> = children
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(child_size).sum::<u64>()))
+            .collect();
+        workers.into_iter().filter_map(|w| w.join().ok()).sum()
+    })
+}
+
+/// Walks folders in queue order; `newest_first` turns the queue into a stack.
+fn size_queue(dir: &Path, newest_first: bool) -> u64 {
+    let mut total = 0;
+    let mut queue = VecDeque::from([dir.to_path_buf()]);
+    while let Some(next) = if newest_first {
+        queue.pop_back()
+    } else {
+        queue.pop_front()
+    } {
+        for child in fs::read_dir(next).into_iter().flatten().flatten() {
+            let Ok(meta) = child.metadata() else {
+                continue;
+            };
+            total += meta.len();
+            if meta.is_dir() {
+                queue.push_back(child.path());
+            }
+        }
+    }
+    total
+}
+
+/// Keeps the directory iterators open on a stack instead of queueing paths.
+fn size_open_stack(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut open: Vec<fs::ReadDir> = fs::read_dir(dir).into_iter().collect();
+    while let Some(iter) = open.last_mut() {
+        let Some(child) = iter.next() else {
+            open.pop();
+            continue;
+        };
+        let Ok(child) = child else {
+            continue;
+        };
+        let Ok(meta) = child.metadata() else {
+            continue;
+        };
+        total += meta.len();
+        if meta.is_dir() {
+            open.extend(fs::read_dir(child.path()));
+        }
+    }
+    total
+}
+
+fn size_levels(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut level = vec![dir.to_path_buf()];
+    while !level.is_empty() {
+        let found: Vec<(u64, Option<PathBuf>)> = level
+            .iter()
+            .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+            .filter_map(|c| {
+                let meta = c.metadata().ok()?;
+                Some((meta.len(), meta.is_dir().then(|| c.path())))
+            })
+            .collect();
+        total += found.iter().map(|f| f.0).sum::<u64>();
+        level = found.into_iter().filter_map(|f| f.1).collect();
+    }
+    total
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_size_scan() {
@@ -757,40 +1762,196 @@ fn bench_size_scan() {
         }
         let dir = fixture.0.as_path();
         let gate = crate::scan_gate::ScanGate::new(false);
-        harness::bench("folder_size", "current", n, || {
-            black_box(crate::properties::recursive_size(dir, &gate).ok());
-        });
-        harness::bench("folder_size", "recursive_fn", n, || {
-            black_box(size_recursive(dir));
-        });
-        harness::bench("folder_size", "path_stack_lstat", n, || {
-            black_box(size_path_stack(dir));
-        });
-        harness::bench("folder_size", "threads_per_top_folder", n, || {
-            let children: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().collect();
-            let chunk = children.len().div_ceil(8).max(1);
-            let total: u64 = thread::scope(|scope| {
-                let workers: Vec<_> = children
-                    .chunks(chunk)
-                    .map(|part| {
-                        scope.spawn(move || {
-                            part.iter()
-                                .map(|child| {
-                                    child.metadata().map_or(0, |meta| {
-                                        if meta.is_dir() {
-                                            meta.len() + size_recursive(&child.path())
-                                        } else {
-                                            meta.len()
-                                        }
-                                    })
-                                })
-                                .sum::<u64>()
+        let gate = &gate;
+        // `recursive_size` counts the scanned folder itself too.
+        let root = fs::symlink_metadata(dir).map_or(0, |m| m.len());
+        race(
+            "folder_size",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || crate::properties::recursive_size(dir, gate).unwrap_or(0)),
+                ),
+                ("recursive_fn", Box::new(move || root + size_recursive(dir))),
+                (
+                    "path_stack_lstat",
+                    Box::new(move || root + size_path_stack(dir)),
+                ),
+                (
+                    "threads2_top",
+                    Box::new(move || root + size_threads(dir, 2)),
+                ),
+                (
+                    "threads4_top",
+                    Box::new(move || root + size_threads(dir, 4)),
+                ),
+                (
+                    "threads8_top",
+                    Box::new(move || root + size_threads(dir, 8)),
+                ),
+                ("bfs_queue", Box::new(move || root + size_queue(dir, false))),
+                ("dfs_deque", Box::new(move || root + size_queue(dir, true))),
+                (
+                    "open_iterator_stack",
+                    Box::new(move || root + size_open_stack(dir)),
+                ),
+                ("level_by_level", Box::new(move || root + size_levels(dir))),
+                (
+                    "iterator_sum",
+                    Box::new(move || {
+                        root + fs::read_dir(dir)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|c| child_size(&c))
+                            .sum::<u64>()
+                    }),
+                ),
+            ],
+        );
+    }
+}
+
+/// Builds an index of `(key, row)` and looks the probes up in it.
+fn index_with<'a, K: std::hash::Hash + Eq + 'a, S: std::hash::BuildHasher + Default>(
+    entries: &'a [Entry],
+    probes: &'a [Entry],
+    key: impl Fn(&'a Entry) -> K,
+) -> Vec<Option<usize>> {
+    let rows: HashMap<K, usize, S> = entries
+        .iter()
+        .enumerate()
+        .map(|(row, e)| (key(e), row))
+        .collect();
+    probes.iter().map(|p| rows.get(&key(p)).copied()).collect()
+}
+
+fn bytes_of(entry: &Entry) -> &[u8] {
+    entry.path.as_os_str().as_bytes()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_path_index_build() {
+    use std::hash::RandomState;
+    for n in SCALES {
+        let entries = listing(n);
+        let entries = &entries;
+        let mut probes = variants![
+            entries[0].clone(),
+            entries[n / 2].clone(),
+            entries[n - 1].clone(),
+        ];
+        probes.push(Entry::new(
+            PathBuf::from("/home/user/Pictures/camera/absent"),
+            "absent".to_owned(),
+            false,
+            false,
+            0,
+            None,
+        ));
+        let probes = &probes;
+        let mut tab = new_tab();
+        tab.set_entries(entries.clone());
+        race(
+            "path_index_build",
+            n,
+            variants![
+                (
+                    "current",
+                    Box::new(move || {
+                        *tab.path_index.get_mut() = None;
+                        probes.iter().map(|p| tab.entry_row_of(&p.path)).collect()
+                    }),
+                ),
+                (
+                    "pathbuf_keys",
+                    Box::new(move || {
+                        index_with::<PathBuf, RandomState>(entries, probes, |e| e.path.clone())
+                    }),
+                ),
+                (
+                    "borrowed_path_keys",
+                    Box::new(move || {
+                        index_with::<&Path, RandomState>(entries, probes, |e| e.path.as_path())
+                    }),
+                ),
+                (
+                    "owned_bytes_keys",
+                    Box::new(move || {
+                        index_with::<Vec<u8>, RandomState>(entries, probes, |e| {
+                            bytes_of(e).to_vec()
                         })
-                    })
-                    .collect();
-                workers.into_iter().filter_map(|w| w.join().ok()).sum()
-            });
-            black_box(total);
-        });
+                    }),
+                ),
+                (
+                    "borrowed_bytes_keys",
+                    Box::new(move || index_with::<&[u8], RandomState>(entries, probes, bytes_of)),
+                ),
+                (
+                    "borrowed_bytes_fnv",
+                    Box::new(move || {
+                        index_with::<&[u8], BuildHasherDefault<Fnv>>(entries, probes, bytes_of)
+                    }),
+                ),
+                (
+                    "file_name_keys",
+                    Box::new(move || {
+                        index_with::<&str, RandomState>(entries, probes, |e| e.name.as_str())
+                    }),
+                ),
+                (
+                    "file_name_fnv",
+                    Box::new(move || {
+                        index_with::<&str, BuildHasherDefault<Fnv>>(entries, probes, |e| {
+                            e.name.as_str()
+                        })
+                    }),
+                ),
+                (
+                    "btree_bytes",
+                    Box::new(move || {
+                        let rows: BTreeMap<&[u8], usize> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(row, e)| (bytes_of(e), row))
+                            .collect();
+                        probes
+                            .iter()
+                            .map(|p| rows.get(bytes_of(p)).copied())
+                            .collect()
+                    }),
+                ),
+                (
+                    "sorted_vec_binary_search",
+                    Box::new(move || {
+                        let mut rows: Vec<(&[u8], usize)> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(row, e)| (bytes_of(e), row))
+                            .collect();
+                        rows.sort_unstable();
+                        probes
+                            .iter()
+                            .map(|p| {
+                                rows.binary_search_by(|r| r.0.cmp(bytes_of(p)))
+                                    .ok()
+                                    .map(|at| rows[at].1)
+                            })
+                            .collect()
+                    }),
+                ),
+                (
+                    "linear_scan_no_index",
+                    Box::new(move || {
+                        probes
+                            .iter()
+                            .map(|p| entries.iter().position(|e| bytes_of(e) == bytes_of(p)))
+                            .collect()
+                    }),
+                ),
+            ],
+        );
     }
 }
