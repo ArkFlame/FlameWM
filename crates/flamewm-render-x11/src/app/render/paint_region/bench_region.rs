@@ -64,7 +64,7 @@ fn scene(count: usize) -> Vec<PaintCommand> {
         .collect()
 }
 
-/// Visits as the painter does: bounds recomputed for every command of every region.
+/// The former painter loop: bounds recomputed for every command of every region.
 fn cull_recompute(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
     let mut visits = 0;
     for region in regions {
@@ -78,16 +78,12 @@ fn cull_recompute(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
 }
 
 fn cull_cached_bounds(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
-    let bounds: Vec<Option<PixelRegion>> = commands
-        .iter()
-        .map(|command| command_bounds_at(command, VIEWPORT, 1.0))
-        .collect();
+    let Some(bounds) = region_command_bounds(commands, VIEWPORT, 1.0) else {
+        return 0;
+    };
     let mut visits = 0;
     for region in regions {
-        visits += bounds
-            .iter()
-            .filter(|b| b.is_some_and(|b| b.intersects(*region)))
-            .count() as u64;
+        visits += bounds.iter().filter(|b| !culled(**b, *region)).count() as u64;
     }
     visits
 }
@@ -116,13 +112,13 @@ fn bench_region_cull() {
         let commands_list = scene(commands);
         let strips = grid(regions, 50);
         let scale = commands * regions;
-        harness::bench("region_cull", "current", scale, || {
+        harness::bench("region_cull", "recompute", scale, || {
             black_box(cull_recompute(
                 black_box(&commands_list),
                 black_box(&strips),
             ));
         });
-        harness::bench("region_cull", "cached_bounds", scale, || {
+        harness::bench("region_cull", "current", scale, || {
             black_box(cull_cached_bounds(
                 black_box(&commands_list),
                 black_box(&strips),

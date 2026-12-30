@@ -264,9 +264,12 @@ pub(crate) fn scan_threads() -> usize {
 /// copies: the eager listing fill and `list_directory` discarded every cloned row before this split.
 /// A large fill runs on scoped threads; no row order is observable there, so `visible` is not read.
 pub fn fill_entry_facts_in_place(entries: &mut [Entry], visible: impl FnMut() -> Range<usize>, cancelled: impl FnMut() -> bool) -> bool {
-    let threads = scan_threads();
-    if threads > 1 && entries.len() >= PARALLEL_FILL_MIN && entries.iter().filter(|e| e.facts_pending).count() >= PARALLEL_FILL_MIN {
-        return fill_parallel(entries, threads, cancelled);
+    // Size first: `scan_threads` reads the CPU quota from the system, which a small folder need not pay.
+    if entries.len() >= PARALLEL_FILL_MIN && entries.iter().filter(|e| e.facts_pending).count() >= PARALLEL_FILL_MIN {
+        let threads = scan_threads();
+        if threads > 1 {
+            return fill_parallel(entries, threads, cancelled);
+        }
     }
     fill_pending_batches(entries, visible, cancelled, |_, _| true)
 }

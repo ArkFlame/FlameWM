@@ -115,6 +115,31 @@ fn merge_adjacent_regions(regions: &[PixelRegion]) -> Option<Vec<PixelRegion>> {
     out
 }
 
+/// Device bounds of every command, computed once per region repaint so each region replay only
+/// intersects. `Some(None)` marks a command with no pixels, which always replays. `None` means a
+/// command outside the region-paint subset.
+fn region_command_bounds(
+    commands: &[PaintCommand],
+    viewport: (u32, u32),
+    scale: f32,
+) -> Option<Vec<Option<PixelRegion>>> {
+    commands
+        .iter()
+        .map(|command| {
+            if super::damage_plan::no_pixel_command(command) {
+                Some(None)
+            } else {
+                super::damage_plan::command_bounds_at(command, viewport, scale).map(Some)
+            }
+        })
+        .collect()
+}
+
+/// Whether a command with these cached bounds is left out of the replay of `region`.
+fn culled(bounds: Option<PixelRegion>, region: PixelRegion) -> bool {
+    bounds.is_some_and(|bounds| !bounds.intersects(region))
+}
+
 fn with_cleanup(mut ops: Vec<RegionOp>) -> Vec<RegionOp> {
     ops.push(RegionOp::ResetDestinationClip);
     ops.push(RegionOp::ResetGcClip);
@@ -228,7 +253,7 @@ impl X11App {
         }
         // Validate before touching the backbuffer: bailing out after the clear below would leave
         // the region blank, so an unsupported command must fall back with the pixels intact.
-        {
+        let bounds = {
             let viewport = (self.width, self.height);
             let cached = self
                 .cached_paint
@@ -246,12 +271,8 @@ impl X11App {
             }) {
                 return Err("region paint refused at this scale".to_string());
             }
-            if cached.commands.iter().any(|command| {
-                !super::damage_plan::no_pixel_command(command)
-                    && super::damage_plan::command_bounds_at(command, viewport, scale).is_none()
-            }) {
-                return Err("unsupported command in region paint".to_string());
-            }
+            let bounds = region_command_bounds(cached.commands.as_slice(), viewport, scale)
+                .ok_or("unsupported command in region paint")?;
             // A node backdrop replays the blur the last full paint stored. Without that entry the
             // region cannot be painted exactly, so it falls back to Full before the backbuffer is touched.
             let uncached_blur = cached.commands.iter().any(|command| match command {
@@ -272,7 +293,8 @@ impl X11App {
             if uncached_blur {
                 return Err("node backdrop has no cached blur".to_string());
             }
-        }
+            bounds
+        };
         if self.xrender.is_none() {
             return Err("region paint needs the XRender backend".to_string());
         }
@@ -327,7 +349,8 @@ impl X11App {
                 }
                 RegionOp::PaintCommands(region) => {
                     self.region_text_clip = Some(region);
-                    let result = unsafe { self.paint_region_commands(region, document, scale) };
+                    let result =
+                        unsafe { self.paint_region_commands(region, &bounds, document, scale) };
                     self.region_text_clip = None;
                     match result {
                         Ok(count) => {
@@ -384,13 +407,15 @@ impl X11App {
     pub(super) unsafe fn paint_region_commands(
         &mut self,
         region: PixelRegion,
+        bounds: &[Option<PixelRegion>],
         document: &RuntimeDocument,
         scale: f32,
     ) -> Result<u64, String> {
         let Some(cached) = self.cached_paint.as_ref() else {
             return Err("paint_region has no cached paint".to_owned());
         };
-        let count = cached.commands.len();
+        // `bounds` was built from these commands by `paint_regions`, one entry per command.
+        let count = cached.commands.len().min(bounds.len());
         // One base pointer for the whole loop: `retained_command` re-opened the cache for every
         // command, and `paint` never replaces it.
         let commands = cached.commands.as_ptr();
@@ -398,22 +423,14 @@ impl X11App {
         // clip before the first `PaintCommands`. Drop entries a failed earlier replay left behind
         // (its `?` skipped the matching `PopClip`), which would clip this region to a stale rect.
         self.clip_stack.clear();
-        let viewport = (self.width, self.height);
         let mut visits = 0u64;
-        for index in 0..count {
+        for (index, &bound) in bounds.iter().enumerate().take(count) {
             // SAFETY: index is below the cached count; `paint` does not replace the cache.
             let command = unsafe { &*commands.add(index) };
-            // Commands that write no pixels (clips, the scrollbar track) always replay so the clip
-            // stack and ordering match the Full path.
-            let always = super::damage_plan::no_pixel_command(command);
-            if !always {
-                let bounds = super::damage_plan::command_bounds_at(command, viewport, scale);
-                let Some(bounds) = bounds else {
-                    return Err("unsupported command in region paint".to_string());
-                };
-                if !bounds.intersects(region) {
-                    continue;
-                }
+            // Commands that write no pixels (clips, the scrollbar track) have no bounds and always
+            // replay, so the clip stack and ordering match the Full path.
+            if culled(bound, region) {
+                continue;
             }
             visits += 1;
             if let PaintCommand::NodeBackdrop {
