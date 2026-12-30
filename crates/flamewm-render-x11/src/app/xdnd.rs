@@ -6,6 +6,9 @@
 //! on the normal event loop.
 
 mod incr;
+mod source;
+pub use source::pointer_over_foreign_window;
+use source::{DragAction, DragIcon, action_for_mask};
 
 use std::mem::MaybeUninit;
 use std::os::raw::{c_int, c_long, c_uint};
@@ -57,6 +60,7 @@ pub(crate) struct XdndAtoms {
     action_link: Atom,
     action_ask: Atom,
     type_list: Atom,
+    action_list: Atom,
     incr: Atom,
     uri_list: Atom,
     text_plain: Atom,
@@ -83,6 +87,7 @@ impl XdndAtoms {
             action_link: get("XdndActionLink"),
             action_ask: get("XdndActionAsk"),
             type_list: get("XdndTypeList"),
+            action_list: get("XdndActionList"),
             incr: get("INCR"),
             uri_list: get(protocol::URI_LIST),
             text_plain: get(protocol::TEXT_PLAIN),
@@ -827,6 +832,17 @@ impl X11App {
         // SAFETY: display and window are live; every out-pointer is a local.
         unsafe {
             let root = XRootWindow(display, self.screen);
+            let actions = [atoms.action_copy, atoms.action_move, atoms.action_link];
+            XChangeProperty(
+                display,
+                window,
+                atoms.action_list,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                actions.as_ptr().cast(),
+                3,
+            );
             XSetSelectionOwner(display, atoms.selection, window, CURRENT_TIME);
             if XGetSelectionOwner(display, atoms.selection) != window {
                 return Err("could not own XdndSelection".into());
@@ -844,7 +860,7 @@ impl X11App {
             );
             let mut deferred = Vec::new();
             let result = if grabbed == GRAB_SUCCESS {
-                self.drag_loop(atoms, &mut outgoing, &mut deferred)
+                self.drag_loop(atoms, &mut outgoing, &mut deferred, paths)
             } else {
                 Err(format!("pointer grab failed status={grabbed}"))
             };
@@ -874,12 +890,17 @@ impl X11App {
         atoms: XdndAtoms,
         (x, y): (c_int, c_int),
         time: Time,
+        action: DragAction,
         target: &mut Option<(Window, bool)>,
-        last_position: &mut Option<(c_int, c_int)>,
+        last_position: &mut Option<(c_int, c_int, DragAction)>,
     ) {
         let (display, window) = (self.display, self.window);
+        let requested = match action {
+            DragAction::Copy => atoms.action_copy,
+            DragAction::Move => atoms.action_move,
+            DragAction::Link => atoms.action_link,
+        };
         let uri = atoms.uri_list as c_long;
-        let plain = atoms.text_plain as c_long;
         // SAFETY: display is live.
         let found = unsafe { self.xdnd_target_at(x, y, atoms.aware) };
         if found.map(|f| f.0) != target.map(|t| t.0) {
@@ -897,14 +918,14 @@ impl X11App {
                         w,
                         atoms.enter,
                         window,
-                        [(version << 24) as c_long, uri, plain, 0],
+                        [(version << 24) as c_long, uri, 0, 0],
                     )
                 };
             }
             *last_position = None;
         }
         if let Some((w, _)) = *target
-            && *last_position != Some((x, y))
+            && *last_position != Some((x, y, action))
         {
             let packed = protocol::pack_position(x, y) as c_long;
             // SAFETY: display is live; the message carries only longs.
@@ -914,10 +935,10 @@ impl X11App {
                     w,
                     atoms.position,
                     window,
-                    [0, packed, time as c_long, atoms.action_copy as c_long],
+                    [0, packed, time as c_long, requested as c_long],
                 )
             };
-            *last_position = Some((x, y));
+            *last_position = Some((x, y, action));
         }
     }
 
@@ -929,11 +950,14 @@ impl X11App {
         atoms: XdndAtoms,
         outgoing: &mut incr::Outgoing,
         deferred: &mut Vec<XEvent>,
+        paths: &[PathBuf],
     ) -> Result<(), String> {
         let (display, window) = (self.display, self.window);
         // Target window and whether it last accepted the position.
         let mut target: Option<(Window, bool)> = None;
-        let mut last_position: Option<(c_int, c_int)> = None;
+        let mut last_position: Option<(c_int, c_int, DragAction)> = None;
+        // SAFETY: the display outlives the loop, which owns the icon.
+        let icon = unsafe { DragIcon::new(display) };
         let mut time: Time;
         let mut dropped: Option<(Window, Instant)> = None;
         // The grab generates no motion for the pointer's current position: target it now, or a release
@@ -951,9 +975,13 @@ impl X11App {
                     atoms,
                     (rx, ry),
                     CURRENT_TIME,
+                    action_for_mask(mask),
                     &mut target,
                     &mut last_position,
                 );
+                if let Some(icon) = &icon {
+                    icon.show((rx, ry), action_for_mask(mask), paths);
+                }
             }
         }
         // The root pointer grab is released only by this loop. A release that never arrives (lost
@@ -1011,10 +1039,18 @@ impl X11App {
                             atoms,
                             (motion.x_root, motion.y_root),
                             motion.time,
+                            action_for_mask(motion.state),
                             &mut target,
                             &mut last_position,
                         )
                     };
+                    if let Some(icon) = &icon {
+                        icon.show(
+                            (motion.x_root, motion.y_root),
+                            action_for_mask(motion.state),
+                            paths,
+                        );
+                    }
                 }
                 BUTTON_RELEASE => {
                     // SAFETY: the discriminator selects XButtonEvent.

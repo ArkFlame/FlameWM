@@ -491,6 +491,21 @@ pub(crate) fn handle_item(
             if !drag.moved && !threshold_passed(action.x - drag.start_x, action.y - drag.start_y) {
                 return Ok(());
             }
+            // Over another window the icon drag becomes an XDND drag of the files.
+            if !cfg!(test) && flamewm_ui_x11::pointer_over_foreign_window() {
+                let paths: Vec<_> = drag
+                    .originals
+                    .iter()
+                    .map(|original| original.path.clone())
+                    .filter(|path| path.is_absolute())
+                    .collect();
+                if !paths.is_empty() {
+                    state.item_drag = None;
+                    state.last_click = None;
+                    hide_drag_ghost(document, state)?;
+                    return document.begin_file_drag(paths);
+                }
+            }
             // Threshold transition: capture icon+label once, then project the
             // ghost; canonical desktop-item-N nodes stay untouched.
             if state.drag_ghost.is_none() {

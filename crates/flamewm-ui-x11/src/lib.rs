@@ -31,7 +31,9 @@ pub use flamewm_render_x11::{
     X11WindowIdentity, apply_cursor_appearance, apply_cursor_theme, release_free_heap,
     return_large_frees_to_system, safe_file_name, valid_bus_name, valid_object_path,
 };
-pub use flamewm_render_x11::{device_scale, from_x, from_x_u, to_x, to_x_u};
+pub use flamewm_render_x11::{
+    device_scale, from_x, from_x_u, pointer_over_foreign_window, to_x, to_x_u,
+};
 pub use flamewm_ui_document::appearance_tokens::{
     on_accent_color, project_appearance_tokens, project_nav_row_tokens, project_on_accent_token,
 };
