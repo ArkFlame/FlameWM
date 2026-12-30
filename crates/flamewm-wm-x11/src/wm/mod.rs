@@ -719,6 +719,7 @@ mod hot_corner;
 mod icons;
 mod keyboard_grab;
 mod keyboard_tile;
+mod launch_reads;
 mod manage;
 mod monitor_actions;
 mod outputs;
@@ -746,6 +747,8 @@ mod unredirect;
 // Alt+Tab thumbnail policy, provider and X11 source; driven by the switcher (see switcher.rs).
 #[cfg(test)]
 mod bench_stacking;
+#[cfg(test)]
+mod bench_switch;
 mod switcher_thumb_provider;
 mod switcher_thumb_x11;
 mod switcher_thumbs;

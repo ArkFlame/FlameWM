@@ -1,4 +1,5 @@
-use super::events::{clamp_external_desktop, external_desktop_target, typed_cardinal_first};
+use super::events::{clamp_external_desktop, external_desktop_target};
+use super::launch_reads::LaunchReads;
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use crate::client::FrameMap;
@@ -795,61 +796,26 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
 
-        // Initial-map order: read title/class/hints/icon/transient/type first.
-        let title = self
-            .read_title(window)
-            .unwrap_or_else(|_| "Application".to_owned());
-        let (wm_instance, wm_class) = self.wm_identity(window);
-        let (icon, icon_fallback) = self.read_native_frame_icon(window);
-        let transient_for = self.read_transient_for(window)?;
+        // Initial-map reads, all pipelined into one round trip.
+        let reads = self.read_launch_properties(window, adopt, kind);
+        let LaunchReads {
+            title,
+            wm_instance,
+            wm_class,
+            icon,
+            icon_fallback,
+            user_time,
+            startup_time,
+            saved_desktop,
+            hints,
+            ..
+        } = reads;
+        let transient_for = reads.transient_for?;
         // Read before any frame resource exists: a failed read must not leave one registered.
+        if let Some(state) = reads.net_wm_state {
+            self.store_net_wm_state(window, state?);
+        }
         let sticky = self.initial_state_sticky(window)?;
-        // Focus-on-map hints: `_NET_WM_USER_TIME` veto and the startup-notification launch time.
-        // Both reads are sent before either reply is awaited. Each keeps the semantics of its
-        // helper (`read_first_cardinal`, `read_startup_id`): a failed request reads as absent, and
-        // a startup id must be format 8 and UTF-8.
-        let user_time_cookie = self.conn.get_property(
-            false,
-            window,
-            self.atoms.net_wm_user_time,
-            AtomEnum::ANY,
-            0,
-            1,
-        );
-        let startup_id_cookie = self.conn.get_property(
-            false,
-            window,
-            self.atoms.net_startup_id,
-            AtomEnum::ANY,
-            0,
-            256,
-        );
-        // Adoption only: the desktop the previous instance published. It is requested here, before
-        // `set_client_workspace` overwrites `_NET_WM_DESKTOP` with this session's desktop.
-        let desktop_cookie = adopt.then(|| {
-            self.conn.get_property(
-                false,
-                window,
-                self.atoms.net_wm_desktop,
-                AtomEnum::CARDINAL,
-                0,
-                1,
-            )
-        });
-        let user_time = user_time_cookie
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
-        let startup_time = startup_id_cookie
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .filter(|reply| reply.format == 8)
-            .and_then(|reply| String::from_utf8(reply.value).ok())
-            .and_then(|id| focus_guard::startup_id_time(&id));
-        let saved_desktop = desktop_cookie
-            .and_then(Result::ok)
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| typed_cardinal_first(&reply));
         // Left on every desktop by the previous instance: sticky, even if `_NET_WM_STATE` lost it.
         let sticky = sticky || saved_desktop == Some(super::workspace::NET_WM_DESKTOP_ALL);
         // A transient normal or utility window centres over its parent instead of the pointer/cascade policy.
@@ -861,7 +827,6 @@ impl<C: Connection> Wm<'_, C> {
         // client. Such a window has no parent to follow, so it takes the pointer's output like a
         // top-level window instead of falling back to the primary output.
         let parent_managed = transient_for.is_some_and(|owner| self.clients.contains_key(&owner));
-        let hints = self.read_hints(window);
         let rule = self
             .window_config
             .borrow()
@@ -885,7 +850,7 @@ impl<C: Connection> Wm<'_, C> {
 
         let screen = self.screen();
         let frame = self.conn.generate_id()?;
-        let decoration = self.read_decoration(window, kind);
+        let decoration = self.adopt_decoration_hints(window, kind, reads.motif, reads.gtk);
         let extents = self.extents_for_decoration(decoration);
         let work_root = self.work_root();
         let placement_work = self.placement_work_area();
@@ -956,7 +921,7 @@ impl<C: Connection> Wm<'_, C> {
                 parent_managed,
                 hints,
             ))
-        .then(|| self.conn.query_pointer(screen.root).ok()?.reply().ok())
+        .then_some(reads.pointer)
         .flatten()
         .filter(|reply| reply.same_screen)
         .map(|reply| RootPoint::new(i32::from(reply.root_x), i32::from(reply.root_y)));
@@ -1543,15 +1508,15 @@ impl<C: Connection> Wm<'_, C> {
 
 /// The managed-window properties that qualify a client as the next focus target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FocusCandidate {
-    kind: WindowKind,
-    minimized: bool,
-    visible: bool,
+pub(super) struct FocusCandidate {
+    pub(super) kind: WindowKind,
+    pub(super) minimized: bool,
+    pub(super) visible: bool,
 }
 
 /// MRU walk shared by `unmanage` and `commit_minimize`: the first client that is normal,
 /// not minimized and visible on the current workspace, skipping `excluding`.
-fn pick_focus_candidate(
+pub(super) fn pick_focus_candidate(
     order: impl IntoIterator<Item = Window>,
     excluding: Window,
     candidate: impl Fn(Window) -> Option<FocusCandidate>,
