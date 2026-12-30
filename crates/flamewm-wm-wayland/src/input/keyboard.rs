@@ -334,6 +334,12 @@ fn is_super_keysym(code: u32) -> bool {
     code == KEYSYM_SUPER_L || code == KEYSYM_SUPER_R
 }
 
+/// Whether a Super press can become a tap. With Ctrl, Alt or Shift already held it is part of a
+/// chord, as on X11 (`is_bare_state`).
+fn super_press_arms(ctrl: bool, alt: bool, shift: bool) -> bool {
+    !(ctrl || alt || shift)
+}
+
 /// Whether the modified keysym needs its own name lookup. Equal keysym codes name the same key, so a
 /// second lookup would repeat the first one and only allocate.
 fn modified_name_needed(raw_code: Option<u32>, modified_code: u32) -> bool {
@@ -751,7 +757,7 @@ impl State {
                     }
                     if is_super {
                         // Bare Super: decided on release, so Super+x chords never also toggle the menu.
-                        state.super_tap = true;
+                        state.super_tap = super_press_arms(mods.ctrl, mods.alt, mods.shift);
                         state.super_forwarded = false;
                         return FilterResult::Intercept(None);
                     }
@@ -1148,7 +1154,15 @@ mod swallow_tests {
 
 #[cfg(test)]
 mod fallback_tests {
-    use super::{clear_stale_swallow, default_xkb_config, xkb_config};
+    use super::{clear_stale_swallow, default_xkb_config, super_press_arms, xkb_config};
+
+    #[test]
+    fn super_pressed_over_another_modifier_is_not_a_tap() {
+        assert!(super_press_arms(false, false, false));
+        assert!(!super_press_arms(true, false, false));
+        assert!(!super_press_arms(false, true, false));
+        assert!(!super_press_arms(false, false, true));
+    }
     use flamewm_api::settings::{DEFAULT_KEYBOARD_LAYOUT, KEYBOARD_LAYOUTS};
 
     /// The fallback keymap is a layout the list supports, so an unsupported saved value always

@@ -668,6 +668,9 @@ impl<C: Connection> Wm<'_, C> {
         // The Start menu must never open over the session lock. Both key feeds reach this point,
         // so the gate lives here and not at each call site.
         if super::super_tap::toggle_admitted(outcome, || self.session_is_locked()) {
+            if super::key_diag_enabled() {
+                eprintln!("flamewm: super tap toggles Start");
+            }
             self.changes.start_menu_toggle = true;
         }
     }

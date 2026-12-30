@@ -146,6 +146,8 @@ pub(crate) struct ShellLoop {
     /// Keyboard-highlighted row of the open row menu. `None` until a navigation key moves it, so no
     /// row looks active when the menu opens; a pointer hover is styled by the menu's `:hover` rule.
     pub(crate) overflow_row: Option<usize>,
+    /// Desktop shown at the last panel reconcile; tells a switch from an occupancy change.
+    pub(crate) popup_workspace: Option<usize>,
     /// Typed Wi-Fi password; its buffer is wiped on clear, pop and drop.
     pub(crate) network_secret: flamewm_shell::quick_controls::host::NetworkSecret,
     pub(crate) network_secret_request_id: Option<u64>,
@@ -382,6 +384,7 @@ impl ShellLoop {
             popup_machine: Default::default(),
             context_menu: None,
             overflow_row: None,
+            popup_workspace: None,
             network_secret: flamewm_shell::quick_controls::host::NetworkSecret::default(),
             network_secret_request_id: None,
             polkit_dialog: Default::default(),
