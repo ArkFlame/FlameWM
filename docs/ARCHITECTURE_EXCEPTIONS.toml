@@ -649,3 +649,10 @@ capability = "j11-g08-prefixed-env"
 reason = "The tray checks WAYLAND_DISPLAY and DISPLAY to wait for XWayland before claiming the tray."
 canonical_target = "crates/flamewm-xembed-tray/src/run.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-render-x11/src/app/xdnd/source.rs"
+capability = "j11-g01-move-resize-commits-geometry"
+reason = "The XDND drag icon is an override-redirect window that follows the pointer on its own display connection and is not a presenter surface, so it has no presenter geometry to commit."
+canonical_target = "crates/flamewm-render-x11/src/surface_controller.rs"
+remove_by = "0.3.0"
