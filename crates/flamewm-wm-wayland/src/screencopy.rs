@@ -960,8 +960,12 @@ mod tests {
     /// A dmabuf stand-in: a real fd whose inode is unique per call. The file is unlinked at once,
     /// so only the open descriptor keeps it alive.
     fn test_buffer(tag: &str) -> DmabufFrame {
-        let path =
-            std::env::temp_dir().join(format!("flamewm-export-test-{}-{tag}", std::process::id()));
+        static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "flamewm-export-test-{}-{sequence}-{tag}",
+            std::process::id()
+        ));
         let file = std::fs::File::create(&path).expect("create test buffer");
         // Sized to its 16-byte rows by 2 rows, as a real dmabuf of this geometry would be.
         file.set_len(32).expect("size test buffer");
