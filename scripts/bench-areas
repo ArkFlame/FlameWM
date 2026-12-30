@@ -6,7 +6,8 @@ set -uo pipefail
 out=$(realpath -m "$1"); shift
 (($#)) || set -- --workspace
 cd "$(dirname "$0")/.." || exit 1
-CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+# Measured with the production release profile; FLAMEWM_BENCH_FAST=1 trades accuracy for build time.
+[[ ${FLAMEWM_BENCH_FAST:-} ]] && export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
     cargo test --release --no-fail-fast "$@" --lib --bins --tests -- \
     --ignored bench_ --nocapture --test-threads=1 >"${out%.csv}.log" 2>&1
 status=$?
