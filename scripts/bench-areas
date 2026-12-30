@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Build once and run every `bench_*` test in the workspace; CSV rows go to the file named in $1.
+# Usage: scripts/bench-areas OUT.csv [cargo package args, default --workspace]
+set -uo pipefail
+[[ $# -ge 1 ]] || { sed -n '2,3p' "$0" >&2; exit 2; }
+out=$(realpath -m "$1"); shift
+(($#)) || set -- --workspace
+cd "$(dirname "$0")/.." || exit 1
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    cargo test --release --no-fail-fast "$@" --lib --bins --tests -- \
+    --ignored bench_ --nocapture --test-threads=1 >"${out%.csv}.log" 2>&1
+status=$?
+grep -o 'BENCH,.*' "${out%.csv}.log" >"$out"
+echo "exit=$status rows=$(wc -l <"$out") log=${out%.csv}.log"
+exit $status
