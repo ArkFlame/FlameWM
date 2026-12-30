@@ -56,6 +56,20 @@ fn bench_start_typing() {
     for scale in SCALES {
         let model = StartModel::new(applications(scale));
         let mut buffers = StartSearchBuffers::default();
+        let masks: Vec<u64> = model.entries.iter().map(entry_mask).collect();
+        let expected = collect_search(search_current, &model, &masks, &TYPED);
+        for (name, search) in SEARCH_VARIANTS.into_iter().skip(1) {
+            assert_eq!(
+                collect_search(search, &model, &masks, &TYPED),
+                expected,
+                "{name}"
+            );
+            harness::bench("start_typing", name, scale, || {
+                search(&model, &masks, &TYPED, &mut |found| {
+                    black_box(found);
+                });
+            });
+        }
         harness::bench("start_typing", "current", scale, || {
             for query in TYPED {
                 model.filter_view_into(StartCategory::All, black_box(query), &mut buffers);
@@ -181,6 +195,13 @@ fn bench_start_rebuild() {
     for scale in SCALES {
         let apps = applications(scale);
         let mut model = StartModel::new(apps.clone());
+        let expected = rebuild_current(&apps, &Built::default());
+        for (name, rebuild) in REBUILD_VARIANTS.into_iter().skip(1) {
+            assert!(rebuild(&apps, &expected) == expected, "{name}");
+            harness::bench("start_rebuild", name, scale, || {
+                black_box(rebuild(black_box(&apps), &expected));
+            });
+        }
         harness::bench("start_rebuild", "current_replace", scale, || {
             model.replace_applications(black_box(apps.clone()));
         });
@@ -216,7 +237,8 @@ const SEQUENCE: [&str; 12] = [
 ];
 
 type Ranked = Vec<(usize, (u8, usize))>;
-type Search = for<'a> fn(&'a StartModel, &[u64], &mut dyn FnMut(&[&'a DesktopApplication]));
+type Search =
+    for<'a> fn(&'a StartModel, &[u64], &[&'static str], &mut dyn FnMut(&[&'a DesktopApplication]));
 
 fn score_all(model: &StartModel, needle: &str, candidates: &[usize]) -> Ranked {
     candidates
@@ -241,10 +263,11 @@ fn refill<'a>(
 fn search_current<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut buffers = StartSearchBuffers::default();
-    for query in SEQUENCE {
+    for &query in queries {
         model.filter_view_into(StartCategory::All, black_box(query), &mut buffers);
         sink(buffers.results());
     }
@@ -253,10 +276,11 @@ fn search_current<'a>(
 fn search_full_stable<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let mut ranked = score_all(model, black_box(query), &model.sorted);
         ranked.sort_by_key(|&(_, score)| score);
         refill(model, &mut out, ranked.iter().map(|&(index, _)| index));
@@ -267,10 +291,11 @@ fn search_full_stable<'a>(
 fn search_full_unstable<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let mut ranked = score_all(model, black_box(query), &model.sorted);
         ranked.sort_unstable_by_key(|&(index, score)| (score, model.entries[index].alpha));
         refill(model, &mut out, ranked.iter().map(|&(index, _)| index));
@@ -281,11 +306,12 @@ fn search_full_unstable<'a>(
 fn search_rank_buckets<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
     let mut buckets: [Vec<(usize, usize)>; 8] = Default::default();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         buckets.iter_mut().for_each(Vec::clear);
         for &index in &model.sorted {
@@ -308,11 +334,12 @@ fn search_rank_buckets<'a>(
 fn search_packed_u64<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         keys.clear();
         keys.extend(model.entries.iter().filter_map(|entry| {
@@ -334,10 +361,11 @@ fn search_packed_u64<'a>(
 fn search_binary_heap<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<((u8, usize), usize)>> = model
             .entries
@@ -359,10 +387,11 @@ fn search_binary_heap<'a>(
 fn search_btree<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         let ordered: std::collections::BTreeMap<((u8, usize), usize), usize> = model
             .sorted
@@ -382,11 +411,12 @@ fn search_btree<'a>(
 fn search_binary_insert<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
     let mut ranked: Vec<((u8, usize), usize)> = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         ranked.clear();
         for &index in &model.sorted {
@@ -405,13 +435,14 @@ fn search_binary_insert<'a>(
 fn search_name_order_narrowing<'a>(
     model: &'a StartModel,
     _: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
     let mut candidates: Vec<usize> = Vec::new();
     let mut previous: &str = "";
     let mut ranked: Ranked = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         if previous.is_empty() || !(needle.len() > previous.len() && needle.starts_with(previous)) {
             candidates.clone_from(&model.sorted);
@@ -448,10 +479,11 @@ fn entry_mask(entry: &StartEntry) -> u64 {
 fn search_char_mask_prefilter<'a>(
     model: &'a StartModel,
     masks: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         let wanted = char_mask(needle);
         let mut ranked: Ranked = model
@@ -473,13 +505,14 @@ fn search_char_mask_prefilter<'a>(
 fn search_mask_and_narrowing<'a>(
     model: &'a StartModel,
     masks: &[u64],
+    queries: &[&'static str],
     sink: &mut dyn FnMut(&[&'a DesktopApplication]),
 ) {
     let mut out = Vec::new();
     let mut candidates: Vec<usize> = Vec::new();
     let mut previous: &str = "";
     let mut ranked: Ranked = Vec::new();
-    for query in SEQUENCE {
+    for &query in queries {
         let needle = black_box(query);
         if previous.is_empty() || !(needle.len() > previous.len() && needle.starts_with(previous)) {
             candidates.clone_from(&model.sorted);
@@ -505,9 +538,28 @@ fn search_mask_and_narrowing<'a>(
     }
 }
 
-fn collect_search<'m>(search: Search, model: &'m StartModel, masks: &[u64]) -> Vec<Vec<&'m str>> {
+const SEARCH_VARIANTS: [(&str, Search); 11] = [
+    ("current", search_current),
+    ("full_stable", search_full_stable),
+    ("full_unstable_alpha", search_full_unstable),
+    ("rank_buckets", search_rank_buckets),
+    ("packed_u64", search_packed_u64),
+    ("binary_heap", search_binary_heap),
+    ("btree", search_btree),
+    ("binary_insert", search_binary_insert),
+    ("name_order_narrowing", search_name_order_narrowing),
+    ("char_mask_prefilter", search_char_mask_prefilter),
+    ("mask_and_narrowing", search_mask_and_narrowing),
+];
+
+fn collect_search<'m>(
+    search: Search,
+    model: &'m StartModel,
+    masks: &[u64],
+    queries: &[&'static str],
+) -> Vec<Vec<&'m str>> {
     let mut all: Vec<Vec<&str>> = Vec::new();
-    search(model, masks, &mut |found| {
+    search(model, masks, queries, &mut |found| {
         all.push(found.iter().map(|app| app.id.as_str()).collect());
     });
     all
@@ -516,27 +568,19 @@ fn collect_search<'m>(search: Search, model: &'m StartModel, masks: &[u64]) -> V
 #[test]
 #[ignore = "benchmark"]
 fn bench_start_search_variants() {
-    let variants: [(&str, Search); 11] = [
-        ("current", search_current),
-        ("full_stable", search_full_stable),
-        ("full_unstable_alpha", search_full_unstable),
-        ("rank_buckets", search_rank_buckets),
-        ("packed_u64", search_packed_u64),
-        ("binary_heap", search_binary_heap),
-        ("btree", search_btree),
-        ("binary_insert", search_binary_insert),
-        ("name_order_narrowing", search_name_order_narrowing),
-        ("char_mask_prefilter", search_char_mask_prefilter),
-        ("mask_and_narrowing", search_mask_and_narrowing),
-    ];
+    let variants = SEARCH_VARIANTS;
     for scale in SCALES {
         let model = StartModel::new(applications(scale));
         let masks: Vec<u64> = model.entries.iter().map(entry_mask).collect();
-        let expected = collect_search(search_current, &model, &masks);
+        let expected = collect_search(search_current, &model, &masks, &SEQUENCE);
         for (name, search) in variants {
-            assert_eq!(collect_search(search, &model, &masks), expected, "{name}");
+            assert_eq!(
+                collect_search(search, &model, &masks, &SEQUENCE),
+                expected,
+                "{name}"
+            );
             harness::bench("start_search10", name, scale, || {
-                search(&model, &masks, &mut |found| {
+                search(&model, &masks, &SEQUENCE, &mut |found| {
                     black_box(found);
                 });
             });
@@ -548,6 +592,21 @@ fn bench_start_search_variants() {
 
 type Built = (Vec<StartEntry>, Vec<usize>);
 type Rebuild = fn(&[DesktopApplication], &Built) -> Built;
+
+const REBUILD_VARIANTS: [(&str, Rebuild); 12] = [
+    ("current", rebuild_current),
+    ("unstable_sort", rebuild_unstable),
+    ("borrowed_tuples", rebuild_borrowed_tuples),
+    ("cached_key", rebuild_cached_key),
+    ("prefix_u64", rebuild_prefix_u64),
+    ("btree_set", rebuild_btree),
+    ("binary_heap", rebuild_binary_heap),
+    ("previous_order", rebuild_previous_order),
+    ("first_byte_buckets", rebuild_first_byte_buckets),
+    ("ascii_fold", rebuild_ascii_fold),
+    ("fold_memo", rebuild_fold_memo),
+    ("reuse_entries", rebuild_reuse_entries),
+];
 
 fn with_alpha(mut entries: Vec<StartEntry>, sorted: Vec<usize>) -> Built {
     for (position, &index) in sorted.iter().enumerate() {
@@ -746,20 +805,7 @@ fn rebuild_reuse_entries(apps: &[DesktopApplication], previous: &Built) -> Built
 #[test]
 #[ignore = "benchmark"]
 fn bench_start_rebuild_variants() {
-    let variants: [(&str, Rebuild); 12] = [
-        ("current", rebuild_current),
-        ("unstable_sort", rebuild_unstable),
-        ("borrowed_tuples", rebuild_borrowed_tuples),
-        ("cached_key", rebuild_cached_key),
-        ("prefix_u64", rebuild_prefix_u64),
-        ("btree_set", rebuild_btree),
-        ("binary_heap", rebuild_binary_heap),
-        ("previous_order", rebuild_previous_order),
-        ("first_byte_buckets", rebuild_first_byte_buckets),
-        ("ascii_fold", rebuild_ascii_fold),
-        ("fold_memo", rebuild_fold_memo),
-        ("reuse_entries", rebuild_reuse_entries),
-    ];
+    let variants = REBUILD_VARIANTS;
     for scale in SCALES {
         let apps = applications(scale);
         let expected = rebuild_current(&apps, &Built::default());
@@ -767,6 +813,224 @@ fn bench_start_rebuild_variants() {
             assert!(rebuild(&apps, &expected) == expected, "{name}");
             harness::bench("start_rebuild10", name, scale, || {
                 black_box(rebuild(black_box(&apps), &expected));
+            });
+        }
+    }
+}
+
+// ---- extra start_field_score, start_rank_order and start_rebuild variants. ----
+
+type Scorer = fn(&str, &str, FieldTier) -> Option<(u8, usize)>;
+
+/// Tier rules shared by the scorers: `hit` is the substring offset, `fuzzy` the subsequence gaps.
+fn tiered(
+    field: &str,
+    needle: &str,
+    tier: FieldTier,
+    hit: Option<usize>,
+    fuzzy: impl FnOnce() -> Option<usize>,
+) -> Option<(u8, usize)> {
+    let lane = u8::from(tier != FieldTier::Name);
+    let (kind, gaps) = match hit {
+        Some(_) if tier == FieldTier::Incidental => (2, 0),
+        Some(0) => (0, 0),
+        Some(_) => {
+            let word = field
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word.starts_with(needle));
+            (if word { 1 } else { 2 }, 0)
+        }
+        None if tier == FieldTier::Incidental => return None,
+        None => (3, fuzzy()?),
+    };
+    Some((kind * 2 + lane, gaps))
+}
+
+fn score_find_offset(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    tiered(field, needle, tier, field.find(needle), || {
+        fuzzy_score(field, needle)
+    })
+}
+
+fn score_match_indices(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    let hit = field.match_indices(needle).next().map(|(at, _)| at);
+    tiered(field, needle, tier, hit, || fuzzy_score(field, needle))
+}
+
+fn score_byte_windows(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    let hit = field
+        .as_bytes()
+        .windows(needle.len().max(1))
+        .position(|window| window == needle.as_bytes());
+    tiered(field, needle, tier, hit, || fuzzy_score(field, needle))
+}
+
+fn score_mask_gate(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    let wanted = char_mask(needle);
+    if char_mask(field) & wanted != wanted {
+        return None;
+    }
+    score_find_offset(field, needle, tier)
+}
+
+fn score_all_chars_gate(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    if !needle.chars().all(|c| field.contains(c)) {
+        return None;
+    }
+    score_find_offset(field, needle, tier)
+}
+
+fn score_fuzzy_gate(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    let gaps = fuzzy_score(field, needle)?;
+    tiered(field, needle, tier, field.find(needle), || Some(gaps))
+}
+
+fn score_single_pass_fuzzy(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    tiered(field, needle, tier, field.find(needle), || {
+        let mut wanted = needle.chars().peekable();
+        let mut previous_end = None;
+        let mut gaps = 0;
+        for (at, ch) in field.char_indices() {
+            if wanted.next_if_eq(&ch).is_some() {
+                gaps += previous_end.map_or(0, |end| at - end);
+                previous_end = Some(at + ch.len_utf8());
+            }
+        }
+        wanted.peek().is_none().then_some(gaps)
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_start_field_score_variants() {
+    let variants: [(&str, Scorer); 8] = [
+        ("current", field_score),
+        ("find_offset", score_find_offset),
+        ("match_indices", score_match_indices),
+        ("byte_windows", score_byte_windows),
+        ("mask_gate", score_mask_gate),
+        ("all_chars_gate", score_all_chars_gate),
+        ("fuzzy_gate", score_fuzzy_gate),
+        ("single_pass_fuzzy", score_single_pass_fuzzy),
+    ];
+    for scale in SCALES {
+        let model = StartModel::new(applications(scale));
+        for needle in ["fire", "xqz"] {
+            for (name, scorer) in variants {
+                for entry in &model.entries {
+                    assert_eq!(
+                        scorer(&entry.name, needle, FieldTier::Name),
+                        field_score(&entry.name, needle, FieldTier::Name),
+                        "{name}"
+                    );
+                }
+                let label = format!("{name}_{needle}");
+                harness::bench("start_field_score", &label, scale, || {
+                    for entry in &model.entries {
+                        black_box(scorer(&entry.name, black_box(needle), FieldTier::Name));
+                    }
+                });
+            }
+        }
+    }
+}
+
+type Scored = [(usize, (u8, usize))];
+type Order = fn(&Scored, &[StartEntry]) -> Ranked;
+
+fn order_current(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    let mut ranked = scored.to_vec();
+    ranked.sort_unstable_by_key(|&(index, score)| (score, entries[index].alpha));
+    ranked
+}
+
+fn order_btree(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    scored
+        .iter()
+        .map(|&(index, score)| ((score, entries[index].alpha), (index, score)))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
+fn order_binary_heap(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    scored
+        .iter()
+        .map(|&(index, score)| (score, entries[index].alpha, index))
+        .collect::<std::collections::BinaryHeap<_>>()
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(score, _, index)| (index, score))
+        .collect()
+}
+
+fn order_precomputed_keys(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    let mut keys: Vec<((u8, usize), usize, usize)> = scored
+        .iter()
+        .map(|&(index, score)| (score, entries[index].alpha, index))
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|(score, _, index)| (index, score))
+        .collect()
+}
+
+fn order_packed_u128(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    let mut keys: Vec<(u128, usize)> = scored
+        .iter()
+        .enumerate()
+        .map(|(position, &(index, (rank, gaps)))| {
+            let key =
+                (u128::from(rank) << 96) | ((gaps as u128) << 32) | entries[index].alpha as u128;
+            (key, position)
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter().map(|(_, at)| scored[at]).collect()
+}
+
+fn order_rank_buckets(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    let mut buckets: [Ranked; 8] = Default::default();
+    for &item in scored {
+        buckets[usize::from(item.1.0)].push(item);
+    }
+    for bucket in &mut buckets {
+        bucket.sort_unstable_by_key(|&(index, (_, gaps))| (gaps, entries[index].alpha));
+    }
+    buckets.concat()
+}
+
+fn order_binary_insert(scored: &Scored, entries: &[StartEntry]) -> Ranked {
+    let mut ranked: Ranked = Vec::with_capacity(scored.len());
+    for &(index, score) in scored {
+        let key = (score, entries[index].alpha);
+        let at = ranked.partition_point(|&(other, s)| (s, entries[other].alpha) < key);
+        ranked.insert(at, (index, score));
+    }
+    ranked
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_start_rank_order_variants() {
+    let variants: [(&str, Order); 7] = [
+        ("current", order_current),
+        ("btree_map", order_btree),
+        ("binary_heap", order_binary_heap),
+        ("precomputed_keys", order_precomputed_keys),
+        ("packed_u128", order_packed_u128),
+        ("rank_buckets", order_rank_buckets),
+        ("binary_insert", order_binary_insert),
+    ];
+    for scale in SCALES {
+        let model = StartModel::new(applications(scale));
+        let mut scored = score_all(&model, "e", &model.sorted);
+        scored.sort_unstable_by_key(|&(index, _)| index);
+        let expected = order_current(&scored, &model.entries);
+        for (name, order) in variants {
+            assert_eq!(order(&scored, &model.entries), expected, "{name}");
+            harness::bench("start_rank_order", name, scale, || {
+                black_box(order(black_box(&scored), &model.entries));
             });
         }
     }

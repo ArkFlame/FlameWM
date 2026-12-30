@@ -253,3 +253,130 @@ fn bench_clock_schedule() {
         ));
     });
 }
+
+type Merge = fn(&[String], &[String]) -> dock::DockLayout;
+
+fn merge_current(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    dock::merge_dock(pinned, running, true)
+}
+
+/// Same merge as production, with the identity test supplied by the variant.
+fn merge_with(
+    pinned: &[String],
+    running: &[String],
+    mut same: impl FnMut(&str, &str) -> bool,
+) -> dock::DockLayout {
+    let mut entries: Vec<dock::DockEntry> = Vec::with_capacity(pinned.len() + running.len());
+    for id in pinned {
+        if id.is_empty() || entries.iter().any(|entry| same(id, &entry.app_id)) {
+            continue;
+        }
+        entries.push(dock::DockEntry {
+            app_id: id.clone(),
+            pinned: true,
+            running: running.iter().any(|other| same(id, other)),
+        });
+    }
+    let pinned_count = entries.len();
+    for id in running {
+        if id.is_empty() || entries.iter().any(|entry| same(id, &entry.app_id)) {
+            continue;
+        }
+        entries.push(dock::DockEntry {
+            app_id: id.clone(),
+            pinned: false,
+            running: true,
+        });
+    }
+    let separator_after =
+        (pinned_count > 0 && entries.len() > pinned_count).then(|| pinned_count - 1);
+    dock::DockLayout {
+        entries,
+        separator_after,
+        trash_separator_after: None,
+        overflow: 0,
+        hidden_pins: Vec::new(),
+    }
+}
+
+fn known_ids<'a>(pinned: &'a [String], running: &'a [String]) -> Vec<&'a str> {
+    pinned.iter().chain(running).map(String::as_str).collect()
+}
+
+fn same_among(left: &str, right: &str, known: &[&str]) -> bool {
+    flamewm_api::app_identity::same_identity_among(left, right, known)
+}
+
+fn merge_sorted_known(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    let mut known = known_ids(pinned, running);
+    known.sort_unstable();
+    known.dedup();
+    merge_with(pinned, running, |a, b| same_among(a, b, &known))
+}
+
+fn merge_equal_shortcut(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    let known = known_ids(pinned, running);
+    merge_with(pinned, running, |a, b| a == b || same_among(a, b, &known))
+}
+
+fn merge_unique_running(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<String> = running
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    dock::merge_dock(pinned, &unique, true)
+}
+
+fn merge_btree_unique_running(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<String> = running
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    dock::merge_dock(pinned, &unique, true)
+}
+
+fn merge_memo_identity(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    let known = known_ids(pinned, running);
+    let mut memo: HashMap<(String, String), bool> = HashMap::new();
+    merge_with(pinned, running, |a, b| {
+        *memo
+            .entry((a.to_owned(), b.to_owned()))
+            .or_insert_with(|| same_among(a, b, &known))
+    })
+}
+
+/// Exact ids only: equal to production while no id is an alias of another.
+fn merge_exact_ids(pinned: &[String], running: &[String]) -> dock::DockLayout {
+    merge_with(pinned, running, |a, b| a == b)
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_dock_update_variants() {
+    let variants: [(&str, Merge); 7] = [
+        ("current", merge_current),
+        ("sorted_known", merge_sorted_known),
+        ("equal_shortcut", merge_equal_shortcut),
+        ("unique_running_hash", merge_unique_running),
+        ("unique_running_btree", merge_btree_unique_running),
+        ("memo_identity", merge_memo_identity),
+        ("exact_ids_only", merge_exact_ids),
+    ];
+    for scale in SCALES {
+        let pinned: Vec<String> = (0..8).map(|index| format!("app{index}")).collect();
+        let running: Vec<String> = (0..scale)
+            .map(|index| format!("app{}", index % 16))
+            .collect();
+        let expected = merge_current(&pinned, &running);
+        for (name, merge) in variants {
+            assert_eq!(merge(&pinned, &running), expected, "{name}");
+            harness::bench("dock_update", name, scale, || {
+                black_box(merge(black_box(&pinned), &running));
+            });
+        }
+    }
+}
