@@ -25,6 +25,9 @@ pub mod view;
 pub mod wake;
 pub mod wake_timer;
 
+#[cfg(test)]
+mod bench_terminal;
+
 extern crate self as flamewm_terminal;
 
 /// The application entry point, compiled into this library so the multi-call `flamewm-apps`

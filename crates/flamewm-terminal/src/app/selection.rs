@@ -76,6 +76,73 @@ fn word_bounds_cells(line: &[crate::screen::Cell], col: usize) -> Option<(usize,
     Some((start, end))
 }
 
+/// The text `span` covers on `screen`, soft-wrapped rows joined and trailing blanks trimmed.
+fn selection_text(screen: &crate::screen::Screen, span: Span) -> String {
+    // Built straight into the pane's buffer: one allocation for the whole selection, not one per line plus a
+    // joined copy handed back to the caller.
+    let mut out = String::new();
+    let mut first = true;
+    // A row that ended at the margin continues on the next one: its text joins without a newline.
+    let mut previous_wrapped = false;
+    // One decoded-line buffer for the whole selection: copying a long scrollback range no longer allocates a
+    // `Line` per selected line.
+    let mut decoded = crate::screen::Line::new();
+    for index in span.start.0..=span.end.0 {
+        // A live row is borrowed straight from the grid; only a scrollback line is decoded into the reused buffer,
+        // so copying the visible screen no longer duplicates its cells first.
+        let line: &[crate::screen::Cell] = if let Some(line) = screen.live_line(index) {
+            line
+        } else {
+            if !screen.line_abs_into(index, &mut decoded) {
+                continue;
+            }
+            decoded.as_slice()
+        };
+        if !first && !previous_wrapped {
+            out.push('\n');
+        }
+        first = false;
+        let wrapped = line
+            .last()
+            .is_some_and(|cell| cell.attrs & crate::screen::attr::WRAPPED != 0);
+        previous_wrapped = wrapped;
+        let mut from = if index == span.start.0 {
+            span.start.1
+        } else {
+            0
+        };
+        // A selection beginning on a wide glyph's spacer still includes that glyph.
+        if from > 0
+            && line
+                .get(from)
+                .is_some_and(|cell| cell.attrs & crate::screen::attr::SPACER != 0)
+        {
+            from -= 1;
+        }
+        let to = if index == span.end.0 {
+            span.end.1
+        } else {
+            line.len().saturating_sub(1)
+        };
+        let line_start = out.len();
+        #[allow(clippy::needless_range_loop)]
+        for col in from..=to.min(line.len().saturating_sub(1)) {
+            let cell = &line[col];
+            if cell.attrs & crate::screen::attr::SPACER == 0 {
+                out.push(cell.ch);
+                out.extend(screen.combining_marks(cell).iter().copied());
+            }
+        }
+        // Trim this line's trailing blanks only, so a later empty line still adds its own newline. A wrapped row keeps
+        // them: a blank at the margin is text the next row continues.
+        if !wrapped {
+            let trimmed = out[line_start..].trim_end().len();
+            out.truncate(line_start + trimmed);
+        }
+    }
+    out
+}
+
 impl super::Pane {
     /// Clears the selection and drag anchor when the capped scrollback dropped lines since the last check, or when the
     /// screen switched between primary and alternate. Dropped lines renumber every absolute index the selection holds,
@@ -130,70 +197,7 @@ impl App {
         let Some(span) = pane.selection else {
             return false;
         };
-        let screen = &pane.session.screen;
-        // Built straight into the pane's buffer: one allocation for the whole selection, not one per line plus a
-        // joined copy handed back to the caller.
-        let mut out = String::new();
-        let mut first = true;
-        // A row that ended at the margin continues on the next one: its text joins without a newline.
-        let mut previous_wrapped = false;
-        // One decoded-line buffer for the whole selection: copying a long scrollback range no longer allocates a
-        // `Line` per selected line.
-        let mut decoded = crate::screen::Line::new();
-        for index in span.start.0..=span.end.0 {
-            // A live row is borrowed straight from the grid; only a scrollback line is decoded into the reused buffer,
-            // so copying the visible screen no longer duplicates its cells first.
-            let line: &[crate::screen::Cell] = if let Some(line) = screen.live_line(index) {
-                line
-            } else {
-                if !screen.line_abs_into(index, &mut decoded) {
-                    continue;
-                }
-                decoded.as_slice()
-            };
-            if !first && !previous_wrapped {
-                out.push('\n');
-            }
-            first = false;
-            let wrapped = line
-                .last()
-                .is_some_and(|cell| cell.attrs & crate::screen::attr::WRAPPED != 0);
-            previous_wrapped = wrapped;
-            let mut from = if index == span.start.0 {
-                span.start.1
-            } else {
-                0
-            };
-            // A selection beginning on a wide glyph's spacer still includes that glyph.
-            if from > 0
-                && line
-                    .get(from)
-                    .is_some_and(|cell| cell.attrs & crate::screen::attr::SPACER != 0)
-            {
-                from -= 1;
-            }
-            let to = if index == span.end.0 {
-                span.end.1
-            } else {
-                line.len().saturating_sub(1)
-            };
-            let line_start = out.len();
-            #[allow(clippy::needless_range_loop)]
-            for col in from..=to.min(line.len().saturating_sub(1)) {
-                let cell = &line[col];
-                if cell.attrs & crate::screen::attr::SPACER == 0 {
-                    out.push(cell.ch);
-                    out.extend(screen.combining_marks(cell).iter().copied());
-                }
-            }
-            // Trim this line's trailing blanks only, so a later empty line still adds its own newline. A wrapped row keeps
-            // them: a blank at the margin is text the next row continues.
-            if !wrapped {
-                let trimmed = out[line_start..].trim_end().len();
-                out.truncate(line_start + trimmed);
-            }
-        }
-        pane.selection_text = out;
+        pane.selection_text = selection_text(&pane.session.screen, span);
         true
     }
 
@@ -449,3 +453,6 @@ mod tests {
         assert!(bytes.ends_with(b"\x1b[201~"));
     }
 }
+
+#[cfg(test)]
+mod bench_selection;
