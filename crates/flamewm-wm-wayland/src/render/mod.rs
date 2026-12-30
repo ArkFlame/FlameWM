@@ -794,7 +794,7 @@ pub fn output_lock_elements(
     output: &smithay::output::Output,
     renderer: &mut GlowRenderer,
 ) -> Vec<Elem> {
-    match state.lock_surface_on(output) {
+    let elements = match state.lock_surface_on(output) {
         Some(surface) => surface_elements(
             renderer,
             surface.wl_surface(),
@@ -803,7 +803,8 @@ pub fn output_lock_elements(
             output.current_scale().fractional_scale(),
         ),
         None => vec![lock_cover_placeholder(state, output)],
-    }
+    };
+    under_veil(brightness_veil(state, output, Point::default()), elements)
 }
 
 /// Runs the dead-surface sweep only on a full scene rebuild. Cursor-only paints reuse the cached
@@ -1711,6 +1712,39 @@ fn append_blue_light_veil<T>(out: &mut Vec<T>, veil: Option<T>) {
     out.extend(veil);
 }
 
+/// The black overlay that carries an output's brightness, idle dim included, when its gamma table
+/// cannot. Lock frames draw it too, so locking never brightens a dimmed screen.
+fn brightness_veil(
+    state: &State,
+    output: &smithay::output::Output,
+    loc: Point<i32, Physical>,
+) -> Option<Elem> {
+    // The store check keeps the name lookup off the frame when no output is dimmed.
+    if !state.output_brightness.any_veil_dim() {
+        return None;
+    }
+    let connector = output.name();
+    let percent = state.output_brightness.veil_dim_percent(&connector);
+    (percent > 0).then(|| {
+        let size = output
+            .current_mode()
+            .map_or_else(|| state.physical_output_size(), |mode| mode.size);
+        Elem::Solid(stable_solid(
+            SolidKey::VeilDim(connector, size.w, size.h),
+            Rectangle::new(loc, (size.w, size.h).into()),
+            [0.0, 0.0, 0.0, f32::from(percent) / 100.0],
+        ))
+    })
+}
+
+/// Puts `veil` in front of `elements`; Smithay draws front-to-back, so the first element is topmost.
+fn under_veil<T>(veil: Option<T>, mut elements: Vec<T>) -> Vec<T> {
+    if let Some(veil) = veil {
+        elements.insert(0, veil);
+    }
+    elements
+}
+
 /// RGB carries multiplicative gains. Alpha stays below one so Smithay keeps blending enabled.
 fn blue_light_color(intensity: u8) -> [f32; 4] {
     let kelvin = flamewm_api::blue_light::kelvin_for_intensity(intensity);
@@ -1849,26 +1883,11 @@ fn scene_elements_with(
         None
     };
     append_blue_light_veil(out, veil);
-    // An output whose gamma table cannot carry its brightness gain dims through a black overlay at
-    // (100 - level)%. It sits beside the blue veil, in front of the windows it dims. The store check
-    // keeps the name lookup off the frame when no output is dimmed.
-    let dim = if !capture && state.output_brightness.any_veil_dim() {
-        let connector = output.name();
-        let percent = state.output_brightness.veil_dim_percent(&connector);
-        (percent > 0).then(|| {
-            let size = output
-                .current_mode()
-                .map_or_else(|| state.physical_output_size(), |mode| mode.size);
-            Elem::Solid(stable_solid(
-                SolidKey::VeilDim(connector, size.w, size.h),
-                Rectangle::new(visible.loc, (size.w, size.h).into()),
-                [0.0, 0.0, 0.0, f32::from(percent) / 100.0],
-            ))
-        })
-    } else {
-        None
-    };
-    out.extend(dim);
+    out.extend(
+        (!capture)
+            .then(|| brightness_veil(state, output, visible.loc))
+            .flatten(),
+    );
     // The overview's thumbnails, ring and backdrop sit above the walk, below the veils.
     if overview_here {
         overview_paint::append_overview(state, renderer, out, scale, visible);
@@ -2481,14 +2500,20 @@ fn render_into(
     let (elements, cache_key) =
         match crate::session_lock::screen_for(state.session_locked, state.lock_surface()) {
             Screen::Lock(surface) => (
-                surface_elements(backend.renderer(), surface.wl_surface(), 0, 0, scene_scale),
+                under_veil(
+                    brightness_veil(state, &state.output, Point::default()),
+                    surface_elements(backend.renderer(), surface.wl_surface(), 0, 0, scene_scale),
+                ),
                 None,
             ),
             Screen::Blank => (
-                vec![solid_lock_cover(
-                    state.output.name(),
-                    Rectangle::from_size(size),
-                )],
+                under_veil(
+                    brightness_veil(state, &state.output, Point::default()),
+                    vec![solid_lock_cover(
+                        state.output.name(),
+                        Rectangle::from_size(size),
+                    )],
+                ),
                 None,
             ),
             Screen::Desktop => {
@@ -3577,6 +3602,12 @@ mod physical_point_guard {
 #[cfg(test)]
 mod lock_cover_placeholder_tests {
     use super::*;
+
+    #[test]
+    fn the_veil_sits_in_front_of_the_lock_frame() {
+        assert_eq!(under_veil(Some("veil"), vec!["lock"]), ["veil", "lock"]);
+        assert_eq!(under_veil(None, vec!["lock"]), ["lock"]);
+    }
 
     #[test]
     fn a_placeholder_fills_the_reported_output_mode() {
