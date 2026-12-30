@@ -31,6 +31,8 @@ use flamewm_equalizer::owner::Owner;
 use flamewm_equalizer::settings::Settings;
 use flamewm_integrations_linux::pulse::PulseAdapter;
 
+use crate::governor::{Governor, Settle};
+
 /// Name of the filter's playback stream; it is plumbing, not an application, so it is hidden.
 const FILTER_STREAM_NAME: &str = "FlameWM Equalizer";
 /// The monitor source `PipeWire` derives from the filter's sink.
@@ -39,8 +41,6 @@ const FILTER_MONITOR_NAME: &str = "flamewm_equalizer.monitor";
 const SAMPLE_RATE: f64 = 48_000.0;
 /// A started filter whose sink has not appeared by now is treated as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(8);
 /// Wakes the serve loop so it runs a reconcile pass. Called from the filter's reader thread when the
 /// filter process exits, so an idle helper with a running filter sleeps instead of checking on a timer.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -131,8 +131,12 @@ struct Runner {
     /// The curve the filter has: what it was loaded with, then what was last sent to it.
     running_params: Option<String>,
     started_at: Option<Instant>,
-    retry_at: Option<Instant>,
-    backoff: Option<Duration>,
+    governor: Governor,
+    settle: Settle,
+    /// Set once the server reported the filter as default; a later change is external.
+    default_confirmed: bool,
+    /// A target that disappeared under the filter; it is taken again when it returns.
+    lost_target: Option<String>,
     stamp: Option<SystemTime>,
     loaded: bool,
     /// Filters taken out of the path, each with the deadline after which it is removed regardless.
@@ -154,6 +158,7 @@ impl Runner {
         self.running_target = None;
         self.running_params = None;
         self.started_at = None;
+        self.default_confirmed = false;
     }
 
     /// Like [`Runner::stop`], but the filter stays loaded until [`Runner::drop_retired`] sees the
@@ -165,6 +170,7 @@ impl Runner {
         self.running_target = None;
         self.running_params = None;
         self.started_at = None;
+        self.default_confirmed = false;
     }
 
     /// Removes retired filters once the default is off the filter sink and no stream is on one, or
@@ -172,12 +178,6 @@ impl Runner {
     fn drop_retired(&mut self, raw: &AudioSnapshot, now: Instant) {
         self.retiring
             .retain(|(_, deadline)| !retirement_finished(raw, *deadline, now));
-    }
-
-    fn back_off(&mut self, now: Instant) {
-        let next = self.backoff.map_or(RETRY_FIRST, |d| (d * 2).min(RETRY_MAX));
-        self.backoff = Some(next);
-        self.retry_at = Some(now + next);
     }
 }
 
@@ -219,14 +219,18 @@ impl Equalizer {
     /// returned: the pass that saw them has run.
     pub fn tick_after(&self, now: Instant) -> Option<Duration> {
         let runner = self.runner();
-        let own = if runner.owner.is_some() {
-            runner.started_at.map(|started| started + START_TIMEOUT)
-        } else {
-            runner.retry_at
-        };
+        let start = runner.started_at.map(|started| started + START_TIMEOUT);
+        let settle = runner
+            .owner
+            .is_none()
+            .then(|| runner.settle.ready_at())
+            .flatten();
         earliest_after(
             now,
-            own.into_iter()
+            start
+                .into_iter()
+                .chain(settle)
+                .chain(runner.governor.deadlines())
                 .chain(runner.restart_at)
                 .chain(runner.defaults.deadlines())
                 .chain(runner.retiring.iter().map(|(_, deadline)| *deadline)),
@@ -299,6 +303,15 @@ impl Equalizer {
             return Ok(());
         }
         self.lock().target = Some(endpoint.name.clone());
+        {
+            let mut runner = self.runner();
+            runner.governor.reset();
+            runner.lost_target = None;
+        }
+        // With no filter in the path nothing else would move the default before the settle time.
+        if !raw.endpoints.iter().any(is_filter_sink) {
+            pulse.set_default_output(action)?;
+        }
         // The window manager already shows the new output. Re-point the server default now, rather than
         // on the next pass, so audio does not stay on the old device until a timer or a Pulse event.
         self.tick(pulse);
@@ -320,6 +333,8 @@ impl Equalizer {
         runner.loaded = true;
         runner.stamp = stamp;
         let settings = Settings::load(path);
+        // A settings write is a user change: the breaker and the back-off start over.
+        runner.governor.reset();
         self.lock().settings = settings;
     }
 
@@ -327,6 +342,8 @@ impl Equalizer {
     fn reconcile(&self, pulse: &PulseAdapter, runner: &mut Runner, now: Instant) {
         let raw = pulse.snapshot();
         if raw.availability != ServiceAvailability::Available {
+            runner.settle.clear();
+            runner.governor.unhealthy(now);
             // Without Pulse no handoff can be observed, so only a retired filter's deadline removes it.
             // `tick_after` still returns that deadline, so the serve loop wakes for it.
             if drop_expired(&mut runner.retiring, now) {
@@ -353,13 +370,13 @@ impl Equalizer {
             }
         }
         if runner.owner.as_mut().is_some_and(Owner::has_exited) {
-            eprintln!("flamewm-audio-helper: equalizer filter exited; restarting");
+            eprintln!("flamewm-audio-helper: equalizer filter exited");
             // The dead filter may still be the default: hand the default back before the restart wait.
             if let Some(target) = self.lock().target.clone() {
                 restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             }
+            runner.governor.unhealthy(now);
             runner.stop();
-            runner.back_off(now);
         }
         let filter_present = raw.endpoints.iter().any(is_filter_sink);
         let (wanted, bands, preamp) = {
@@ -367,10 +384,12 @@ impl Equalizer {
             let settings = &shared.settings;
             (settings.enabled, settings.bands, settings.preamp)
         };
-        if !wanted {
-            // Off: the real output is whatever the server default is, and it stays so.
+        // Off, or the circuit breaker is open: take the filter out of the path and follow the server.
+        if !wanted || runner.governor.is_open(now) {
+            // The real output is whatever the server default is, and it stays so.
             self.follow_real_output(&raw);
-            if runner.owner.is_some() || filter_present {
+            runner.settle.clear();
+            if runner.owner.is_some() || raw.sink_name == SINK_NODE_NAME {
                 let target = self.lock().target.clone();
                 if let Some(target) = target {
                     restore_default(pulse, &raw, &target, &mut runner.defaults, now);
@@ -393,7 +412,32 @@ impl Equalizer {
             return;
         }
 
-        let Some(target) = self.resolve_target(&raw) else {
+        // The device under a running filter is gone: unload without writing a default, so the server
+        // picks the fallback itself and returns to the device when it comes back.
+        if runner
+            .running_target
+            .as_deref()
+            .is_some_and(|name| !is_real_sink_named(&raw, name))
+        {
+            runner.lost_target.clone_from(&runner.running_target);
+            runner.governor.unhealthy(now);
+            runner.stop();
+            runner.restart_at = Some(now + RESTART_RECHECK);
+            return;
+        }
+        if let Some(name) = runner
+            .lost_target
+            .take_if(|name| is_real_sink_named(&raw, name))
+        {
+            self.lock().target = Some(name);
+        }
+        // The default left the filter for another device: that is a choice to follow, not to undo.
+        if runner.default_confirmed && is_real_sink_named(&raw, &raw.sink_name) {
+            runner.lost_target = None;
+            self.lock().target = Some(raw.sink_name.clone());
+        }
+        let Some(target) = self.resolve_target(&raw, runner.owner.is_some()) else {
+            runner.settle.clear();
             runner.stop();
             return;
         };
@@ -402,6 +446,7 @@ impl Equalizer {
         if runner.owner.is_some() && runner.running_target.as_deref() != Some(target.as_str()) {
             // Route to the real output before the filter goes away, so nothing points at a dead node.
             restore_default(pulse, &raw, &target, &mut runner.defaults, now);
+            runner.governor.unhealthy(now);
             runner.retire(now);
         }
         // Before the sink is announced pw-cli cannot find it; the pass that sees it sends the curve.
@@ -414,6 +459,7 @@ impl Equalizer {
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: equalizer could not be updated: {error}");
                     restore_default(pulse, &raw, &target, &mut runner.defaults, now);
+                    runner.governor.unhealthy(now);
                     runner.retire(now);
                 }
             }
@@ -426,21 +472,32 @@ impl Equalizer {
         {
             eprintln!("flamewm-audio-helper: equalizer sink did not appear; giving up for now");
             restore_default(pulse, &raw, &target, &mut runner.defaults, now);
+            runner.governor.unhealthy(now);
             runner.retire(now);
-            runner.back_off(now);
         }
+        let Some(id) = raw
+            .endpoints
+            .iter()
+            .find(|e| is_real_sink(e) && e.name == target)
+            .map(|e| e.id)
+        else {
+            return;
+        };
+        let settled = runner.settle.settled(&target, id, now);
         // A retired filter still holds the chain name until it is removed: never load a second one.
-        if start_allowed(
-            runner.owner.is_some(),
-            !runner.retiring.is_empty(),
-            dropped,
-            runner.retry_at,
-            now,
-        ) {
+        if settled
+            && start_allowed(
+                runner.owner.is_some(),
+                !runner.retiring.is_empty(),
+                dropped,
+                &runner.governor,
+                now,
+            )
+            && runner.governor.take(now)
+        {
             let Ok(args) = graph::filter_chain_args(&bands, preamp, SAMPLE_RATE, &target) else {
                 return;
             };
-            restore_default(pulse, &raw, &target, &mut runner.defaults, now);
             let waker = Arc::clone(&self.waker);
             match Owner::start(&args, move || waker()) {
                 Ok(owner) => {
@@ -448,20 +505,35 @@ impl Equalizer {
                     runner.running_target = Some(target.clone());
                     runner.running_params = Some(params);
                     runner.started_at = Some(now);
-                    runner.retry_at = None;
                 }
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: equalizer could not start: {error}");
-                    runner.back_off(now);
                 }
             }
         }
         if runner.owner.is_some() && filter_present {
-            runner.backoff = None;
-            if let Some(sink) = raw.endpoints.iter().find(|e| is_filter_sink(e))
-                && runner
-                    .defaults
-                    .should_write(&sink.name, &raw.sink_name, now)
+            let Some(sink) = raw.endpoints.iter().find(|e| is_filter_sink(e)) else {
+                return;
+            };
+            if raw.sink_name == sink.name {
+                runner.default_confirmed = true;
+                runner.governor.healthy(now);
+                return;
+            }
+            // Something moved the default back after it was confirmed: re-writing is rate limited and
+            // counts towards the breaker, so it never becomes a fight.
+            if runner.default_confirmed {
+                runner.governor.unhealthy(now);
+                if !runner.governor.ready(now) || !runner.governor.take(now) {
+                    // An opened breaker unloads the filter on the next pass.
+                    runner.restart_at = Some(now + RESTART_RECHECK);
+                    return;
+                }
+                runner.default_confirmed = false;
+            }
+            if runner
+                .defaults
+                .should_write(&sink.name, &raw.sink_name, now)
             {
                 set_default(pulse, &raw, &sink.name);
             }
@@ -478,22 +550,27 @@ impl Equalizer {
         }
     }
 
-    /// The real output while the filter is wanted: the current target if it still exists, else the
-    /// server default if it is a real output, else the first real output.
-    fn resolve_target(&self, raw: &AudioSnapshot) -> Option<String> {
-        let current = self.lock().target.clone();
-        let chosen = current
-            .filter(|name| is_real_sink_named(raw, name))
-            .or_else(|| is_real_sink_named(raw, &raw.sink_name).then(|| raw.sink_name.clone()))
-            .or_else(|| {
-                raw.endpoints
-                    .iter()
-                    .find(|e| {
-                        e.kind == AudioEndpointKind::Sink && e.is_default && !is_filter_sink(e)
-                    })
-                    .or_else(|| raw.endpoints.iter().find(|e| is_real_sink(e)))
-                    .map(|e| e.name.clone())
-            })?;
+    /// The real output for the filter. A running filter keeps the current target; before a load the
+    /// server default wins, so a device the user or server picked is followed.
+    fn resolve_target(&self, raw: &AudioSnapshot, running: bool) -> Option<String> {
+        let current = self
+            .lock()
+            .target
+            .clone()
+            .filter(|name| is_real_sink_named(raw, name));
+        let default = is_real_sink_named(raw, &raw.sink_name).then(|| raw.sink_name.clone());
+        let preferred = if running {
+            current.or(default)
+        } else {
+            default.or(current)
+        };
+        let chosen = preferred.or_else(|| {
+            raw.endpoints
+                .iter()
+                .find(|e| e.kind == AudioEndpointKind::Sink && e.is_default && !is_filter_sink(e))
+                .or_else(|| raw.endpoints.iter().find(|e| is_real_sink(e)))
+                .map(|e| e.name.clone())
+        })?;
         if !graph::valid_node_name(&chosen) {
             return None;
         }
@@ -511,9 +588,15 @@ fn restore_default(
     writes: &mut DefaultWrites,
     now: Instant,
 ) {
-    if is_real_sink_named(raw, name) && writes.should_write(name, &raw.sink_name, now) {
+    // Another real device as default is a choice: it is never written over.
+    if may_restore(raw, name) && writes.should_write(name, &raw.sink_name, now) {
         set_default(pulse, raw, name);
     }
+}
+
+/// Only the filter (or a missing sink) is moved off.
+fn may_restore(raw: &AudioSnapshot, name: &str) -> bool {
+    is_real_sink_named(raw, name) && !is_real_sink_named(raw, &raw.sink_name)
 }
 
 fn set_default(pulse: &PulseAdapter, raw: &AudioSnapshot, name: &str) {
@@ -574,15 +657,15 @@ fn retirement_finished(raw: &AudioSnapshot, deadline: Instant, now: Instant) -> 
 }
 
 /// Whether a new filter may be loaded on this pass: none runs, no retired one is loaded, the pass did
-/// not just drop one, and no retry back-off is pending.
+/// not just drop one, and the governor agrees.
 fn start_allowed(
     filter_running: bool,
     retiring: bool,
     dropped: bool,
-    retry_at: Option<Instant>,
+    governor: &Governor,
     now: Instant,
 ) -> bool {
-    !filter_running && !retiring && !dropped && retry_at.is_none_or(|retry| now >= retry)
+    !filter_running && !retiring && !dropped && governor.ready(now)
 }
 
 /// Drops retired filters whose deadline has passed, for passes that cannot see the handoff. Returns
@@ -695,12 +778,12 @@ mod tests {
         assert_eq!(equalizer.tick_after(Instant::now()), None);
     }
 
-    /// A failed start is retried at its deadline, not on a fixed tick before it.
+    /// A held start is retried at its deadline, not on a fixed tick before it.
     #[test]
     fn retry_deadline_is_the_only_wake_up() {
         let equalizer = Equalizer::new(None, no_wake());
         let now = Instant::now();
-        equalizer.runner().retry_at = Some(now + Duration::from_secs(3));
+        equalizer.runner().restart_at = Some(now + Duration::from_secs(3));
         let after = equalizer.tick_after(now).expect("retry is pending");
         assert_eq!(after, Duration::from_secs(3));
         // Once the deadline has passed its pass has run; it is not returned again.
@@ -794,22 +877,46 @@ mod tests {
     #[test]
     fn a_new_filter_waits_for_the_retired_one_and_the_back_off() {
         let now = Instant::now();
-        assert!(start_allowed(false, false, false, None, now));
+        let mut governor = Governor::default();
+        assert!(start_allowed(false, false, false, &governor, now));
+        assert!(!start_allowed(true, false, false, &governor, now), "runs");
         assert!(
-            !start_allowed(true, false, false, None, now),
-            "a filter runs"
+            !start_allowed(false, true, false, &governor, now),
+            "retiring"
         );
         assert!(
-            !start_allowed(false, true, false, None, now),
-            "a retired filter is loaded"
+            !start_allowed(false, false, true, &governor, now),
+            "dropped"
         );
-        assert!(
-            !start_allowed(false, false, true, None, now),
-            "this pass dropped one"
+        assert!(governor.take(now));
+        assert!(!start_allowed(false, false, false, &governor, now));
+    }
+
+    /// Guarantee: a default the user moved to another device is never written over.
+    #[test]
+    fn restore_only_moves_the_default_off_the_filter() {
+        let mut raw = snapshot_with_filter();
+        assert!(may_restore(&raw, "alsa_output.real"));
+        raw.endpoints.push(sink(3, "bluez_output.x", 50, true));
+        raw.sink_name = "bluez_output.x".to_owned();
+        assert!(!may_restore(&raw, "alsa_output.real"));
+    }
+
+    #[test]
+    fn a_running_filter_keeps_its_target_and_a_new_load_follows_the_default() {
+        let equalizer = Equalizer::new(None, no_wake());
+        let mut raw = snapshot_with_filter();
+        raw.endpoints.push(sink(3, "bluez_output.x", 50, false));
+        raw.sink_name = "bluez_output.x".to_owned();
+        equalizer.lock().target = Some("alsa_output.real".to_owned());
+        assert_eq!(
+            equalizer.resolve_target(&raw, true).as_deref(),
+            Some("alsa_output.real")
         );
-        let retry = now + Duration::from_secs(1);
-        assert!(!start_allowed(false, false, false, Some(retry), now));
-        assert!(start_allowed(false, false, false, Some(retry), retry));
+        assert_eq!(
+            equalizer.resolve_target(&raw, false).as_deref(),
+            Some("bluez_output.x")
+        );
     }
 
     #[test]

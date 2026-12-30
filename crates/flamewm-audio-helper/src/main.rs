@@ -5,6 +5,7 @@
 //! device hotplug updates reach the window manager without a user action.
 
 mod equalizer;
+mod governor;
 mod session;
 
 use std::collections::VecDeque;
