@@ -261,3 +261,6 @@ mod clock_display_tests {
         assert!(time.ends_with("AM") || time.ends_with("PM"), "{time}");
     }
 }
+
+#[cfg(test)]
+mod bench_clock;

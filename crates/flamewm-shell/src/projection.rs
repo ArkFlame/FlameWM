@@ -15,7 +15,9 @@ use crate::taskbar::workspaces::{
 };
 use crate::taskbar_scale::{self, scaled};
 use crate::ShellSnapshot;
-use flamewm_shell_core::start_menu::{bucket_for_application, StartBucket};
+#[cfg(test)]
+use flamewm_shell_core::start_menu::bucket_for_application;
+use flamewm_shell_core::start_menu::StartBucket;
 use flamewm_shell_core::{task_visual_states_on_output_and_workspace, StartModel};
 
 /// Opaque neutral fill of the active popup tab: one owner for the audio, calendar and
