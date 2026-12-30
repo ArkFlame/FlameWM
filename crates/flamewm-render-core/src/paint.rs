@@ -73,15 +73,13 @@ pub enum PaintCommand {
 /// Viewport clip for a scrollable element: Some(rect) when either axis clips.
 #[must_use]
 pub fn scroll_clip(style: &Style, viewport: Rect) -> Option<Rect> {
-    let clips_x = matches!(
-        style.overflow_x,
-        Overflow::Hidden | Overflow::Auto | Overflow::Scroll
-    );
-    let clips_y = matches!(
-        style.overflow_y,
-        Overflow::Hidden | Overflow::Auto | Overflow::Scroll
-    );
-    (clips_x || clips_y).then_some(viewport)
+    clips_overflow(style.overflow_x, style.overflow_y).then_some(viewport)
+}
+
+/// Whether either overflow axis clips its node's content.
+pub(crate) fn clips_overflow(x: Overflow, y: Overflow) -> bool {
+    let clips = |mode| matches!(mode, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
+    clips(x) || clips(y)
 }
 
 /// Scrollbar visibility for one axis: Scroll forces track, Auto shows only

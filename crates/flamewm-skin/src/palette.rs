@@ -822,3 +822,6 @@ mod glass_ink_tests {
         assert!(contrast_with_floor(Rgb(0x00ae_b4bb), TM_LOW, floor - 1) < BODY_MIN_CONTRAST);
     }
 }
+
+#[cfg(test)]
+mod bench_contrast;

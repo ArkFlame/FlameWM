@@ -1074,3 +1074,6 @@ fn collapse_whitespace(input: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bench_layout;

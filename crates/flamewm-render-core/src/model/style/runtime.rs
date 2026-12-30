@@ -639,6 +639,22 @@ impl RuntimeDocument {
         Some(resolved.into_iter().map(|z| z.unwrap_or(0)).collect())
     }
 
+    /// The `overflow_x`/`overflow_y` pair `runtime_style_cow` reports for `index` outside any
+    /// interaction, without cloning the style. Hit testing asks this for every ancestor on every
+    /// pointer motion.
+    pub(crate) fn effective_overflow(&self, index: u32) -> (Overflow, Overflow) {
+        let style = &self.document.nodes[index as usize].style;
+        let overrides = self.style_overrides.get(&index);
+        (
+            overrides
+                .and_then(|entry| entry.overflow_x)
+                .unwrap_or(style.overflow_x),
+            overrides
+                .and_then(|entry| entry.overflow_y)
+                .unwrap_or(style.overflow_y),
+        )
+    }
+
     pub fn runtime_style(&self, index: u32, interaction: InteractionState) -> Style {
         self.runtime_style_cow(index, interaction).into_owned()
     }
