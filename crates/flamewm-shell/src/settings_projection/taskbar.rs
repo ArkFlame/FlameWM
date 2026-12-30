@@ -171,6 +171,8 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         ),
         clock: bool_setting(snapshot, "taskbarShowClock", defaults.clock),
         workspaces: bool_setting(snapshot, "taskbarShowWorkspaces", defaults.workspaces),
+        start_button: bool_setting(snapshot, "taskbarShowStartButton", defaults.start_button),
+        pinned_apps: bool_setting(snapshot, "taskbarShowPinnedApps", defaults.pinned_apps),
         desktop_button: bool_setting(
             snapshot,
             "taskbarShowDesktopButton",

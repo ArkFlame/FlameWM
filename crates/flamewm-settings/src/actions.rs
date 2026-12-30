@@ -383,6 +383,8 @@ pub(crate) const TOGGLE_KEYS: [&str; 94] = [
     "taskbarHideBatteryPercentageWhenIdle",
     "taskbarShowClock",
     "taskbarShowWorkspaces",
+    "taskbarShowStartButton",
+    "taskbarShowPinnedApps",
     "workspaceOsd",
     "switcherAllWorkspaces",
     "taskbarTasksAllScreens",

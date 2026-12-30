@@ -1,7 +1,24 @@
-use super::clock_display;
+use super::{clock_display, taskbar_items};
 use crate::projection::ClockDisplay;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_platform::settings::ClockFormat;
+
+#[test]
+fn start_button_and_pinned_apps_default_on_and_follow_settings() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    let defaults = taskbar_items(Some(&snapshot));
+    assert!(defaults.start_button && defaults.pinned_apps);
+    snapshot.values.insert(
+        "taskbarShowStartButton".to_owned(),
+        SettingValue::Boolean(false),
+    );
+    snapshot.values.insert(
+        "taskbarShowPinnedApps".to_owned(),
+        SettingValue::Boolean(false),
+    );
+    let hidden = taskbar_items(Some(&snapshot));
+    assert!(!hidden.start_button && !hidden.pinned_apps);
+}
 
 #[test]
 fn missing_keys_resolve_to_product_clock_defaults() {
