@@ -182,6 +182,8 @@ mod events;
 use events::*;
 mod fence_tracker;
 use fence_tracker::{Decision, FencePoll, FenceToken, FenceTracker, is_terminal};
+#[cfg(test)]
+mod bench_game_frame;
 mod commit_errno;
 mod edid;
 mod failed_scanout;
@@ -1147,7 +1149,7 @@ fn scanout_candidate(
     cursor_path: crate::cursor::CursorPath,
 ) -> (ScanoutEligibility, Option<failed_scanout::ScanoutKey>) {
     let top = crate::scene::fullscreen_top_on(state, output);
-    let output_rect = state.output_rect_on(&output.name());
+    let output_rect = state.output_rect_of_handle(output);
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
     // inside `unoccluded` (the scene walk), so they are reported false here to avoid double counting.
     let overlay_opt_in = crate::scanout_overlay_veto::overlay_scanout_opt_in();
@@ -3205,9 +3207,11 @@ impl Drm {
         for out in &mut self.surfaces {
             // A failed write stays failed until a rescan or resume resets the state: clearing it
             // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
-            let gain = state.output_brightness.gamma_gain(&out.output.name());
+            // One owned name per output per paint (`Output::name` clones a String).
+            let name = out.output.name();
+            let gain = state.output_brightness.gamma_gain(&name);
             // A held output has no warmth veil: its client's ramp is the tint, and it is in the table.
-            let held = state.gamma.holds_output(&out.output.name());
+            let held = state.gamma.holds_output(&name);
             out.blue_light_lut = held
                 || outputs::sync_blue_light(
                     &self.device,
@@ -3236,7 +3240,7 @@ impl Drm {
             // ramp replaces the built-in curve, so it never carries the brightness gain either.
             state
                 .output_brightness
-                .record_lut(&out.output.name(), out.blue_light_lut && !held);
+                .record_lut(&name, out.blue_light_lut && !held);
         }
         if veil_changed {
             // Invalidate cached scenes when an output changes between LUT and veil.
@@ -3810,7 +3814,14 @@ impl Drm {
             let run = scene.runs.iter().copied().find(|run| run.id == id)?;
             let range = render::absolute_run(run, scene.cursor_len);
             let mut replacement = Vec::with_capacity(range.len());
-            if !render::rebuild_window_client_run(state, &mut self.renderer, id, &mut replacement) {
+            if !render::rebuild_window_client_run(
+                state,
+                &mut self.renderer,
+                id,
+                &mut replacement,
+                // Same rule as the full walk, so both emit the same wrappers.
+                range.start == 0,
+            ) {
                 return None;
             }
             (replacement.len() == range.len()).then_some((range, replacement))
