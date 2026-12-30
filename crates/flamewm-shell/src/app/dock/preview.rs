@@ -181,6 +181,13 @@ impl ShellLoop {
                 }
             },
         };
+        // The popup rect above is sized at the dock's scale (output scale, or less when the dock
+        // shrank to fit), so the document must be laid out at that scale too.
+        if let Err(error) = runtime.apply_output_scale(preview, scale) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: dock preview scale failed (nonfatal): {error:?}"
+            );
+        }
         let settings = self.settings_cache.as_ref();
         if let Some(settings) = settings {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);

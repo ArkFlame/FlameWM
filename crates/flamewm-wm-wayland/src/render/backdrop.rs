@@ -24,15 +24,23 @@ pub(super) fn round_popup_rgba(rgba: &mut [u8], width: usize, height: usize, rad
     }
     let (w, h) = (width as f32, height as f32);
     let r = (radius as f32).min(w / 2.0).min(h / 2.0);
-    for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = (index % width, index / width);
-        let (lx, ly) = (x as f32 + 0.5, y as f32 + 0.5);
-        let cx = lx.clamp(r, w - r);
-        let cy = ly.clamp(r, h - r);
-        let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
-        let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
-        if coverage < 1.0 {
-            px[3] = (f32::from(px[3]) * coverage).round() as u8;
+    // Only the four corner squares can have coverage below 1: everywhere else the distance to the
+    // inner rect is at most `r - 0.5`.
+    let n = r.ceil() as usize;
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    for y in (0..n.min(height)).chain(height.saturating_sub(n).max(n)..height) {
+        for x in (0..n.min(width)).chain(width.saturating_sub(n).max(n)..width) {
+            let Some(px) = pixels.get_mut(y * width + x) else {
+                return;
+            };
+            let (lx, ly) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = lx.clamp(r, w - r);
+            let cy = ly.clamp(r, h - r);
+            let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+            let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if coverage < 1.0 {
+                px[3] = (f32::from(px[3]) * coverage).round() as u8;
+            }
         }
     }
 }
@@ -2241,6 +2249,30 @@ pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
     !flat && alpha < u8::MAX
 }
 
+/// Largest override-redirect surface (device px) treated as a transient reader: the taskbar
+/// hover card (300x30 CSS, 36 000 px even at 200%) and surfaces of that size.
+const TRANSIENT_CONSUMER_MAX_PX: i64 = 64 * 1024;
+
+fn transient_consumer(size: Size<i32, Physical>) -> bool {
+    i64::from(size.w) * i64::from(size.h) <= TRANSIENT_CONSUMER_MAX_PX
+}
+
+/// A transient reader never widens the sampled set when another reader already keeps a capture
+/// alive: mapping a hover card would otherwise recapture and reblur the whole output (and keep
+/// doing so while it covers an animating window). It crops the capture already held, which the
+/// blur makes hard to tell from a fresh one. Alone, it is listed so that a capture exists.
+fn add_transient_samplers(
+    regions: &mut Vec<Sampler>,
+    transient: &[(Rect, u32)],
+    mut push: impl FnMut(Rect, u32, &mut Vec<Sampler>),
+) {
+    if regions.is_empty() {
+        for &(rect, z) in transient {
+            push(rect, z, regions);
+        }
+    }
+}
+
 /// Rects where the desktop capture is sampled, physical, widened by the blur kernel reach.
 ///
 /// Only three things read this capture: a decorated window's titlebar (cropped at the bar rect), an
@@ -2272,6 +2304,7 @@ fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut
     // Each reader carries its scene position, from the same front-to-back walk the stamp uses, so a
     // surface above a reader can never dirty what the reader shows.
     let mut z = 0u32;
+    let mut transient = Vec::new();
     walk_target::<()>(state, target, |item| {
         let this = z;
         z += 1;
@@ -2295,11 +2328,12 @@ fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut
                     entry.surface.wl_surface().is_some(),
                 ) {
                     let rect = entry.visible_rect();
-                    push_sampled(
-                        Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
-                        this,
-                        regions,
-                    );
+                    let rect = Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
+                    if transient_consumer(client_backdrop_rect(rect, scale).size) {
+                        transient.push((rect, this));
+                    } else {
+                        push_sampled(rect, this, regions);
+                    }
                 }
             }
             // A native xdg_popup reads the capture only while translucent, the same test its tile uses in
@@ -2314,6 +2348,7 @@ fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut
         }
         None
     });
+    add_transient_samplers(regions, &transient, push_sampled);
 }
 
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
@@ -3686,3 +3721,35 @@ mod tiled_blur_tests {
 #[cfg(test)]
 #[path = "bench_backdrop.rs"]
 mod bench_backdrop;
+
+#[cfg(test)]
+#[path = "bench_popup_tile.rs"]
+mod bench_popup_tile;
+
+#[cfg(test)]
+mod transient_consumer_tests {
+    use super::*;
+
+    #[test]
+    fn hover_card_is_transient_and_a_menu_is_not() {
+        assert!(transient_consumer(Size::from((375, 38))));
+        assert!(transient_consumer(Size::from((600, 60))));
+        assert!(!transient_consumer(Size::from((400, 530))));
+    }
+
+    #[test]
+    fn transient_reader_is_listed_only_when_alone() {
+        let card = [(Rect::new(0, 0, 300, 30), 0)];
+        let push = |rect: Rect, z: u32, regions: &mut Vec<Sampler>| {
+            regions.push(Sampler {
+                rect: client_backdrop_rect(rect, 1.0),
+                z,
+            });
+        };
+        let mut regions = Vec::new();
+        add_transient_samplers(&mut regions, &card, push);
+        assert_eq!(regions.len(), 1);
+        add_transient_samplers(&mut regions, &card, push);
+        assert_eq!(regions.len(), 1);
+    }
+}
