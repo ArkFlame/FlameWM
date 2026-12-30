@@ -2,6 +2,7 @@
 
 use super::*;
 use flamewm_api::child_wait;
+use std::time::Instant;
 
 /// A GPU pixel backend. `PixelBackend` stays the op contract: on error the frame is untouched.
 pub(crate) trait GpuPixels: PixelBackend {
@@ -28,6 +29,7 @@ pub(crate) static GENERATION: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct ThreadGpu {
     pub(crate) generation: u32,
     pub(crate) slot: GpuSlot,
+    pub(crate) idle: IdleGate,
 }
 
 impl Drop for ThreadGpu {
@@ -43,7 +45,11 @@ impl Drop for ThreadGpu {
 
 thread_local! {
     pub(crate) static GPU: RefCell<ThreadGpu> = const {
-        RefCell::new(ThreadGpu { generation: 0, slot: GpuSlot::Untried })
+        RefCell::new(ThreadGpu {
+            generation: 0,
+            slot: GpuSlot::Untried,
+            idle: IdleGate::new(),
+        })
     };
 }
 
@@ -197,6 +203,9 @@ pub(crate) fn try_gpu_with(
     release_if_stale();
     GPU.with(|cell| {
         let mut thread = cell.borrow_mut();
+        if !thread.idle.request(Instant::now()) {
+            return false;
+        }
         let slot = &mut thread.slot;
         if matches!(*slot, GpuSlot::Untried) {
             #[cfg(test)]
@@ -234,8 +243,8 @@ pub(crate) fn try_gpu_with(
 }
 
 /// Drops this thread's GPU slot when it was created under an older generation, which frees the
-/// device. Called eagerly by [`set_render_acceleration`] and before each GPU-mode op. No idle hook
-/// calls it yet, so a paint thread that never runs a GPU op keeps its slot until it does.
+/// device. Called eagerly by [`set_render_acceleration`] and before each GPU-mode op; an unused
+/// device of the current generation is left to [`release_idle_gpu`].
 pub fn release_if_stale() {
     let current = GENERATION.load(Ordering::Relaxed);
     let stale = GPU.with(|cell| {
@@ -244,6 +253,7 @@ pub fn release_if_stale() {
             return None;
         }
         thread.generation = current;
+        thread.idle = IdleGate::new();
         Some(std::mem::replace(&mut thread.slot, GpuSlot::Untried))
     });
     // The device is freed here, outside the thread-local borrow; the trim must follow the free.
@@ -252,6 +262,38 @@ pub fn release_if_stale() {
     if released {
         record_released();
     }
+}
+
+/// When this thread's device (or its open in flight) falls idle; `None` when it holds neither, so an
+/// event loop adds no wake-up.
+pub(crate) fn gpu_idle_deadline() -> Option<Instant> {
+    GPU.with(|cell| {
+        let thread = cell.borrow();
+        thread.idle.deadline(holds_device(&thread.slot))
+    })
+}
+
+/// Drops this thread's device once idle, which ends the helper child. Later ops paint on the CPU
+/// until a burst of them opens a new one (see [`IdleGate`]). The reported backend is unchanged: the
+/// request is still honoured on demand.
+pub(crate) fn release_idle_gpu(now: Instant) {
+    let idle = GPU.with(|cell| {
+        let mut thread = cell.borrow_mut();
+        let holding = holds_device(&thread.slot);
+        thread
+            .idle
+            .expire(now, holding)
+            .then(|| std::mem::replace(&mut thread.slot, GpuSlot::Untried))
+    });
+    if let Some(slot) = idle {
+        // The free happens outside the thread-local borrow; the trim must follow it.
+        drop(slot);
+        trim_heap();
+    }
+}
+
+fn holds_device(slot: &GpuSlot) -> bool {
+    matches!(slot, GpuSlot::Ready(_) | GpuSlot::Opening(_))
 }
 
 pub(crate) fn gpu_blur_rgba(pixels: &mut [u8], width: u32, height: u32, radius: f32) -> bool {

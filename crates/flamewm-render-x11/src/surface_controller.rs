@@ -459,10 +459,13 @@ impl SurfaceController {
             let desktop_release = self
                 .desktop_release_deadline()
                 .map(|due| due.saturating_duration_since(now));
+            let gpu_idle =
+                crate::accel::gpu_idle_deadline().map(|due| due.saturating_duration_since(now));
             let timeout = [
                 self.motion_frame_timeout(),
                 self.popup_live_timeout(now),
                 desktop_release,
+                gpu_idle,
             ]
             .into_iter()
             .flatten()
@@ -472,6 +475,7 @@ impl SurfaceController {
                 .map_err(|error| error.to_string())?;
             // Runs right after the wait so an idle deadline fires even if a later step fails.
             self.release_idle_desktop(Instant::now());
+            crate::accel::release_idle_gpu(Instant::now());
             let drained = self.pump_events_owned(|event, _document| {
                 events.push(event);
                 Ok(())

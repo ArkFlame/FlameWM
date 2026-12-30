@@ -78,20 +78,23 @@ impl X11App {
             };
             // A drop waiting on a silent source wakes at its stage timeout, so it cannot stay open.
             let stall_wait = self.xdnd_stall_wait();
+            let gpu_idle_wait = crate::accel::gpu_idle_deadline()
+                .map(|due| due.saturating_duration_since(std::time::Instant::now()));
             // A reactor callback held back behind input is owed: wait zero so it runs once the queue
             // has drained, instead of blocking for a wake that may never come.
             let timeout = reactor_wait_timeout(
                 unsafe { XEventsQueued(self.display, 0) } > 0 || deferred_reactor_turns > 0,
                 (!self.pending_damage.is_empty() && !self.paint_gated_by_visibility())
                     || self.pending_window_resize.is_some(),
-                match (backdrop_wait, stall_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                },
+                [backdrop_wait, stall_wait, gpu_idle_wait]
+                    .into_iter()
+                    .flatten()
+                    .min(),
             );
             reactor
                 .dispatch(timeout)
                 .map_err(|error| error.to_string())?;
+            crate::accel::release_idle_gpu(std::time::Instant::now());
             // A deadline that came due while suspended stays pending: the uncover marks Full and
             // refresh_window_backdrop consumes the stale snapshot exactly once.
             if !self.visually_suspended()

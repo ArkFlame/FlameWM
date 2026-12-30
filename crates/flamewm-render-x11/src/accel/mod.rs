@@ -4,6 +4,7 @@ mod device;
 mod fallback;
 mod gles;
 mod helper;
+mod idle;
 mod status;
 
 pub use backend::apply_render_backend_setting;
@@ -18,6 +19,7 @@ pub use status::{
 pub(crate) use classifier::*;
 pub(crate) use device::*;
 pub(crate) use fallback::*;
+pub(crate) use idle::IdleGate;
 pub(crate) use status::*;
 
 #[cfg(test)]
