@@ -68,6 +68,7 @@ struct RowsKey {
     size_w: f32,
     kind_w: f32,
     kind_shown: bool,
+    view_mode: prefs::ViewMode,
     selected: flamewm_ui_x11::UiColor,
     clear: flamewm_ui_x11::UiColor,
     alternate: flamewm_ui_x11::UiColor,
@@ -941,6 +942,22 @@ impl ExplorerApp {
             true,
         )?;
         doc.visible("search-clear", self.model.tab().search_rows().is_some())?;
+        let show_view_controls = self.window.0 >= 680.0;
+        for (id, mode) in [
+            ("view-icons", prefs::ViewMode::Icons),
+            ("view-compact", prefs::ViewMode::Compact),
+            ("view-details", prefs::ViewMode::Details),
+        ] {
+            doc.visible(id, show_view_controls)?;
+            doc.background(
+                id,
+                if self.view_mode == mode {
+                    self.theme.selected()
+                } else {
+                    self.theme.clear()
+                },
+            )?;
+        }
         doc.text_ref("menu-connect-label", "Connect to Server…")?;
         doc.text_ref(
             "menu-trash-label",
@@ -1096,7 +1113,7 @@ impl ExplorerApp {
         // The header and every row share one geometry: flow cells with identical fixed widths.
         doc.position("columns", SIDEBAR_WIDTH, header_top(tab_strip))?;
         doc.size("columns", self.window.0 - SIDEBAR_WIDTH, HEADER_HEIGHT)?;
-        doc.visible("columns", true)?;
+        doc.visible("columns", self.view_mode == prefs::ViewMode::Details)?;
         // Name fills the space the fixed columns leave. Each divider sits on the left edge of its fixed column.
         let total = self.window.0 - SIDEBAR_WIDTH;
         let kind_shown = self.show_type;
@@ -1512,6 +1529,7 @@ impl ExplorerApp {
             size_w: self.widths.size,
             kind_w: self.widths.kind,
             kind_shown,
+            view_mode: self.view_mode,
             selected: self.theme.selected(),
             clear: self.theme.clear(),
             alternate: self.theme.row_alternate(),
@@ -1617,7 +1635,10 @@ impl ExplorerApp {
                     doc.size(&row.modified, self.widths.modified, ROW_HEIGHT)?;
                     doc.size(&row.size, self.widths.size, ROW_HEIGHT)?;
                     doc.size(&row.kind, self.widths.kind, ROW_HEIGHT)?;
-                    doc.visible(&row.kind, kind_shown)?;
+                    let details = self.view_mode == prefs::ViewMode::Details;
+                    doc.visible(&row.modified, details)?;
+                    doc.visible(&row.size, details)?;
+                    doc.visible(&row.kind, details && kind_shown)?;
                     // Dot files show the dimmed name twin (`name-dim-*`, CSS colour). Foreground overrides cannot reach a
                     // text child, and the icon raster is shared, so the icon stays full strength.
                     // Only the visible twin is rebound: the hidden one is refreshed the next time it shows.
@@ -1720,6 +1741,11 @@ impl ExplorerApp {
         let thumbnail = thumb.and_then(|key| self.row_thumbnail(key));
         let ids = IdTables::get();
         let ids = &ids.rows[slot];
+        let icon_size = match self.view_mode {
+            prefs::ViewMode::Icons => 28.0,
+            prefs::ViewMode::Compact => 14.0,
+            prefs::ViewMode::Details => ROW_ICON_BOX,
+        };
         // Only the thumbnail branch asks `row_icon_choice`; the type branch reuses the icon family the
         // row labels already resolved instead of lowercasing the extension a second time.
         let choice = if thumbnail.is_some() {
@@ -1755,13 +1781,13 @@ impl ExplorerApp {
                         drop(bound);
                         return self.show_type_icon(doc, slot, icon);
                     }
-                    doc.size(&ids.ico_thumb, ROW_ICON_BOX, ROW_ICON_BOX)?;
                     for icon_id in &ids.ico {
                         doc.visible(icon_id, false)?;
                     }
                     doc.visible(&ids.ico_thumb, true)?;
                     TYPE_ICON_SHOWN.with(|shown| shown.borrow_mut()[slot] = None);
                 }
+                doc.size(&ids.ico_thumb, icon_size, icon_size)?;
             }
             RowIcon::Type(icon) => self.show_type_icon(doc, slot, icon)?,
         }
@@ -1782,18 +1808,30 @@ impl ExplorerApp {
         // hide-all/show-one pass is skipped unless the slot's icon or its thumbnail binding changed.
         let unchanged = self.thumb_bound.borrow()[slot].is_none()
             && TYPE_ICON_SHOWN.with(|shown| shown.borrow()[slot]) == Some(icon);
+        let icon_size = match self.view_mode {
+            prefs::ViewMode::Icons => 28.0,
+            prefs::ViewMode::Compact => 14.0,
+            prefs::ViewMode::Details => ROW_ICON_BOX,
+        };
+        let ids = IdTables::get();
+        let ids = &ids.rows[slot];
         if unchanged {
+            if let Some(icon_id) = ROW_ICONS
+                .iter()
+                .zip(&ids.ico)
+                .find_map(|(kind, id)| (*kind == icon).then_some(id))
+            {
+                doc.size(icon_id, icon_size, icon_size)?;
+            }
             return Ok(());
         }
         self.thumb_bound.borrow_mut()[slot] = None;
-        let ids = IdTables::get();
-        let ids = &ids.rows[slot];
         doc.visible(&ids.ico_thumb, false)?;
         for (kind, icon_id) in ROW_ICONS.iter().zip(&ids.ico) {
             let shown = *kind == icon;
             doc.visible(icon_id, shown)?;
             if shown {
-                doc.size(icon_id, ROW_ICON_BOX, ROW_ICON_BOX)?;
+                doc.size(icon_id, icon_size, icon_size)?;
             }
         }
         TYPE_ICON_SHOWN.with(|shown| shown.borrow_mut()[slot] = Some(icon));
