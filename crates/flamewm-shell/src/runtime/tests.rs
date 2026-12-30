@@ -1779,7 +1779,7 @@ fn launch_badge_extent_rounds_outward_at_fractional_device_scale() {
     assert_eq!(x_extent_to_logical(24, 24, 1.5), (16, 16));
     assert_eq!(x_extent_to_logical(23, 23, 1.5), (16, 16));
     assert_eq!(x_extent_to_logical(16, 16, 1.5), (11, 11));
-    assert_eq!(x_extent_to_logical(16, 16, f32::NAN), (16, 16));
+    assert_eq!(x_extent_to_logical(16, 16, f64::NAN), (16, 16));
 }
 
 #[test]

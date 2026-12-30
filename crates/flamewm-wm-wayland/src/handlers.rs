@@ -275,8 +275,7 @@ use smithay::wayland::pointer_constraints::{
 };
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-    set_data_device_focus,
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, set_data_device_focus,
 };
 use smithay::wayland::selection::primary_selection::set_primary_focus;
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};

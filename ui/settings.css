@@ -213,5 +213,5 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .defaults-head .setting-title { width:0; flex-grow:1; min-width:0; overflow:hidden; white-space:nowrap; }
 .defaults-head .select-box { width:180px; min-width:0; overflow:hidden; }
 .defaults-head .settings-button { white-space:nowrap; }
-.defaults-menu { position:relative; align-self:flex-start; width:260px; background:var(--card); }
+.defaults-menu { position:relative; width:260px; background:var(--card); }
 .defaults-types { display:flex; flex-direction:column; gap:2px; }

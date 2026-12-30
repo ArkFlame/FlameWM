@@ -46,7 +46,11 @@ impl Aids {
             sticky_keys: setting_bool(snapshot, "stickyKeys", false),
             shake_to_locate: setting_bool(snapshot, "shakeToLocate", false),
             workspace_wrap: setting_bool(snapshot, "workspaceWrap", true),
-            switch_workspace_on_edge_drag: setting_bool(snapshot, "switchWorkspaceOnEdgeDrag", false),
+            switch_workspace_on_edge_drag: setting_bool(
+                snapshot,
+                "switchWorkspaceOnEdgeDrag",
+                false,
+            ),
             hot_corners: hot_corners_from_snapshot(snapshot),
             pointer: PointerControls::from_snapshot(snapshot),
         }

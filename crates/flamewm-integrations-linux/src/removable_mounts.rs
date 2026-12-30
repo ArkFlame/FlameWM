@@ -814,12 +814,12 @@ mod tests {
     fn replugged_unmounted_device_is_mounted_again() {
         let mut state = memory(&["abc"], &["abc"]);
         let present = [device("abc", "sdb1", true, false)];
-        let plan = plan(&state, &present);
-        assert_eq!(plan, Plan::default());
-        state.apply(&plan, &[]);
+        let first = plan(&state, &present);
+        assert_eq!(first, Plan::default());
+        state.apply(&first, &[]);
         assert!(state.seen_mounted.is_empty());
-        let plan = plan(&state, &present);
-        assert_eq!(plan.mount, vec!["sdb1".to_owned()]);
+        let second = plan(&state, &present);
+        assert_eq!(second.mount, vec!["sdb1".to_owned()]);
     }
 
     #[test]

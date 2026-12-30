@@ -698,11 +698,8 @@ pub fn project_task_slots_async(
         .values()
         .filter(|row| layout.pinned_apps || row.running)
         .count();
-    let (rendered, overflow) = crate::projection::task_slot_split(
-        visible_rows,
-        layout.activities,
-        layout.capacity,
-    );
+    let (rendered, overflow) =
+        crate::projection::task_slot_split(visible_rows, layout.activities, layout.capacity);
     let mut slots: [Option<TaskSlot>; TASK_SLOT_COUNT] = std::array::from_fn(|_| None);
     let mut rows = icon_cache
         .content
