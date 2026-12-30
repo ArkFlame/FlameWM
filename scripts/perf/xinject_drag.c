@@ -129,6 +129,19 @@ int main(int argc, char **argv) {
         if (s == NoSymbol || c == 0) { rc = 4; goto out; }
         XTestFakeKeyEvent(display, c, True, CurrentTime); XFlush(display); usleep(100000);
         XTestFakeKeyEvent(display, c, False, CurrentTime); XFlush(display);
+    } else if (!strcmp(argv[1], "chord") && argc >= 3 && argc <= 6) {
+        /* Modifier combo: chord Super_L Shift_L f; presses in order, releases in reverse. */
+        KeyCode codes[4];
+        int n = argc - 2;
+        for (int i = 0; i < n; ++i) {
+            KeySym s = XStringToKeysym(argv[2 + i]);
+            codes[i] = s == NoSymbol ? 0 : XKeysymToKeycode(display, s);
+            if (codes[i] == 0) { rc = 4; goto out; }
+        }
+        for (int i = 0; i < n; ++i) XTestFakeKeyEvent(display, codes[i], True, CurrentTime);
+        XFlush(display); usleep(10000);
+        for (int i = n - 1; i >= 0; --i) XTestFakeKeyEvent(display, codes[i], False, CurrentTime);
+        XFlush(display);
     } else if (!strcmp(argv[1], "focus") && argc == 3) {
         Window w = (Window)strtoul(argv[2], NULL, 0);
         XSetInputFocus(display, w, RevertToParent, CurrentTime); XSync(display, False);

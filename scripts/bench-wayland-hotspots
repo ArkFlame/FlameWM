@@ -9,7 +9,11 @@
 # per-frame ms against the 6.9 ms / 16.6 ms budgets, and per-event ms (active wall / injected events).
 #
 # Scenarios: xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing
-#            xwayland-video60 native-scroll native-video60
+#            xwayland-video60 xwayland-game-fullscreen xwayland-game-windowed workspace-switch
+#            native-scroll native-video60
+# Game scenarios run glxgears with vsync forced on; fullscreen uses the compositor's Super+Shift+F.
+# The winit backend has no DRM scanout and never takes the game fast path (both live in src/drm), so
+# the composition line reports full composition here; direct/fast paths are not measurable nested.
 # `native-*` report UNMEASURED: flamewm-terminal and every shipped client are X11 (see compose-scenario),
 # and no native Wayland test client is in the repo yet. They are listed so the gap stays visible.
 #
@@ -30,13 +34,13 @@ XINJECT="${XINJECT_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
 XTERM_BIN="${XTERM_BIN:-$(command -v xterm || true)}"
 GLX_BIN="${GLXGEARS_BIN:-$(command -v glxgears || true)}"
 XVFB_BIN="${XVFB_BIN:-$(command -v Xvfb || true)}"
-ALL_SCENARIOS=(xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing xwayland-video60 native-scroll native-video60)
+ALL_SCENARIOS=(xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing xwayland-video60 xwayland-game-fullscreen xwayland-game-windowed workspace-switch native-scroll native-video60)
 SCENARIOS=()
 OUT=''
 DRY_RUN=0
 
 usage() {
-  sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+  sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//'
 }
 
 while (( $# )); do
@@ -60,6 +64,7 @@ preflight() {
   [[ -x "$BIN" ]] || missing+=("compositor (build: CARGO_TARGET_DIR=$TARGET_DIR cargo build --release -p flamewm-wm-wayland --bin flamewm-wayland -j3)")
   [[ "$BIN" == */release/* ]] || missing+=("compositor is not a release build: $BIN")
   [[ -x "$XINJECT" ]] || missing+=("XTest helper (run scripts/perf/build-input-helper)")
+  [[ ! -x "$XINJECT" ]] || grep -a -q chord "$XINJECT" || missing+=("XTest helper lacks chord (rerun scripts/perf/build-input-helper)")
   [[ -n "$XVFB_BIN" ]] || missing+=("Xvfb")
   [[ -n "$XTERM_BIN" ]] || missing+=("xterm")
   [[ -n "$GLX_BIN" ]] || missing+=("glxgears")
@@ -88,7 +93,7 @@ pause() { read -rt "${1:-0.1}" -u 9 || true; }
 trap 'exec 9>&- 2>/dev/null || true; rm -rf "$CACHE_WAIT"' EXIT
 
 # Per-scenario state, reset by run_scenario and read by its cleanup.
-XVFB_PID=''; COMP_PID=''; CLIENT_PID=''; RUN_DIR=''
+XVFB_PID=''; COMP_PID=''; CLIENT_PID=''; RUN_DIR=''; EXTRA_PIDS=(); MIN_TICK=0
 
 stop_pid() {
   local pid="$1"
@@ -104,6 +109,9 @@ stop_pid() {
 }
 
 cleanup_run() {
+  local pid
+  for pid in "${EXTRA_PIDS[@]}"; do stop_pid "$pid"; done
+  EXTRA_PIDS=()
   stop_pid "$CLIENT_PID"; CLIENT_PID=''
   stop_pid "$COMP_PID"; COMP_PID=''
   stop_pid "$XVFB_PID"; XVFB_PID=''
@@ -184,10 +192,41 @@ wait_client_window() {
   return 1
 }
 
+# Keeps only ticks after this point: setup painting must not win the "busiest second". The first
+# pause lets the window that still contains setup work close.
+mark_tick() {
+  pause 1.2
+  MIN_TICK="$(sed -n 's/^FLAMEWM-WAYLAND-COMPOSE tick=\([0-9][0-9]*\).*/\1/p' "$COMP_LOG" | tail -n 1)"
+  MIN_TICK="${MIN_TICK:-0}"
+}
+
+# Sends one modifier chord to the private Xvfb.
+chord() { DISPLAY="$XDISP" "$XINJECT" chord "$@" >/dev/null 2>>"$RUN_DIR/inject.err" || true; }
+
+# Starts an idle, filled xterm on the current workspace and tracks it for cleanup.
+start_static_xterm() {
+  DISPLAY="$CLIENT_DISPLAY" timeout --signal=TERM --kill-after=1s 30s "$XTERM_BIN" -title "$1" \
+    -geometry "80x24+$2+$2" -e bash -c 'seq 1 30; cat' >/dev/null 2>>"$RUN_DIR/client.log" &
+  CLIENT_PID=$!
+  EXTRA_PIDS+=("$CLIENT_PID")
+  wait_client_window "$1" || true
+  pause 0.3
+}
+
+# vsync forced on for both Mesa (vblank_mode) and NVIDIA (__GL_SYNC_TO_VBLANK).
+start_gears() {
+  DISPLAY="$CLIENT_DISPLAY" vblank_mode=3 __GL_SYNC_TO_VBLANK=1 \
+    timeout --signal=TERM --kill-after=1s 30s "$GLX_BIN" >"$RUN_DIR/client.log" 2>&1 &
+  CLIENT_PID=$!
+  wait_client_window glxgears || true
+}
+
 # Injects one scenario's input for ~1 s. Prints the injected event count on stdout.
 inject() {
   local scenario="$1" ox oy gx gy gw gh cx cy events=0 i
   read -r ox oy < <(host_origin)
+  # XINJECT reads DISPLAY: always the private Xvfb, never the host display.
+  export DISPLAY="$XDISP"
   case "$scenario" in
     xwayland-scroll|xwayland-typing|xwayland-menu|xwayland-pointer|xwayland-drag)
       read -r gx gy gw gh < <(client_geom xterm)
@@ -220,6 +259,15 @@ inject() {
     xwayland-drag)
       "$XINJECT" drag "$cx" "$((oy + gy + 4))" "$((cx + 260))" "$((oy + gy + 120))" 50 20 >/dev/null 2>&1 || true
       events=50 ;;
+    workspace-switch)
+      "$XINJECT" move "$cx" "$cy" >/dev/null 2>&1 || true
+      for i in $(seq 1 10); do
+        chord Super_L 1; pause 0.04
+        chord Super_L 2; pause 0.04
+        events=$((events + 2))
+      done ;;
+    xwayland-game-*)
+      pause 1.0 ;;
     xwayland-video60|native-video60|native-scroll)
       events=0 ;;
   esac
@@ -229,9 +277,9 @@ inject() {
 # Parses the compositor log: busiest non-parked one-second COMPOSITION tick, its FRAMES line and the
 # pointer line of the same tick. Writes $RUN_DIR/tick.txt with lines: tick, wait_wall_ms, rows, frames.
 extract_tick() {
-  awk '
+  awk -v min_tick="$MIN_TICK" '
     function flushtick() {
-      if (cur != "" && (sum[cur] + 0 > best_sum + 0.0001)) { best_sum = sum[cur]; best = cur }
+      if (cur != "" && cur + 0 > min_tick + 0 && (sum[cur] + 0 > best_sum + 0.0001)) { best_sum = sum[cur]; best = cur }
     }
     /^FLAMEWM-WAYLAND-COMPOSE tick=/ {
       flushtick(); cur = $2; sub(/^tick=/, "", cur); incomp = 0; next
@@ -268,6 +316,7 @@ extract_tick() {
 run_scenario() {
   local scenario="$1"
   RUN_DIR="$OUT/$scenario"
+  MIN_TICK=0
   rm -rf "$RUN_DIR"; mkdir -p "$RUN_DIR/home/.config" "$RUN_DIR/run"
   chmod 700 "$RUN_DIR/run"
   XDG_RUNTIME_DIR="$RUN_DIR/run"
@@ -284,6 +333,23 @@ run_scenario() {
   start_compositor || return 1
 
   case "$scenario" in
+    xwayland-game-windowed)
+      start_gears ;;
+    xwayland-game-fullscreen)
+      start_gears
+      pause 0.5
+      local ox oy
+      read -r ox oy < <(host_origin)
+      DISPLAY="$XDISP" "$XINJECT" move "$((ox + 400))" "$((oy + 300))" >/dev/null 2>&1 || true
+      chord Super_L Shift_L f ;;
+    workspace-switch)
+      start_static_xterm ws1a 40
+      start_static_xterm ws1b 160
+      start_static_xterm ws2a 280
+      chord Super_L Shift_L 2   # move the focused window to workspace 2 and follow it
+      pause 0.3
+      start_static_xterm ws2b 400
+      chord Super_L 1 ;;
     xwayland-video60)
       DISPLAY="$CLIENT_DISPLAY" timeout --signal=TERM --kill-after=1s 12s "$GLX_BIN" \
         >/dev/null 2>"$RUN_DIR/client.log" &
@@ -304,6 +370,12 @@ run_scenario() {
 
   # Warm-up: let the window map and paint once outside the measured seconds.
   pause 1.5
+  case "$scenario" in
+    xwayland-game-*)
+      client_geom glxgears >"$RUN_DIR/geom.txt" || true
+      mark_tick ;;
+    workspace-switch) mark_tick ;;
+  esac
   local events
   events="$(inject "$scenario")"
   printf '%s\n' "$events" >"$RUN_DIR/events.txt"
@@ -327,7 +399,7 @@ run_scenario() {
 report_scenario() {
   local scenario="$1" events
   events="$(cat "$RUN_DIR/events.txt")"
-  awk -v scn="$scenario" -v events="$events" '
+  awk -v scn="$scenario" -v events="$events" -v geom="$(cat "$RUN_DIR/geom.txt" 2>/dev/null || true)" '
     /^TICK / { tick = $2 }
     /^WAIT / { wait = $2 }
     /^FRAMES / {
@@ -351,6 +423,14 @@ report_scenario() {
       if (frames > 0) printf "  frames=%d per_frame_ms=%.2f budget_6.9ms=%s budget_16.6ms=%s\n", frames, total / frames, (total / frames <= 6.9 ? "ok" : "over"), (total / frames <= 16.6 ? "ok" : "over")
       else printf "  frames=0 (no frame painted in the sampled second)\n"
       if (events + 0 > 0) printf "  events=%d per_event_ms=%.3f\n", events, active / events
+      if (scn ~ /^xwayland-game/) {
+        fp = 0; fs = 0
+        if (match(pointer, /game_fast_paint_s=[0-9]+/)) fp = substr(pointer, RSTART + 18, RLENGTH - 18) + 0
+        if (match(pointer, /game_fast_scrub_s=[0-9]+/)) fs = substr(pointer, RSTART + 18, RLENGTH - 18) + 0
+        printf "  window(x y w h)=%s\n", geom
+        printf "  composition=%s game_fast_paint_s=%d game_fast_scrub_s=%d direct_scanout=unavailable(winit backend; DRM only)\n", (fp > 0 ? "fast-path" : "full"), fp, fs
+      }
+      if (scn == "workspace-switch" && frames < 2) printf "  INPUT-NOT-DELIVERED: no repaint per switch; this row does not measure switch cost\n"
       printf "  frame_stages: %s\n", stages
       if (scn ~ /pointer|drag|menu|typing/ && motion + 0 == 0) printf "  INPUT-NOT-DELIVERED: no compositor pointer motion in the sampled second; this row does not measure input cost\n"
       printf "  pointer: %s\n", pointer
