@@ -372,6 +372,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         true,
     ),
     (
+        "switchWorkspaceOnEdgeDrag",
+        "switch-workspace-edge-drag-on",
+        "switch-workspace-edge-drag-off",
+        false,
+    ),
+    (
         "autoLocationEnabled",
         "weather-auto-location-on",
         "weather-auto-location-off",

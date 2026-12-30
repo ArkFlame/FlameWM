@@ -77,6 +77,7 @@ impl State {
                 && let Some(id) = self.focused
             {
                 self.model.move_to_workspace(id, index);
+                self.model.switch_workspace(index);
                 self.apply_geometry(id);
                 self.refocus();
             }

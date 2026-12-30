@@ -42,6 +42,7 @@ static HOT_CORNERS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static SNAP_PREVIEW_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_SNAP_PREVIEW_ENABLED);
 static EDGE_SNAP_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_EDGE_SNAP_ENABLED);
+static SWITCH_WORKSPACE_ON_EDGE_DRAG: AtomicBool = AtomicBool::new(false);
 static EDGE_SNAP_THRESHOLD_PX: AtomicU32 = AtomicU32::new(DEFAULT_EDGE_SNAP_THRESHOLD_PX as u32);
 static FOCUS_FOLLOWS_MOUSE: AtomicBool = AtomicBool::new(DEFAULT_FOCUS_FOLLOWS_MOUSE);
 static SHOW_CONTENT_WHILE_DRAGGING: AtomicBool =
@@ -81,6 +82,10 @@ pub(crate) fn switcher_all_workspaces() -> bool {
     SWITCHER_ALL_WORKSPACES.load(Ordering::Relaxed)
 }
 
+pub(crate) fn switch_workspace_on_edge_drag() -> bool {
+    SWITCH_WORKSPACE_ON_EDGE_DRAG.load(Ordering::Relaxed)
+}
+
 /// `shakeToLocate`: a pointer shake enlarges the cursor. Off by default, so no motion feed.
 static SHAKE_TO_LOCATE: AtomicBool = AtomicBool::new(false);
 /// `cursorSize` nominal pixels, the size restored after a shake enlarges the cursor.
@@ -117,6 +122,10 @@ fn window_behaviour_from_snapshot(snapshot: &SettingsSnapshot) -> (bool, bool) {
 /// the switcher to every workspace.
 fn switcher_all_workspaces_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
     setting_bool(snapshot, "switcherAllWorkspaces", false)
+}
+
+fn switch_workspace_on_edge_drag_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
+    setting_bool(snapshot, "switchWorkspaceOnEdgeDrag", false)
 }
 
 /// Pure mapping from a settings snapshot to `showContentWhileDragging`.
@@ -253,6 +262,10 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
         switcher_all_workspaces_from_snapshot(snapshot),
         Ordering::Relaxed,
     );
+    SWITCH_WORKSPACE_ON_EDGE_DRAG.store(
+        switch_workspace_on_edge_drag_from_snapshot(snapshot),
+        Ordering::Relaxed,
+    );
     SHAKE_TO_LOCATE.store(
         setting_bool(snapshot, "shakeToLocate", false),
         Ordering::Relaxed,
@@ -335,6 +348,27 @@ mod switcher_all_workspaces_tests {
             .values
             .insert("switcherAllWorkspaces".into(), SettingValue::Boolean(true));
         assert!(switcher_all_workspaces_from_snapshot(&snapshot));
+    }
+}
+
+#[cfg(test)]
+mod switch_workspace_edge_drag_tests {
+    use super::*;
+
+    #[test]
+    fn switch_workspace_on_edge_drag_defaults_off_and_requires_boolean_true() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert!(!switch_workspace_on_edge_drag_from_snapshot(&snapshot));
+        snapshot.values.insert(
+            "switchWorkspaceOnEdgeDrag".into(),
+            SettingValue::Text("true".into()),
+        );
+        assert!(!switch_workspace_on_edge_drag_from_snapshot(&snapshot));
+        snapshot.values.insert(
+            "switchWorkspaceOnEdgeDrag".into(),
+            SettingValue::Boolean(true),
+        );
+        assert!(switch_workspace_on_edge_drag_from_snapshot(&snapshot));
     }
 }
 

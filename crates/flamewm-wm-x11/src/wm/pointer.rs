@@ -484,9 +484,8 @@ impl<C: Connection> Wm<'_, C> {
             );
             // Layout wins over the free move: inside a snap zone the frame stays where the
             // drag started and only the zone preview shows; release applies the layout.
-            // KWin gives desktop switching unconditional priority while a window moves, so an outer
-            // edge with a neighbouring desktop beats the snap zone there. Zones at edges without a
-            // neighbour (for example the top row) still hold.
+            // When enabled, desktop switching takes priority over snap zones at outer edges with a
+            // neighbouring desktop. Otherwise edge and corner snap zones keep working normally.
             if let Some((target, work)) = motion_snap
                 && zone_preview_holds(
                     activated_move(move_session).is_some(),
@@ -563,7 +562,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Outer screen edge under the pointer that has a neighbouring desktop. A row with one
     /// workspace has no destination, so it never arms the dwell.
     fn desktop_edge_neighbour(&self, pointer: RootPoint) -> Option<DragEdge> {
-        if self.workspace_count <= 1 {
+        if !crate::live_settings::switch_workspace_on_edge_drag() || self.workspace_count <= 1 {
             return None;
         }
         drag_edge_neighbour(
