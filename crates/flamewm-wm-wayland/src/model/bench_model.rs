@@ -6,7 +6,7 @@ use std::hint::black_box;
 
 use flamewm_api::workspace::GridDirection;
 
-use super::{Managed, Rect, WindowId, WindowModel, occlusion};
+use super::{Hit, Managed, RESIZE_OUTSIDE, Rect, WindowId, WindowModel, occlusion};
 
 mod harness {
     include!(concat!(
@@ -359,5 +359,287 @@ fn bench_show_desktop() {
             }
             windows.reverse();
         });
+    }
+}
+
+/// `(stack position, [x0, y0, x1, y1])` of every visible window, topmost first. The box is an
+/// inclusive superset of everything the window can answer, as in `HitIndex::rebuild`.
+fn reach_boxes(model: &WindowModel) -> Vec<(usize, [i64; 4])> {
+    model
+        .windows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, w)| w.workspace == model.current && !w.minimized)
+        .map(|(at, w)| (at, reach_box(model, w)))
+        .collect()
+}
+
+fn reach_box(model: &WindowModel, window: &Managed) -> [i64; 4] {
+    let frame = window.frame();
+    let grow = i64::from(model.grips_for_rect(window.rect).band.max(RESIZE_OUTSIDE));
+    let (x, y) = (i64::from(frame.x), i64::from(frame.y));
+    [
+        x - grow,
+        y - grow,
+        x + i64::from(frame.w) + grow,
+        y + i64::from(frame.h) + grow,
+    ]
+}
+
+fn in_box(b: &[i64; 4], x: i64, y: i64) -> bool {
+    x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
+}
+
+fn floored(px: f64, py: f64) -> (i64, i64) {
+    (px.floor() as i64, py.floor() as i64)
+}
+
+/// Elementary intervals of one axis: `lists[k]` holds the ranks covering `edges[k]..edges[k + 1]`.
+fn slabs(boxes: &[(usize, [i64; 4])], axis: usize) -> (Vec<i64>, Vec<Vec<usize>>) {
+    let mut edges: Vec<i64> = boxes
+        .iter()
+        .flat_map(|(_, b)| [b[axis], b[axis + 2] + 1])
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let lists = edges
+        .iter()
+        .map(|&edge| {
+            (0..boxes.len())
+                .filter(|&rank| boxes[rank].1[axis] <= edge && boxes[rank].1[axis + 2] >= edge)
+                .collect()
+        })
+        .collect();
+    (edges, lists)
+}
+
+fn slab_at(edges: &[i64], value: i64) -> Option<usize> {
+    edges.partition_point(|&edge| edge <= value).checked_sub(1)
+}
+
+type HitFn<'a> = Box<dyn Fn(f64, f64) -> Option<Hit> + 'a>;
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_window_hit_variants() {
+    for n in SCALES {
+        let model = model(n);
+        let model = &model;
+        let at_position =
+            |at: usize, px: f64, py: f64| model.hit_window(&model.windows[at], px, py);
+        let boxes = reach_boxes(model);
+        let soa: [Vec<i64>; 4] =
+            std::array::from_fn(|side| boxes.iter().map(|(_, b)| b[side]).collect());
+        let (x_edges, x_lists) = slabs(&boxes, 0);
+        let (y_edges, y_lists) = slabs(&boxes, 1);
+        let words = boxes.len().div_ceil(64);
+        let to_bits = |list: &Vec<usize>| {
+            let mut bits = vec![0_u64; words];
+            for &rank in list {
+                bits[rank / 64] |= 1 << (rank % 64);
+            }
+            bits
+        };
+        let x_bits: Vec<Vec<u64>> = x_lists.iter().map(to_bits).collect();
+        let y_bits: Vec<Vec<u64>> = y_lists.iter().map(to_bits).collect();
+        let groups: Vec<[i64; 4]> = boxes
+            .chunks(16)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |u, (_, b)| {
+                        [
+                            u[0].min(b[0]),
+                            u[1].min(b[1]),
+                            u[2].max(b[2]),
+                            u[3].max(b[3]),
+                        ]
+                    })
+            })
+            .collect();
+        let mut by_left: Vec<usize> = (0..boxes.len()).collect();
+        by_left.sort_by_key(|&rank| boxes[rank].1[0]);
+        let reach_right: Vec<i64> = by_left
+            .iter()
+            .scan(i64::MIN, |max, &rank| {
+                *max = (*max).max(boxes[rank].1[2]);
+                Some(*max)
+            })
+            .collect();
+
+        let variants: Vec<(&str, HitFn<'_>)> = vec![
+            ("current", Box::new(|px: f64, py: f64| model.hit(px, py))),
+            (
+                "linear_walk",
+                Box::new(|px: f64, py: f64| model.hit_linear(px, py)),
+            ),
+            (
+                "walk_box_prefilter",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    model
+                        .windows
+                        .iter()
+                        .rev()
+                        .filter(|w| w.workspace == model.current && !w.minimized)
+                        .filter(|w| in_box(&reach_box(model, w), x, y))
+                        .find_map(|w| model.hit_window(w, px, py))
+                }),
+            ),
+            (
+                "cached_boxes",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    boxes
+                        .iter()
+                        .filter(|(_, b)| in_box(b, x, y))
+                        .find_map(|&(at, _)| at_position(at, px, py))
+                }),
+            ),
+            (
+                "cached_soa",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let [x0, y0, x1, y1] = &soa;
+                    x0.iter()
+                        .zip(y0)
+                        .zip(x1)
+                        .zip(y1)
+                        .enumerate()
+                        .filter(|(_, (((l, t), r), b))| {
+                            x >= **l && y >= **t && x <= **r && y <= **b
+                        })
+                        .find_map(|(rank, _)| at_position(boxes[rank].0, px, py))
+                }),
+            ),
+            (
+                "branchless_mask64",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    for (chunk_at, chunk) in boxes.chunks(64).enumerate() {
+                        let mut mask = 0_u64;
+                        for (bit, (_, b)) in chunk.iter().enumerate() {
+                            let inside = (x >= b[0]) & (x <= b[2]) & (y >= b[1]) & (y <= b[3]);
+                            mask |= u64::from(inside) << bit;
+                        }
+                        while mask != 0 {
+                            let rank = chunk_at * 64 + mask.trailing_zeros() as usize;
+                            if let Some(hit) = at_position(boxes[rank].0, px, py) {
+                                return Some(hit);
+                            }
+                            mask &= mask - 1;
+                        }
+                    }
+                    None
+                }),
+            ),
+            (
+                "x_slabs",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let slab = slab_at(&x_edges, x)?;
+                    x_lists[slab]
+                        .iter()
+                        .filter(|&&rank| y >= boxes[rank].1[1] && y <= boxes[rank].1[3])
+                        .find_map(|&rank| at_position(boxes[rank].0, px, py))
+                }),
+            ),
+            (
+                "y_bands",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let slab = slab_at(&y_edges, y)?;
+                    y_lists[slab]
+                        .iter()
+                        .filter(|&&rank| x >= boxes[rank].1[0] && x <= boxes[rank].1[2])
+                        .find_map(|&rank| at_position(boxes[rank].0, px, py))
+                }),
+            ),
+            (
+                "xy_slab_bitsets",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let column = &x_bits[slab_at(&x_edges, x)?];
+                    let row = &y_bits[slab_at(&y_edges, y)?];
+                    for (word, (a, b)) in column.iter().zip(row).enumerate() {
+                        let mut mask = a & b;
+                        while mask != 0 {
+                            let rank = word * 64 + mask.trailing_zeros() as usize;
+                            if let Some(hit) = at_position(boxes[rank].0, px, py) {
+                                return Some(hit);
+                            }
+                            mask &= mask - 1;
+                        }
+                    }
+                    None
+                }),
+            ),
+            (
+                "grouped_boxes16",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    boxes
+                        .chunks(16)
+                        .zip(&groups)
+                        .filter(|(_, group)| in_box(group, x, y))
+                        .flat_map(|(chunk, _)| chunk)
+                        .filter(|(_, b)| in_box(b, x, y))
+                        .find_map(|&(at, _)| at_position(at, px, py))
+                }),
+            ),
+            (
+                "sorted_left_sweep",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let end = by_left.partition_point(|&rank| boxes[rank].1[0] <= x);
+                    let mut best: Option<(usize, Hit)> = None;
+                    for i in (0..end).rev() {
+                        if reach_right[i] < x {
+                            break;
+                        }
+                        let rank = by_left[i];
+                        if best.as_ref().is_some_and(|(top, _)| *top < rank)
+                            || !in_box(&boxes[rank].1, x, y)
+                        {
+                            continue;
+                        }
+                        if let Some(hit) = at_position(boxes[rank].0, px, py) {
+                            best = Some((rank, hit));
+                        }
+                    }
+                    best.map(|(_, hit)| hit)
+                }),
+            ),
+        ];
+
+        let points: Vec<(f64, f64)> = (0..64_i32)
+            .map(|i| {
+                (
+                    f64::from(i * 617 % 3900) + 0.25,
+                    f64::from(i * 251 % 1200) + 0.5,
+                )
+            })
+            .collect();
+        let checks = (0..4000_i32).map(|i| {
+            (
+                f64::from(i * 37 % 4200 - 100) + 0.5,
+                f64::from(i * 53 % 1300 - 50) - 0.25,
+            )
+        });
+        for (px, py) in checks.chain(points.iter().copied()) {
+            let expected = model.hit_linear(px, py);
+            for (name, hit) in &variants {
+                assert_eq!(hit(px, py), expected, "{name} at ({px}, {py})");
+            }
+        }
+        for (name, hit) in &variants {
+            let mut step = 0;
+            harness::bench("window_hit", name, n, || {
+                step = (step + 1) % points.len();
+                let (px, py) = black_box(points[step]);
+                black_box(hit(px, py));
+            });
+        }
     }
 }

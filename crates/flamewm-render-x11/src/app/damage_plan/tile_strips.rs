@@ -148,7 +148,7 @@ fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option
 /// overlap, then the left and right pieces beside it. Appends `a` unchanged when the two do not
 /// intersect.
 #[allow(dead_code)]
-fn subtract_region(a: PixelRegion, b: PixelRegion, out: &mut Vec<PixelRegion>) {
+pub(super) fn subtract_region(a: PixelRegion, b: PixelRegion, out: &mut Vec<PixelRegion>) {
     if a.area() == 0 {
         return;
     }
