@@ -6,6 +6,8 @@
 //! (radius above 6, see `blur.rs`). Their digests were re-captured after that change; against the
 //! previous output on this white-noise fixture the mean abs diff is 1.39 and 0.22 (of 255).
 //! Area scaling weights RGB by alpha. The wallpaper and area digests include that change.
+//! Bilinear runs in 8-bit fixed point; `scale_bilinear_131x97` was re-captured for it (at most 1 level
+//! from the float result, `0xf056851dfcdb9b89`, on this fixture).
 
 use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_with, gaussian_blur_rgba_with};
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
@@ -149,7 +151,7 @@ fn cpu_raster_outputs_match_pinned_snapshot() {
         ("frosted_r9_tint", 0x26c7b9ea9b95f5e1),
         ("frosted_r40", 0xf13185019baf2187),
         ("scale_nearest_37x29", 0xb47a4f638e756373),
-        ("scale_bilinear_131x97", 0xf056851dfcdb9b89),
+        ("scale_bilinear_131x97", 0x1d9def94a4283807),
         ("scale_area_19x13", 0xeeef5880e6862a22),
     ];
     let actual = cases();

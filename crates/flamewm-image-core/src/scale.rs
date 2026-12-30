@@ -70,6 +70,20 @@ fn scale_nearest(source: &RgbaImage, width: u32, height: u32, output: &mut [u8])
     }
 }
 
+/// Source indices of one output position and the weight of the second in 1/256 steps.
+fn bilinear_tap(destination: usize, ratio: f32, src_len: usize) -> (usize, usize, u32) {
+    let at = (destination as f32 + 0.5) * ratio - 0.5;
+    let first = at.floor().max(0.0) as usize;
+    let weight = (at - first as f32).clamp(0.0, 1.0);
+    (
+        first,
+        (first + 1).min(src_len - 1),
+        (weight * 256.0).round() as u32,
+    )
+}
+
+/// Two fixed-point passes with 8-bit weights, within 2 levels per byte of float bilinear. Each
+/// source row is scaled horizontally once and kept while the following output rows still blend it.
 fn scale_bilinear(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) {
     let target_w = width as usize;
     let target_h = height as usize;
@@ -77,37 +91,37 @@ fn scale_bilinear(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]
     let src_h = source.height as usize;
     let x_ratio = src_w as f32 / target_w as f32;
     let y_ratio = src_h as f32 / target_h as f32;
-    // The horizontal mapping is the same on every row: compute each column's two byte offsets and
-    // weight once instead of once per pixel.
-    let columns: Vec<(usize, usize, f32)> = (0..target_w)
+    // The horizontal mapping is the same on every row.
+    let columns: Vec<(usize, usize, u32)> = (0..target_w)
         .map(|x| {
-            let source_x = (x as f32 + 0.5) * x_ratio - 0.5;
-            let x0 = source_x.floor().max(0.0) as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let fx = (source_x - x0 as f32).clamp(0.0, 1.0);
+            let (x0, x1, fx) = bilinear_tap(x, x_ratio, src_w);
             (x0 * 4, x1 * 4, fx)
         })
         .collect();
+    // At most 255 * 256, so a horizontally scaled channel fits `u16`.
+    let mut rows = [vec![0u16; target_w * 4], vec![0u16; target_w * 4]];
+    let mut held = [usize::MAX; 2];
     for y in 0..target_h {
-        let source_y = (y as f32 + 0.5) * y_ratio - 0.5;
-        let y0 = source_y.floor().max(0.0) as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let fy = (source_y - y0 as f32).clamp(0.0, 1.0);
-        let row0 = &source.pixels[y0 * src_w * 4..][..src_w * 4];
-        let row1 = &source.pixels[y1 * src_w * 4..][..src_w * 4];
-        let out_row = &mut output[y * target_w * 4..][..target_w * 4];
-        for (out, &(i0, i1, fx)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-            for (channel, slot) in out.iter_mut().enumerate() {
-                let a = f32::from(row0[i0 + channel]);
-                let b = f32::from(row0[i1 + channel]);
-                let c = f32::from(row1[i0 + channel]);
-                let d = f32::from(row1[i1 + channel]);
-                let value = a * (1.0 - fx) * (1.0 - fy)
-                    + b * fx * (1.0 - fy)
-                    + c * (1.0 - fx) * fy
-                    + d * fx * fy;
-                *slot = value.round().clamp(0.0, 255.0) as u8;
+        let (y0, y1, fy) = bilinear_tap(y, y_ratio, src_h);
+        // Neighbouring source rows differ in parity, so each keeps its own slot.
+        for wanted in [y0, y1] {
+            let slot = wanted & 1;
+            if held[slot] == wanted {
+                continue;
             }
+            held[slot] = wanted;
+            let row = &source.pixels[wanted * src_w * 4..][..src_w * 4];
+            let scaled = rows[slot].as_chunks_mut::<4>().0;
+            for (pixel, &(i0, i1, fx)) in scaled.iter_mut().zip(&columns) {
+                for (channel, value) in pixel.iter_mut().enumerate() {
+                    *value = (u32::from(row[i0 + channel]) * (256 - fx)
+                        + u32::from(row[i1 + channel]) * fx) as u16;
+                }
+            }
+        }
+        let out_row = &mut output[y * target_w * 4..][..target_w * 4];
+        for ((out, &a), &b) in out_row.iter_mut().zip(&rows[y0 & 1]).zip(&rows[y1 & 1]) {
+            *out = ((u32::from(a) * (256 - fy) + u32::from(b) * fy + 32768) >> 16) as u8;
         }
     }
 }
@@ -341,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_bilinear_is_bit_identical_to_the_per_pixel_version() {
+    fn fixed_point_bilinear_stays_within_two_levels_of_the_float_version() {
         let (sw, sh) = (37_u32, 23_u32);
         let mut seed = 0x2545_f491_u32;
         let pixels: Vec<u8> = (0..sw * sh * 4)
@@ -357,7 +371,12 @@ mod tests {
         for (w, h) in [(80, 50), (28, 18), (37, 23), (1, 9), (9, 1), (50, 23)] {
             let mut fast = vec![0_u8; w as usize * h as usize * 4];
             scale_bilinear(&source, w, h, &mut fast);
-            assert_eq!(fast, bilinear_reference(&source, w, h), "{w}x{h}");
+            let worst = fast
+                .iter()
+                .zip(bilinear_reference(&source, w, h))
+                .map(|(got, want)| got.abs_diff(want))
+                .max();
+            assert!(worst <= Some(2), "{w}x{h} differs by {worst:?}");
         }
     }
 

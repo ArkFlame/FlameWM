@@ -68,27 +68,43 @@ pub struct Parser {
 const SPARE_GROUPS: usize = MAX_CSI_GROUPS - 1;
 const SPARE_OSC_SEGMENTS: usize = 8;
 
-/// Printable ASCII (`0x20..=0x7e`), so the ground-state run scan is one table load per byte instead of a
-/// two-comparison range test with a per-byte slice bounds check.
-const PRINTABLE_ASCII: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut byte = 0x20;
-    while byte <= 0x7e {
-        table[byte] = true;
-        byte += 1;
-    }
-    table
-};
+/// Bytes tested one at a time before the block scan, so the short runs between control sequences do not pay for a
+/// whole block.
+const SCALAR_HEAD: usize = 16;
+/// Block width of the long-run scan; one block is a branch-free fold the compiler vectorises.
+const SCAN_BLOCK: usize = 32;
+
+/// Outside printable ASCII (`0x20..=0x7e`).
+#[inline]
+fn unprintable(byte: u8) -> bool {
+    byte.wrapping_sub(0x20) > 0x5e
+}
 
 /// Length of the leading run of printable ASCII in `bytes`.
 #[inline]
 pub(crate) fn printable_prefix(bytes: &[u8]) -> usize {
-    // The iterator knows the slice length, so the scan has no per-byte bounds check; the table index is a `u8`
-    // widened to `usize`, so its own bounds check is elided too.
-    bytes
+    let head = bytes.len().min(SCALAR_HEAD);
+    if let Some(end) = bytes[..head].iter().position(|&byte| unprintable(byte)) {
+        return end;
+    }
+    let tail = &bytes[head..];
+    let clean = tail
+        .as_chunks::<SCAN_BLOCK>()
+        .0
         .iter()
-        .position(|&byte| !PRINTABLE_ASCII[byte as usize])
-        .unwrap_or(bytes.len())
+        .take_while(|block| {
+            !block
+                .iter()
+                .fold(false, |bad, &byte| bad | unprintable(byte))
+        })
+        .count()
+        * SCAN_BLOCK;
+    let rest = &tail[clean..];
+    head + clean
+        + rest
+            .iter()
+            .position(|&byte| unprintable(byte))
+            .unwrap_or(rest.len())
 }
 
 /// Byte length of the UTF-8 sequence that starts `bytes`, when `bytes` holds all of it. `None` for a continuation

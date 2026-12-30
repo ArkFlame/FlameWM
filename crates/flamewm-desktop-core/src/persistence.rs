@@ -284,7 +284,8 @@ pub struct LayoutStore;
 impl LayoutStore {
     #[must_use]
     pub fn serialize(positions: &BTreeMap<PathBuf, StoredPosition>) -> String {
-        let mut text = String::new();
+        // Two long hex fields per line: sized up front so a large layout does not regrow and recopy.
+        let mut text = String::with_capacity(positions.len() * 100);
         for (path, position) in positions {
             push_hex(&mut text, path.as_os_str().as_bytes());
             text.push('\t');

@@ -23,6 +23,23 @@ fn unprintable(byte: u8) -> bool {
     byte.wrapping_sub(0x20) > 0x5e
 }
 
+/// The one-table-load-per-byte scan production used before the block scan.
+fn scan_table(bytes: &[u8]) -> usize {
+    const PRINTABLE_ASCII: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0x20;
+        while byte <= 0x7e {
+            table[byte] = true;
+            byte += 1;
+        }
+        table
+    };
+    bytes
+        .iter()
+        .position(|&byte| !PRINTABLE_ASCII[byte as usize])
+        .unwrap_or(bytes.len())
+}
+
 fn scan_range(bytes: &[u8]) -> usize {
     bytes
         .iter()
@@ -151,6 +168,7 @@ fn bench_hot_scan_printable() {
     for (name, data) in [("lines", lines), ("long", long), ("short", short)] {
         let area = format!("term_scan_printable_{name}");
         scan_case(&area, "current", &data, printable_prefix);
+        scan_case(&area, "table_lookup", &data, scan_table);
         scan_case(&area, "range_contains", &data, scan_range);
         scan_case(&area, "wrapping_sub", &data, scan_wrapping_sub);
         scan_case(&area, "index_loop", &data, scan_index_loop);

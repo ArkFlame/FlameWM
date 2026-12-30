@@ -1138,7 +1138,10 @@ fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
         return;
     }
     // One band of cells at a time, read row by row so memory is walked in order.
-    let mut sums = vec![[0u64; 4]; width.div_ceil(block)];
+    // A cell of at most 4096 x 4096 pixels keeps every channel sum inside `u32`, which vectorises
+    // about four times better than `u64`.
+    let block = block.min(4096);
+    let mut sums = vec![[0u32; 4]; width.div_ceil(block)];
     let cell_bytes = block.min(width) * 4;
     for by in (0..height).step_by(block) {
         let ey = (by + block).min(height);
@@ -1148,14 +1151,14 @@ fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
             for (sum, cell) in sums.iter_mut().zip(row.chunks(cell_bytes)) {
                 for pixel in cell.as_chunks::<4>().0 {
                     for (total, &channel) in sum.iter_mut().zip(pixel) {
-                        *total += u64::from(channel);
+                        *total += u32::from(channel);
                     }
                 }
             }
         }
         for row in band.chunks_exact_mut(width * 4) {
             for (sum, cell) in sums.iter().zip(row.chunks_mut(cell_bytes)) {
-                let count = (cell.len() / 4 * (ey - by)) as u64;
+                let count = (cell.len() / 4 * (ey - by)) as u32;
                 let mean = sum.map(|total| (total / count) as u8);
                 cell.as_chunks_mut::<4>().0.fill(mean);
             }

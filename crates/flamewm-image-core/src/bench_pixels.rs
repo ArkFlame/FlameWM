@@ -367,10 +367,11 @@ fn up_float_threads4(source: &RgbaImage, width: usize, height: usize) -> Vec<u8>
 #[test]
 #[ignore = "benchmark"]
 fn bench_upscale() {
-    // The number is the largest per-byte difference from `current` a candidate may show.
+    // The number is the largest per-byte difference from the float reference a candidate may show.
     let variants: [(&str, Upscale, u8); 10] = [
-        ("current", up_current, 0),
-        ("weights_per_pixel", up_weights_per_pixel, 0),
+        ("current", up_current, 2),
+        // The float implementation production used before, and the reference.
+        ("float_four_weights", up_weights_per_pixel, 0),
         ("float_lerp", up_float_lerp, 1),
         ("float_threads4", up_float_threads4, 0),
         ("fixed8", up_fixed8, 2),
@@ -384,7 +385,7 @@ fn bench_upscale() {
     for (sw, sh) in [(48u32, 48u32), (1536, 864), (2048, 1152)] {
         let (dw, dh) = (sw as usize * 5 / 4, sh as usize * 5 / 4);
         let source = image(sw, sh, true);
-        let expected = up_current(&source, dw, dh);
+        let expected = up_weights_per_pixel(&source, dw, dh);
         for (name, scale_up, tolerance) in variants {
             let got = scale_up(&source, dw, dh);
             assert_eq!(got.len(), expected.len(), "{name}");

@@ -90,6 +90,32 @@ fn bench_overlay_upload() {
     }
 }
 
+/// The `u64`-sum average production used before.
+fn block_average_u64(rgba: &mut [u8], width: usize, height: usize, block: usize) {
+    let mut sums = vec![[0u64; 4]; width.div_ceil(block)];
+    for by in (0..height).step_by(block) {
+        let ey = (by + block).min(height);
+        sums.fill([0; 4]);
+        for row in rgba[by * width * 4..ey * width * 4].chunks_exact(width * 4) {
+            for (sum, cell) in sums.iter_mut().zip(row.chunks(block * 4)) {
+                for pixel in cell.as_chunks::<4>().0 {
+                    for c in 0..4 {
+                        sum[c] += u64::from(pixel[c]);
+                    }
+                }
+            }
+        }
+        let band = &mut rgba[by * width * 4..ey * width * 4];
+        for row in band.chunks_exact_mut(width * 4) {
+            for (sum, cell) in sums.iter().zip(row.chunks_mut(block * 4)) {
+                let count = (cell.len() / 4 * (ey - by)) as u64;
+                let mean = sum.map(|total| (total / count) as u8);
+                cell.as_chunks_mut::<4>().0.fill(mean);
+            }
+        }
+    }
+}
+
 fn block_average_column_sums(rgba: &mut [u8], width: usize, height: usize, block: usize) {
     let mut sums = vec![[0u32; 4]; width.div_ceil(block)];
     for by in (0..height).step_by(block) {
@@ -125,6 +151,9 @@ fn bench_pixelate() {
         let scale = w * h;
         harness::bench("pixelate", "current", scale, || {
             block_average(black_box(&mut data), w, h, 12);
+        });
+        harness::bench("pixelate", "u64_sums", scale, || {
+            block_average_u64(black_box(&mut data), w, h, 12);
         });
         harness::bench("pixelate", "band_row_sums", scale, || {
             block_average_column_sums(black_box(&mut data), w, h, 12);

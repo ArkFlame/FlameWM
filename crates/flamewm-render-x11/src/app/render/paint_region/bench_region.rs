@@ -186,6 +186,10 @@ fn overlap_sorted(regions: &[PixelRegion]) -> bool {
 fn bench_region_ops() {
     for count in [1, 8, 64, 256] {
         let strips = grid(count, 4);
+        assert_eq!(regions_overlap(&strips), regions_overlap_pairwise(&strips));
+        harness::bench("region_overlap", "pairwise", count, || {
+            black_box(regions_overlap_pairwise(black_box(&strips)));
+        });
         harness::bench("region_overlap", "current", count, || {
             black_box(regions_overlap(black_box(&strips)));
         });

@@ -281,8 +281,9 @@ fn premultiplied_noise(pixels: usize) -> Vec<u8> {
 #[test]
 #[ignore = "benchmark"]
 fn bench_blend_image() {
-    let variants: [(&str, Blend); 11] = [
+    let variants: [(&str, Blend); 12] = [
         ("current", blend_image_span),
+        ("per_pixel_lanes", blend_image_pixels),
         ("scalar_round255", image_scalar),
         ("float", image_float),
         ("lut64k", image_lut),

@@ -4,12 +4,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Side of one spatial bucket in px. A band step visits only the items in the buckets its old and
-/// new rects touch. Any positive size is correct; this one is about one icon tile.
-const RUBBER_BUCKET: i32 = 128;
-
 /// Up to this many items, testing every one is cheaper than collecting, sorting and deduplicating the
-/// bucket candidates.
+/// candidates.
 const FULL_PASS_MAX: usize = 32;
 
 /// One model item's rubber target, frozen at gesture start. `slot` is the visual node id
@@ -43,12 +39,15 @@ fn note_full_pass() {
     FULL_PASSES.with(|count| count.set(count.get() + 1));
 }
 
-/// Spatial bucket index over one frozen snapshot. Positions index the snapshot's `Vec<RubberItem>`.
-/// Items outside both the old and the new band cannot change membership, so a band step visits only
-/// the items in the buckets of those two rects (the swept-region idea of xfdesktop's two-pass rubber
-/// update in `xfdesktop-icon-view.c`, which re-tests only the slots the band crossed).
+/// Spatial index over one frozen snapshot, sorted by left edge. Positions index the snapshot's
+/// `Vec<RubberItem>`. A band step binary-searches the items whose horizontal span can reach either
+/// band and keeps only those whose membership differs between the two (the swept-region idea of
+/// xfdesktop's two-pass rubber update in `xfdesktop-icon-view.c`).
 struct GestureIndex {
-    buckets: HashMap<(i32, i32), Vec<u32>>,
+    /// `(position, rect)` in ascending `rect.x`.
+    by_x: Vec<(u32, Rect)>,
+    /// Widest indexed rect: nothing further than this left of a band can reach it.
+    widest: i32,
     /// Band the selection last equalled, if no later change invalidated it.
     applied: Cell<Option<AppliedBand>>,
     /// Reused candidate buffer for each step, so a motion does not allocate.
@@ -58,14 +57,21 @@ struct GestureIndex {
 impl GestureIndex {
     /// Indexes `rects` by position. A new index has no basis, so its first step is a full pass.
     fn new(rects: impl IntoIterator<Item = Rect>) -> Self {
-        let mut buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for (index, rect) in rects.into_iter().enumerate() {
-            for key in bucket_keys(rect) {
-                buckets.entry(key).or_default().push(index as u32);
-            }
-        }
+        let mut by_x: Vec<(u32, Rect)> = rects
+            .into_iter()
+            .enumerate()
+            .map(|(position, rect)| (position as u32, rect))
+            .collect();
+        by_x.sort_unstable_by_key(|entry| entry.1.x);
+        let widest = by_x
+            .iter()
+            .map(|entry| entry.1.width)
+            .max()
+            .unwrap_or(0)
+            .max(0);
         Self {
-            buckets,
+            by_x,
+            widest,
             applied: Cell::new(None),
             scratch: Cell::new(Vec::new()),
         }
@@ -79,37 +85,23 @@ impl GestureIndex {
             .filter(|applied| applied.revision == selection.revision())
     }
 
-    /// Positions of items whose buckets `old` or `new` touches, each once, ascending, written into
-    /// `out` (cleared first). Every item that intersects either rect is among them.
+    /// Positions of items that intersect exactly one of `old` and `new`, each once, ascending,
+    /// written into `out` (cleared first).
     fn touched(&self, old: Rect, new: Rect, out: &mut Vec<u32>) {
         out.clear();
-        for rect in [old, new] {
-            for key in bucket_keys(rect) {
-                if let Some(list) = self.buckets.get(&key) {
-                    out.extend_from_slice(list);
-                }
-            }
-        }
+        // An item intersects a band only if `band.x - width < item.x < band.right()`.
+        let low = old.x.min(new.x).saturating_sub(self.widest);
+        let high = old.right().max(new.right());
+        let start = self.by_x.partition_point(|entry| entry.1.x < low);
+        let end = self.by_x.partition_point(|entry| entry.1.x < high);
+        out.extend(
+            self.by_x[start..end.max(start)]
+                .iter()
+                .filter(|entry| entry.1.intersects(old) != entry.1.intersects(new))
+                .map(|entry| entry.0),
+        );
         out.sort_unstable();
-        out.dedup();
     }
-}
-
-/// Every bucket a rect can touch. The rect is widened by one px on each side so that the
-/// half-open `Rect::intersects` test, including zero-sized edges, never misses a bucket.
-fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
-    // Saturating like `Rect::right`: a rect near the i32 edge must not wrap into other buckets.
-    let x0 = rect.x.saturating_sub(1).div_euclid(RUBBER_BUCKET);
-    let y0 = rect.y.saturating_sub(1).div_euclid(RUBBER_BUCKET);
-    let x1 = rect
-        .x
-        .saturating_add(rect.width.max(1))
-        .div_euclid(RUBBER_BUCKET);
-    let y1 = rect
-        .y
-        .saturating_add(rect.height.max(1))
-        .div_euclid(RUBBER_BUCKET);
-    (x0..=x1).flat_map(move |bx| (y0..=y1).map(move |by| (bx, by)))
 }
 
 /// Freezes `(slot, id, rect)` entries into items that share one spatial index.
@@ -206,8 +198,8 @@ pub(super) fn end_rubber_gesture(state: &mut DesktopState) {
 /// Moves the selection to `rubber`'s hit set, flipping only the items whose membership changed.
 /// `on_toggle(item, selected)` runs once per changed item and is the only place visuals mutate.
 ///
-/// With a valid basis (the band last applied, selection unchanged since) only the items in the buckets
-/// of the old and new rect are visited: any other item intersects neither, so its membership is
+/// With a valid basis (the band last applied, selection unchanged since) only the items that intersect exactly one
+/// of the old and new rect are visited: every other item intersects both or neither, so its membership is
 /// unchanged. Without a basis (gesture start, layout change, selection changed by someone else)
 /// every item is tested once and the basis is rebuilt. Production reads the basis once in
 /// `update_rubber_selection`; this entry point is the test harness for the same step.
@@ -2177,7 +2169,7 @@ mod rubber_tests {
     }
 
     /// A wide, irregular layout of 128 items (the `SLOT_COUNT` slot table limit) spread over about
-    /// 2000 x 1000 px, so a band touches only a few buckets and most items are far from any step.
+    /// 2000 x 1000 px, so a band reaches only a few columns and most items are far from any step.
     fn wide_items() -> Vec<RubberItem> {
         freeze(
             (0_usize..128)
@@ -2375,7 +2367,7 @@ mod rubber_tests {
     }
 
     #[test]
-    fn bucket_index_never_misses_an_intersecting_pair() {
+    fn touched_lists_exactly_the_items_whose_membership_changes() {
         let mut rects = Vec::new();
         for x in [-300, -128, -127, -1, 0, 1, 127, 128, 255, 300] {
             for y in [-130, 0, 127, 128, 300] {
@@ -2384,15 +2376,17 @@ mod rubber_tests {
                 }
             }
         }
-        for a in &rects {
-            let keys_a: Vec<_> = bucket_keys(*a).collect();
-            for b in &rects {
-                if a.intersects(*b) {
-                    assert!(
-                        bucket_keys(*b).any(|key| keys_a.contains(&key)),
-                        "{a:?} and {b:?} intersect but share no bucket"
-                    );
-                }
+        let index = GestureIndex::new(rects.iter().copied());
+        let mut touched = Vec::new();
+        for old in &rects {
+            for new in &rects {
+                index.touched(*old, *new, &mut touched);
+                let expected: Vec<u32> = (0..rects.len() as u32)
+                    .filter(|&i| {
+                        rects[i as usize].intersects(*old) != rects[i as usize].intersects(*new)
+                    })
+                    .collect();
+                assert_eq!(touched, expected, "{old:?} -> {new:?}");
             }
         }
     }

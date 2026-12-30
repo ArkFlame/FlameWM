@@ -23,11 +23,30 @@ pub(crate) enum RegionFailure {
     Commands(usize),
 }
 
+/// Up to this many regions the pairwise test is cheaper than sorting a copy.
+const PAIRWISE_OVERLAP_MAX: usize = 32;
+
 /// Whether any two non-empty regions share a pixel. Producers already emit disjoint strips
 /// (`disjoint_union` in the span, tile and command-diff paths), so this is normally false; it
 /// guards the dispatch boundary, where overlapping strips would clear, repaint and copy the
 /// shared pixels twice — double-blending translucent commands, not just wasting the copy.
 fn regions_overlap(regions: &[PixelRegion]) -> bool {
+    if regions.len() <= PAIRWISE_OVERLAP_MAX {
+        return regions_overlap_pairwise(regions);
+    }
+    // Sorted by top edge, a region can only meet the followers that start above its bottom.
+    let mut sorted: Vec<PixelRegion> = regions.iter().copied().filter(|r| r.area() > 0).collect();
+    sorted.sort_unstable_by_key(|r| r.y);
+    sorted.iter().enumerate().any(|(index, region)| {
+        let bottom = i64::from(region.y) + i64::from(region.height);
+        sorted[index + 1..]
+            .iter()
+            .take_while(|other| i64::from(other.y) < bottom)
+            .any(|other| region.intersects(*other))
+    })
+}
+
+fn regions_overlap_pairwise(regions: &[PixelRegion]) -> bool {
     regions.iter().enumerate().any(|(index, region)| {
         region.area() > 0
             && regions[..index]

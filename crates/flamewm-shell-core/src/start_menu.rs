@@ -463,6 +463,23 @@ fn fuzzy_score(field: &str, needle: &str) -> Option<usize> {
 }
 
 /// Indices into `entries`, sorted by (name, id) with stable ties.
+/// One bit per non-whitespace character, keyed by its low six bits. Collisions only let an entry
+/// through to the full scorer.
+fn char_mask(text: &str) -> u64 {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .fold(0_u64, |mask, c| mask | (1_u64 << (u32::from(c) & 63)))
+}
+
+/// Union of [`char_mask`] over every field [`StartEntry::score_word`] searches.
+fn entry_mask(entry: &StartEntry) -> u64 {
+    [&entry.name, &entry.id, &entry.generic_name, &entry.comment]
+        .into_iter()
+        .chain(&entry.keywords)
+        .chain(&entry.categories)
+        .fold(0_u64, |mask, field| mask | char_mask(field))
+}
+
 fn sorted_indices(entries: &[StartEntry]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|&left, &right| {
@@ -619,6 +636,8 @@ type SearchCache = Option<(u64, String, StartCategory, Vec<usize>)>;
 pub struct StartModel {
     applications: Vec<DesktopApplication>,
     entries: Vec<StartEntry>,
+    /// `entry_mask` of each entry, set by `rebuild`: search skips entries lacking a needle character.
+    masks: Vec<u64>,
     /// Indices into `applications`, sorted by (name, id) with stable ties.
     sorted: Vec<usize>,
     /// Desktop application ids in the Favorites category, in the persisted order.
@@ -667,6 +686,7 @@ impl Clone for StartModel {
         Self {
             applications: self.applications.clone(),
             entries: self.entries.clone(),
+            masks: self.masks.clone(),
             sorted: self.sorted.clone(),
             favorites: self.favorites.clone(),
             search_cache: RefCell::new(None),
@@ -686,6 +706,7 @@ impl StartModel {
         let mut model = Self {
             applications,
             entries: Vec::new(),
+            masks: Vec::new(),
             sorted: Vec::new(),
             favorites: Vec::new(),
             search_cache: RefCell::new(None),
@@ -912,9 +933,13 @@ impl StartModel {
             },
         );
         let candidates = narrowed.unwrap_or(self.sorted.as_slice());
+        // Every word must match within one field, so an entry that lacks any needle character in all
+        // its fields cannot score.
+        let wanted = char_mask(needle);
         let mut ranked: Vec<(usize, (u8, usize))> = candidates
             .iter()
             .copied()
+            .filter(|&index| self.masks[index] & wanted == wanted)
             .filter(|&index| self.admits(category, index))
             .filter_map(|index| {
                 self.entries[index]
@@ -973,6 +998,7 @@ impl StartModel {
     fn rebuild(&mut self) {
         self.search_cache.get_mut().take();
         self.entries = self.applications.iter().map(StartEntry::build).collect();
+        self.masks = self.entries.iter().map(entry_mask).collect();
         self.sync_favorite_flags();
         self.sorted = sorted_indices(&self.entries);
         for (position, &index) in self.sorted.iter().enumerate() {

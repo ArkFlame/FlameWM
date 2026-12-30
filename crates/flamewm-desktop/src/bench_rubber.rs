@@ -16,6 +16,52 @@ fn tiles(count: usize) -> Vec<Rect> {
         .collect()
 }
 
+/// The hashed 128 px bucket index production used before `GestureIndex` sorted by left edge.
+const RUBBER_BUCKET: i32 = 128;
+
+struct HashBuckets {
+    buckets: std::collections::HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl HashBuckets {
+    fn new(rects: impl IntoIterator<Item = Rect>) -> Self {
+        let mut buckets = std::collections::HashMap::<(i32, i32), Vec<u32>>::new();
+        for (index, rect) in rects.into_iter().enumerate() {
+            for key in bucket_keys(rect) {
+                buckets.entry(key).or_default().push(index as u32);
+            }
+        }
+        Self { buckets }
+    }
+
+    fn touched(&self, old: Rect, new: Rect, out: &mut Vec<u32>) {
+        out.clear();
+        for rect in [old, new] {
+            for key in bucket_keys(rect) {
+                if let Some(list) = self.buckets.get(&key) {
+                    out.extend_from_slice(list);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
+    let x0 = rect.x.saturating_sub(1).div_euclid(RUBBER_BUCKET);
+    let y0 = rect.y.saturating_sub(1).div_euclid(RUBBER_BUCKET);
+    let x1 = rect
+        .x
+        .saturating_add(rect.width.max(1))
+        .div_euclid(RUBBER_BUCKET);
+    let y1 = rect
+        .y
+        .saturating_add(rect.height.max(1))
+        .div_euclid(RUBBER_BUCKET);
+    (x0..=x1).flat_map(move |bx| (y0..=y1).map(move |by| (bx, by)))
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_rubber_step() {
@@ -23,9 +69,14 @@ fn bench_rubber_step() {
         let rects = tiles(count);
         let old = Rect::new(0, 0, 500, 400);
         let new = Rect::new(0, 0, 520, 420);
-        let index = GestureIndex::new(rects.iter().copied());
+        let index = HashBuckets::new(rects.iter().copied());
         let mut out = Vec::new();
-        harness::bench("rubber-step", "current-hash-buckets", count, || {
+        let current = GestureIndex::new(rects.iter().copied());
+        harness::bench("rubber-step", "current", count, || {
+            current.touched(black_box(old), black_box(new), &mut out);
+            black_box(out.len());
+        });
+        harness::bench("rubber-step", "hash-buckets", count, || {
             index.touched(black_box(old), black_box(new), &mut out);
             black_box(
                 out.iter()
@@ -159,8 +210,10 @@ fn bench_rubber_toggle_variants() {
     for count in [32_usize, 128, 2048] {
         let rects = tiles(count);
         let rects = &rects;
-        let index = GestureIndex::new(rects.iter().copied());
+        let index = HashBuckets::new(rects.iter().copied());
         let index = &index;
+        let current = GestureIndex::new(rects.iter().copied());
+        let current = &current;
         let edges: Vec<[i32; 4]> = rects
             .iter()
             .map(|r| [r.x, r.y, r.right(), r.bottom()])
@@ -229,6 +282,10 @@ fn bench_rubber_toggle_variants() {
         let mut variants: Vec<(&str, StepFn<'_>)> = vec![
             (
                 "current",
+                Box::new(|old: Rect, new: Rect, out: &mut Vec<u32>| current.touched(old, new, out)),
+            ),
+            (
+                "hash_buckets",
                 Box::new(|old: Rect, new: Rect, out: &mut Vec<u32>| {
                     index.touched(old, new, out);
                     out.retain(|&i| toggles(rects[i as usize], old, new));

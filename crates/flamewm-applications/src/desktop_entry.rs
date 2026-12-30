@@ -565,26 +565,31 @@ pub(super) fn desktop_sections(
     sections
 }
 
-/// Borrowed key/value pairs of the `[Desktop Entry]` group only. Same line rules as
-/// [`desktop_sections`] (CR trimming, `#` comments, repeated headers merge, keys before the
-/// first header ignored), but other groups such as `Desktop Action` are skipped without allocating.
-pub(super) fn desktop_entry_group(text: &str) -> BTreeMap<&str, &str> {
-    let mut values = BTreeMap::new();
+/// `[Desktop Entry]` pairs in file order, borrowed, under the line rules of [`desktop_sections`]
+/// (CR trimming, `#` comments, repeated headers merge, keys before the first header ignored).
+/// Other groups such as `Desktop Action` are skipped without allocating.
+fn desktop_entry_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut in_entry = false;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for line in text.lines().map(|line| line.trim_end_matches('\r').trim()) {
+    text.lines().filter_map(move |line| {
+        // `trim` also removes a trailing CR.
+        let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             in_entry = &line[1..line.len() - 1] == "Desktop Entry";
-            continue;
+            return None;
         }
-        if !in_entry || line.is_empty() || line.starts_with('#') {
-            continue;
+        if !in_entry || line.starts_with('#') {
+            return None;
         }
-        if let Some((key, value)) = line.split_once('=') {
-            values.insert(key.trim(), value.trim());
-        }
-    }
-    values
+        line.split_once('=')
+            .map(|(key, value)| (key.trim(), value.trim()))
+    })
+}
+
+/// Borrowed key/value map of the `[Desktop Entry]` group only; a repeated key keeps its last value.
+#[cfg(test)]
+pub(super) fn desktop_entry_group(text: &str) -> BTreeMap<&str, &str> {
+    desktop_entry_pairs(text).collect()
 }
 
 /// One `[Desktop Action <id>]` block from a desktop file.
@@ -843,15 +848,17 @@ pub(super) fn owned_entry_values(text: &str, locales: &[String]) -> BTreeMap<Str
         .iter()
         .flat_map(|locale| localized_key_candidates(locale))
         .collect();
-    desktop_entry_group(text)
-        .into_iter()
-        .filter(|(key, _)| {
-            key.strip_suffix(']')
-                .and_then(|key| key.split_once('['))
-                .is_none_or(|(_, locale)| candidates.iter().any(|known| known == locale))
-        })
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect()
+    let mut values = BTreeMap::new();
+    for (key, value) in desktop_entry_pairs(text) {
+        let wanted = key
+            .strip_suffix(']')
+            .and_then(|key| key.split_once('['))
+            .is_none_or(|(_, locale)| candidates.iter().any(|known| known == locale));
+        if wanted {
+            values.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    values
 }
 
 /// `locales` is the process locale preference (see [`locale_preference_from_env`]). The localized
