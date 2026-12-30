@@ -206,6 +206,7 @@ pub(crate) fn is_menu_action(action: &str) -> bool {
             | "menu.note"
             | "menu.widgets"
             | "menu.desktop"
+            | "menu.icons"
             | "menu.settings"
             | "entry.empty-trash"
             | "entry.rename"

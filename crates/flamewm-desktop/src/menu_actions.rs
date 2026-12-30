@@ -55,6 +55,11 @@ pub(crate) fn handle_menu_action(
             state.menu = None;
             sync_menu(document, state)?;
         }
+        "menu.icons" => {
+            toggle_desktop_icons(mutation_dispatcher, state)?;
+            state.menu = None;
+            sync_menu(document, state)?;
+        }
         "menu.settings" => {
             if let Err(error) = spawn_intent(&general_settings()) {
                 report_action_failure("open flamewm settings", error);

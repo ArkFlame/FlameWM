@@ -19,7 +19,7 @@ pub fn is_temporary_convert_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Private scratch prefixes of `paste.rs` (`scratch_beside`): the in-progress copy and the parked
-/// source of a cross-device move. Exact prefixes, so user dotfiles stay visible.
+/// source of a cross-device move.
 const TEMP_PASTE_PREFIXES: [&str; 2] = [".flamewm-paste-", ".flamewm-moving-"];
 
 /// Any private in-progress file this crate or its callers publish by rename: converter output,
@@ -62,16 +62,27 @@ pub struct StoredPosition {
 pub struct DesktopModel {
     items: BTreeMap<String, DesktopItem>,
     positions: BTreeMap<PathBuf, StoredPosition>,
+    hidden: bool,
 }
 
 impl DesktopModel {
+    /// Visible items: empty while icons are hidden, so nothing draws or hit-tests them.
+    /// The listing and stored positions are kept for showing them again.
     pub fn items(&self) -> impl Iterator<Item = &DesktopItem> {
-        self.items.values()
+        (!self.hidden)
+            .then(|| self.items.values())
+            .into_iter()
+            .flatten()
+    }
+
+    /// Returns whether visibility changed.
+    pub fn set_hidden(&mut self, hidden: bool) -> bool {
+        std::mem::replace(&mut self.hidden, hidden) != hidden
     }
 
     #[must_use]
     pub fn item_count(&self) -> usize {
-        self.items.len()
+        self.items().count()
     }
 
     #[must_use]
@@ -114,9 +125,9 @@ impl DesktopModel {
             .map_err(|error| io_error("read desktop directory", error))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| io_error("read desktop entry", error))?;
-        // Converter and paste publish atomically; suppress only their private
-        // in-progress files, not user-created dotfiles in general.
-        entries.retain(|entry| !is_temporary_name(&entry.file_name()));
+        // Desktop listings omit dot-prefixed entries by default, including private
+        // converter and paste files.
+        entries.retain(|entry| !entry.file_name().as_bytes().starts_with(b"."));
         // Placement depends on name order, so sort. Skip the sort when the listing is already in
         // order, and compute each name key once instead of once per comparison.
         if !entries
@@ -451,6 +462,44 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(zed_cell, zed);
         assert_ne!(alpha_cell, zed);
+    }
+
+    #[test]
+    fn rescan_hides_dot_prefixed_entries_by_default() {
+        let root = unique_test_root("flamewm-model-hidden-dotfiles");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("visible"), b"").unwrap();
+        fs::write(root.join(".hidden"), b"").unwrap();
+        let grid = GridConfig::compute(flamewm_api::Rect::new(0, 0, 1280, 800), 100);
+        let output = OutputId::new("default");
+        let mut model = DesktopModel::default();
+        model.rescan(&root, &output, grid).unwrap();
+        let names: Vec<_> = model
+            .items()
+            .map(|item| item.display_name.as_str())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(names, ["visible"]);
+    }
+
+    #[test]
+    fn hidden_icons_expose_no_items_and_come_back() {
+        let mut model = DesktopModel::default();
+        let item = DesktopItem {
+            id: "a".to_owned(),
+            path: PathBuf::from("/d/a"),
+            display_name: "a".to_owned(),
+            kind: DesktopItemKind::File,
+            output: OutputId::new("out"),
+            cell: Cell { column: 0, row: 0 },
+        };
+        model.items.insert(item.id.clone(), item);
+        assert!(model.set_hidden(true));
+        assert!(!model.set_hidden(true));
+        assert_eq!((model.items().count(), model.item_count()), (0, 0));
+        assert!(model.set_hidden(false));
+        assert_eq!(model.item_count(), 1);
     }
 
     #[test]

@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flamewm_api::applications::ApplicationLaunchOptions;
-#[cfg(test)]
-use flamewm_api::settings::SettingValue;
-use flamewm_api::settings::SettingsSnapshot;
+use flamewm_api::settings::{SettingValue, SettingsChange, SettingsSnapshot, SettingsTransaction};
 use flamewm_api::workspace::WorkspaceSnapshot;
 use flamewm_api::{OutputId, Point, Rect};
 use flamewm_applications::DesktopEntry;
@@ -159,8 +157,8 @@ use rubber::{
 #[cfg(test)]
 use settings_values::{ACCENT_TOKEN_ALPHAS, accent_token_values};
 use settings_values::{
-    accent_color, desktop_entry_scale, desktop_visual_settings_changed, icon_theme_changed,
-    project_accent_tokens, resolved_icon_theme, setting_bool, setting_text,
+    SHOW_DESKTOP_ICONS, accent_color, desktop_entry_scale, desktop_visual_settings_changed,
+    icon_theme_changed, project_accent_tokens, resolved_icon_theme, setting_bool, setting_text,
     wallpaper_settings_changed,
 };
 use slots::{SlotInputs, apply_pending_icon_results, apply_ready_icons, project_slots};
@@ -278,6 +276,7 @@ pub fn main() -> Result<(), String> {
     )
     .map_err(|error| format!("init downloads organizer: {error}"))?;
     downloads.set_enabled(setting_bool(&settings, "organizeDownloads", false));
+    model.set_hidden(!setting_bool(&settings, SHOW_DESKTOP_ICONS, true));
     let inotify = inotify::Inotify::init().map_err(|error| format!("init inotify: {error}"))?;
     let desktop_wd = inotify
         .watches()

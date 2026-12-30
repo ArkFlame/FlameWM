@@ -18,5 +18,6 @@
 .menu-row:hover, .menu-row.is-selected, .menu-row:focus-visible { background:var(--accent-select); border-color:var(--accent-select-edge); }
 .menu-row:active { background:var(--pressed-fill); }
 .menu-row img { width:16px; height:16px; display:block; flex-grow:0; }
+.menu-row .menu-check { width:16px; flex-grow:0; text-align:center; }
 .menu-header { min-width:195px; min-height:31px; display:flex; align-items:center; padding-left:8px; box-sizing:border-box; }
 .menu-separator { width:185px; height:1px; margin:5px; background:var(--pressed-fill); box-sizing:border-box; }

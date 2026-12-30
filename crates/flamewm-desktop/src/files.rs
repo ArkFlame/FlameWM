@@ -7,6 +7,29 @@ pub(crate) fn control_client() -> Result<ControlClient, String> {
     ControlClient::connect(BusKind::Session).map_err(|error| format!("{error:?}"))
 }
 
+/// Writes the flipped value; the settings signal applies it live.
+pub(crate) fn toggle_desktop_icons(
+    mutation_dispatcher: Option<&Arc<MutationDispatcher>>,
+    state: &DesktopState,
+) -> Result<(), String> {
+    mutation_dispatcher
+        .ok_or_else(|| "settings mutation dispatcher unavailable".to_owned())?
+        .submit(ControlRequest::ApplySettings(SettingsTransaction {
+            expected_revision: state.settings.revision,
+            changes: vec![SettingsChange {
+                key: SHOW_DESKTOP_ICONS.to_owned(),
+                value: Some(SettingValue::Boolean(!setting_bool(
+                    &state.settings,
+                    SHOW_DESKTOP_ICONS,
+                    true,
+                ))),
+            }],
+            reset_section: None,
+        }))
+        .map(|_| ())
+        .map_err(|error| error.message)
+}
+
 pub(crate) fn insert_workspace_after(
     mutation_dispatcher: Option<&Arc<MutationDispatcher>>,
     state: &DesktopState,
@@ -243,6 +266,7 @@ pub(crate) fn blank_row_id(action: BlankDesktopAction) -> &'static str {
         BlankDesktopAction::NewStickyNote => "menu-row-note",
         BlankDesktopAction::AddWidgets => "menu-row-widgets",
         BlankDesktopAction::AddVirtualDesktop => "menu-row-desktop",
+        BlankDesktopAction::ToggleDesktopIcons => "menu-row-icons",
         BlankDesktopAction::DesktopAndWallpaper => "menu-row-settings",
     }
 }

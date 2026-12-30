@@ -863,6 +863,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "sticky-toggle-on",
                 "sticky-toggle-off",
             ),
+            (
+                "showDesktopIcons",
+                "desktop-icons-toggle-on",
+                "desktop-icons-toggle-off",
+            ),
             ("fontBold", "font-toggle-on", "font-toggle-off"),
             (
                 "textShadow",

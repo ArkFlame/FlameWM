@@ -248,6 +248,7 @@ pub(crate) fn sync_menu(
                 menu_grid.entry_scale_percent,
             );
             let backdrop = popup_backdrop(settings);
+            let state_show_icons = setting_bool(settings, SHOW_DESKTOP_ICONS, true);
             let popup = state
                 .menu_popup
                 .as_mut()
@@ -264,10 +265,12 @@ pub(crate) fn sync_menu(
                 |popup_document| {
                     hide_other_popup_roots(popup_document, "desktop-menu")?;
                     for id in BLANK_ROW_IDS {
-                        // Six rows: a linear scan beats building a set on every open.
+                        // Seven rows: a linear scan beats building a set on every open.
                         let shown = rows.iter().any(|action| blank_row_id(*action) == id);
                         popup_document.visible(id, shown)?;
                     }
+                    let check = if state_show_icons { "✓" } else { "\u{200b}" };
+                    popup_document.text("menu-row-icons-check", check.to_owned())?;
                     popup_document.position("desktop-menu", 0.0, 0.0)?;
                     popup_document.size(
                         "desktop-menu",

@@ -32,6 +32,8 @@ pub const REQUIRED_MENU_POPUP_IDS: &[&str] = &[
     "menu-row-note",
     "menu-row-widgets",
     "menu-row-desktop",
+    "menu-row-icons",
+    "menu-row-icons-check",
     "menu-row-settings",
     "desktop-entry-menu",
     "menu-row-rename",

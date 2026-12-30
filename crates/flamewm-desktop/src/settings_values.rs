@@ -56,6 +56,7 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "reduceTransparency",
     "ringColor",
     "rxColor",
+    "showDesktopIcons",
     "stickyNotesEnabled",
     "surfaceBlurPercent",
     "surfaceColor",
@@ -75,6 +76,9 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "weatherUnits",
     "widgetOpacityPercent",
 ];
+
+/// Persisted "Show desktop icons" switch; default on.
+pub(crate) const SHOW_DESKTOP_ICONS: &str = "showDesktopIcons";
 
 /// Switch groups whose switch and members the desktop consumes. The glass, panel, lock and
 /// screensaver groups are shell or lock owned and never change a desktop projection.

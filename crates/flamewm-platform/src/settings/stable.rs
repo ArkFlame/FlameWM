@@ -137,6 +137,7 @@ stable_settings! {
     (false, glass, "taskbarCustomTint", taskbar_custom_tint),
     (true, taskbar, "customStartIcon", custom_start_icon),
     (true, desktop, "stickyNotesEnabled", sticky_notes_enabled),
+    (true, desktop, "showDesktopIcons", show_desktop_icons),
     (true, desktop, "organizeDownloads", organize_downloads),
     (false, appearance, "iconTheme", icon_theme),
     (false, taskbar, "taskbarClockFormat", taskbar_clock_format),
