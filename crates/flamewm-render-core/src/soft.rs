@@ -278,9 +278,7 @@ pub fn fill_rounded_rect_cpu(
 /// Writes an opaque `color` over every pixel of `span`, the alpha-255 case of [`blend_span`].
 fn fill_span_solid(span: &mut [u8], color: [u8; 4]) {
     let solid = [color[0], color[1], color[2], 255];
-    for pixel in span.as_chunks_mut::<4>().0 {
-        pixel.copy_from_slice(&solid);
-    }
+    span.as_chunks_mut::<4>().0.fill(solid);
 }
 
 /// Horizontal intervals at subscanline centres. The cached inset depends only on
@@ -946,3 +944,15 @@ mod tests {
 
 #[cfg(test)]
 mod bench_soft;
+
+#[cfg(test)]
+mod solid_span_tests {
+    use super::fill_span_solid;
+
+    #[test]
+    fn solid_span_is_opaque_and_leaves_the_partial_tail() {
+        let mut span = [9u8; 15];
+        fill_span_solid(&mut span[1..], [1, 2, 3, 4]);
+        assert_eq!(span, [9, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 9, 9]);
+    }
+}

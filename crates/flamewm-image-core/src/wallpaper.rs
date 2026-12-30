@@ -182,6 +182,32 @@ pub(crate) fn compose_region_until(
         return None;
     }
     let mut pixels = Vec::with_capacity(length);
+    if (root_w, root_h) == (natural.width, natural.height) {
+        // Every fit maps 1:1 here: copy rows instead of area-sampling each pixel.
+        let stride = root_w as usize * 4;
+        let row_bytes = width as usize * 4;
+        for y in y0 as usize..(y0 + height) as usize {
+            if cancelled() {
+                return None;
+            }
+            let start = y * stride + x0 as usize * 4;
+            let copied = pixels.len();
+            pixels.extend_from_slice(&natural.pixels[start..start + row_bytes]);
+            // The area sampler drops the colour of fully transparent pixels; tiling keeps it.
+            if fit != WallpaperFit::Tile {
+                for pixel in pixels[copied..].as_chunks_mut::<4>().0 {
+                    if pixel[3] == 0 {
+                        *pixel = [0; 4];
+                    }
+                }
+            }
+        }
+        return Some(RgbaImage {
+            width,
+            height,
+            pixels,
+        });
+    }
     emit_region(
         natural,
         root_w,
@@ -474,14 +500,10 @@ fn solid(width: u32, height: u32, colour: [u8; 4]) -> Option<RgbaImage> {
         .checked_mul(4)?;
     // `cycle().take(count).collect()` has no exact lower size hint, so a
     // multi-monitor background can over-allocate while growing the Vec.
-    let mut pixels = vec![0u8; count];
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.copy_from_slice(&colour);
-    }
     Some(RgbaImage {
         width,
         height,
-        pixels,
+        pixels: colour.repeat(count / 4),
     })
 }
 
@@ -932,6 +954,40 @@ mod output_layout_tests {
                     .is_none()
             );
             assert_eq!(output.pixels, before, "invalid destination is nonmutating");
+        }
+    }
+}
+
+#[cfg(test)]
+mod identity_region_tests {
+    use super::*;
+
+    #[test]
+    fn row_copy_matches_the_sampler_at_natural_size() {
+        // Every colour against every alpha, including fully transparent coloured pixels.
+        let natural = RgbaImage {
+            width: 256,
+            height: 256,
+            pixels: (0..=255u8)
+                .flat_map(|a| (0..=255u8).flat_map(move |c| [c, 255 - c, c ^ 0x5a, a]))
+                .collect(),
+        };
+        for fit in [
+            WallpaperFit::Fill,
+            WallpaperFit::Fit,
+            WallpaperFit::Stretch,
+            WallpaperFit::Center,
+            WallpaperFit::Tile,
+        ] {
+            for rect in [(0, 0, 256, 256), (3, 1, 7, 255), (255, 255, 1, 1)] {
+                let region = compose_region(&natural, 256, 256, fit, rect).expect("region");
+                let mut expected = Vec::new();
+                emit_region(&natural, 256, 256, fit, rect, &|| false, |_, _, pixel| {
+                    expected.extend_from_slice(pixel);
+                })
+                .expect("sampled");
+                assert_eq!(region.pixels, expected, "{fit:?} {rect:?}");
+            }
         }
     }
 }

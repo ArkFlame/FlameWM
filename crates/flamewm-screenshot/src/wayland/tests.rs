@@ -427,3 +427,29 @@ fn an_output_with_a_mode_but_no_logical_size_is_refused_not_skipped() {
     assert!(!lacks_logical_size(&[placed, pending]));
     assert!(lacks_logical_size(&[placed, unplaced]));
 }
+
+#[test]
+fn in_place_conversion_matches_byte_swaps_for_odd_geometry() {
+    for (width, height) in [(1u32, 1u32), (3, 5), (7, 4), (5, 1)] {
+        for y_invert in [false, true] {
+            let source: Vec<u8> = (0..width * height * 4)
+                .map(|i| (i * 31 + 7) as u8)
+                .collect();
+            let mut actual = source.clone();
+            assert!(xrgb_to_rgba_in_place(&mut actual, width, height, y_invert));
+            let row = width as usize * 4;
+            let mut rows: Vec<&[u8]> = source.chunks_exact(row).collect();
+            if y_invert {
+                rows.reverse();
+            }
+            let expected: Vec<u8> = rows
+                .concat()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[2], p[1], p[0], 255])
+                .collect();
+            assert_eq!(actual, expected, "{width}x{height} invert {y_invert}");
+        }
+    }
+}

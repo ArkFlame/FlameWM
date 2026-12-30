@@ -229,3 +229,98 @@ fn a_live_selection_restores_undimmed_pixels() {
 fn tools_are_stable_for_undo() {
     assert_eq!(super::Tool::Pen, super::Tool::Pen);
 }
+
+fn noise(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+        .collect()
+}
+
+fn noise_image(width: u32, height: u32) -> super::Image {
+    super::Image {
+        width,
+        height,
+        rgba: noise(width as usize * height as usize * 4),
+        captured_at: std::time::Instant::now(),
+    }
+}
+
+#[test]
+fn swizzle_upload_matches_the_per_channel_packing() {
+    let image = noise_image(7, 5);
+    let masks = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff];
+    for stride in [28, 32, 41] {
+        for dim in [false, true] {
+            let mut buffer = vec![0xaa_u8; stride * 3];
+            super::pack_rows(&image, &mut buffer, 1, 3, stride, 32, masks, true, dim)
+                .expect("pack");
+            let mut expected = vec![0_u8; stride * 3];
+            for row in 0..3 {
+                for x in 0..7 {
+                    let src = &image.rgba[(row + 1) * 28 + x * 4..][..3];
+                    let halve = |c: u8| if dim { c / 2 } else { c };
+                    expected[row * stride + x * 4..][..3].copy_from_slice(&[
+                        halve(src[2]),
+                        halve(src[1]),
+                        halve(src[0]),
+                    ]);
+                }
+            }
+            assert_eq!(buffer, expected, "stride {stride} dim {dim}");
+        }
+    }
+}
+
+#[test]
+fn fit_matches_the_per_byte_resample() {
+    for (sw, sh, dw, dh) in [(7, 5, 3, 3), (5, 3, 11, 7), (13, 1, 1, 4)] {
+        let image = noise_image(sw, sh);
+        let fitted = super::fit(&image, dw, dh).expect("fit");
+        let mut expected = Vec::new();
+        for y in 0..dh as usize {
+            for x in 0..dw as usize {
+                let sx = x * sw as usize / dw as usize;
+                let sy = y * sh as usize / dh as usize;
+                expected.extend_from_slice(&image.rgba[(sy * sw as usize + sx) * 4..][..4]);
+            }
+        }
+        assert_eq!(fitted.rgba, expected);
+    }
+}
+
+#[test]
+fn band_pixelate_matches_the_cell_by_cell_mean() {
+    fn reference(rgba: &mut [u8], width: usize, height: usize, block: usize) {
+        for by in (0..height).step_by(block) {
+            let ey = (by + block).min(height);
+            for bx in (0..width).step_by(block) {
+                let ex = (bx + block).min(width);
+                let mut sum = [0u64; 4];
+                for y in by..ey {
+                    for x in bx..ex {
+                        for c in 0..4 {
+                            sum[c] += u64::from(rgba[(y * width + x) * 4 + c]);
+                        }
+                    }
+                }
+                let count = ((ex - bx) * (ey - by)) as u64;
+                let mean = sum.map(|total| (total / count) as u8);
+                for y in by..ey {
+                    for x in bx..ex {
+                        rgba[(y * width + x) * 4..][..4].copy_from_slice(&mean);
+                    }
+                }
+            }
+        }
+    }
+    for (width, height) in [(1, 1), (7, 5), (13, 11), (24, 12)] {
+        for block in [1, 3, 12, 100] {
+            // One spare row checks that bytes past the image are left alone.
+            let mut actual = noise(width * (height + 1) * 4);
+            let mut expected = actual.clone();
+            super::block_average(&mut actual, width, height, block);
+            reference(&mut expected, width, height, block);
+            assert_eq!(actual, expected, "{width}x{height} block {block}");
+        }
+    }
+}

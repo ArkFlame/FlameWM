@@ -72,6 +72,29 @@ fn pack_rows(
         return Err("invalid screenshot chunk size".into());
     }
     buffer.fill(0);
+    // The usual XRGB8888 server layout is a fixed byte swizzle, which vectorises.
+    if bpp == 32
+        && little
+        && masks == [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]
+        && source_stride != 0
+        && stride >= source_stride
+    {
+        let shift = u8::from(dim);
+        for (out, row) in buffer
+            .chunks_exact_mut(stride)
+            .zip(source.chunks_exact(source_stride))
+        {
+            for (dst, src) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
+                *dst = [src[2] >> shift, src[1] >> shift, src[0] >> shift, 0];
+            }
+        }
+        return Ok(());
+    }
     let pixel_bytes = bpp / 8;
     // Channel arithmetic once per batch: an 8-bit channel needs only its shift, while a narrower
     // or wider one keeps the `pack_color` scaling. This ran three scale divisions per pixel over
@@ -580,19 +603,18 @@ pub fn fit(image: &Image, width: u32, height: u32) -> Option<Image> {
     }
     let (dw, dh) = (width as usize, height as usize);
     let len = crate::capture::bounded_frame_len(dw.checked_mul(4)?, height).ok()?;
-    // Source byte offset per destination column is the same for every row: compute it once.
-    let columns: Vec<usize> = (0..dw).map(|x| (x * sw / dw) * 4).collect();
-    let mut rgba = vec![0u8; len];
-    for (y, out_row) in rgba.chunks_exact_mut(dw * 4).enumerate() {
-        let source = &image.rgba[(y * sh / dh) * sw * 4..][..sw * 4];
-        for (out, &at) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-            out.copy_from_slice(&source[at..at + 4]);
-        }
+    // Source column per destination column is the same for every row: compute it once.
+    let columns: Vec<usize> = (0..dw).map(|x| x * sw / dw).collect();
+    let pixels = image.rgba.as_chunks::<4>().0;
+    let mut out: Vec<[u8; 4]> = Vec::with_capacity(len / 4);
+    for y in 0..dh {
+        let row = &pixels[(y * sh / dh) * sw..][..sw];
+        out.extend(columns.iter().map(|&x| row[x]));
     }
     Some(Image {
         width,
         height,
-        rgba,
+        rgba: out.into_flattened(),
         captured_at: image.captured_at,
     })
 }
@@ -1112,29 +1134,30 @@ fn pixel_box(points: &[Point]) -> Option<Rect> {
 /// Replaces each `block` x `block` cell of an RGBA buffer with its mean. Cells at the right and
 /// bottom edges average the pixels they contain.
 fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
-    if block == 0 || rgba.len() < width * height * 4 {
+    if block == 0 || width == 0 || rgba.len() < width * height * 4 {
         return;
     }
+    // One band of cells at a time, read row by row so memory is walked in order.
+    let mut sums = vec![[0u64; 4]; width.div_ceil(block)];
+    let cell_bytes = block.min(width) * 4;
     for by in (0..height).step_by(block) {
         let ey = (by + block).min(height);
-        for bx in (0..width).step_by(block) {
-            let ex = (bx + block).min(width);
-            let mut sum = [0u64; 4];
-            for y in by..ey {
-                for x in bx..ex {
-                    let i = (y * width + x) * 4;
-                    for (total, channel) in sum.iter_mut().zip(&rgba[i..i + 4]) {
-                        *total += u64::from(*channel);
+        let band = &mut rgba[by * width * 4..ey * width * 4];
+        sums.fill([0; 4]);
+        for row in band.chunks_exact(width * 4) {
+            for (sum, cell) in sums.iter_mut().zip(row.chunks(cell_bytes)) {
+                for pixel in cell.as_chunks::<4>().0 {
+                    for (total, &channel) in sum.iter_mut().zip(pixel) {
+                        *total += u64::from(channel);
                     }
                 }
             }
-            let count = ((ex - bx) * (ey - by)) as u64;
-            let mean = sum.map(|total| (total / count) as u8);
-            for y in by..ey {
-                for x in bx..ex {
-                    let i = (y * width + x) * 4;
-                    rgba[i..i + 4].copy_from_slice(&mean);
-                }
+        }
+        for row in band.chunks_exact_mut(width * 4) {
+            for (sum, cell) in sums.iter().zip(row.chunks_mut(cell_bytes)) {
+                let count = (cell.len() / 4 * (ey - by)) as u64;
+                let mean = sum.map(|total| (total / count) as u8);
+                cell.as_chunks_mut::<4>().0.fill(mean);
             }
         }
     }

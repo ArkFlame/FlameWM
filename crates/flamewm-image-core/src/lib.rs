@@ -474,20 +474,35 @@ pub fn decode_rgba_fit(
 /// full-size buffer for every decoded PNG and SVG raster.
 pub fn unpremultiply_swapped_in_place(pixels: &mut [u8]) {
     for rgba in pixels.as_chunks_mut::<4>().0 {
-        let a = u16::from(rgba[3]);
-        if a == 0 {
-            rgba.copy_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
+        let a = rgba[3];
         if a == 255 {
-            // At full alpha premultiplied bytes are already straight: skip three divisions.
+            // At full alpha premultiplied bytes are already straight.
             continue;
         }
-        let straight = |c: u8| ((u16::from(c) * 255 + a / 2) / a).min(255) as u8;
-        rgba[0] = straight(rgba[0]);
-        rgba[1] = straight(rgba[1]);
-        rgba[2] = straight(rgba[2]);
+        // Row 0 of the table is all zeros, which clears fully transparent pixels.
+        let row = &UNPREMULTIPLY[usize::from(a)];
+        rgba[0] = row[usize::from(rgba[0])];
+        rgba[1] = row[usize::from(rgba[1])];
+        rgba[2] = row[usize::from(rgba[2])];
     }
+}
+
+/// `UNPREMULTIPLY[a][c]` is `c * 255 / a`, rounded and clamped; a lookup replaces three divisions.
+static UNPREMULTIPLY: [[u8; 256]; 256] = unpremultiply_table();
+
+const fn unpremultiply_table() -> [[u8; 256]; 256] {
+    let mut table = [[0u8; 256]; 256];
+    let mut a = 1;
+    while a < 256 {
+        let mut c = 0;
+        while c < 256 {
+            let straight = (c * 255 + a / 2) / a;
+            table[a][c] = if straight > 255 { 255 } else { straight as u8 };
+            c += 1;
+        }
+        a += 1;
+    }
+    table
 }
 
 /// Expands `count` packed RGB pixels at the front of `pixels` to RGBA with alpha 255.
@@ -688,5 +703,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod unpremultiply_table_tests {
+    use super::unpremultiply_swapped_in_place;
+
+    #[test]
+    fn table_matches_the_division_for_every_colour_and_alpha() {
+        for a in 0..=255u16 {
+            for c in 0..=255u16 {
+                let mut pixel = [c as u8, c as u8, c as u8, a as u8];
+                unpremultiply_swapped_in_place(&mut pixel);
+                let expected = match a {
+                    0 => 0,
+                    255 => c,
+                    _ => ((c * 255 + a / 2) / a).min(255),
+                } as u8;
+                assert_eq!(
+                    pixel,
+                    [expected, expected, expected, a as u8],
+                    "c {c} a {a}"
+                );
+            }
+        }
     }
 }
