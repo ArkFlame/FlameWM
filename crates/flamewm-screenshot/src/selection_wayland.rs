@@ -1083,3 +1083,6 @@ mod tests {
         assert_eq!(changed(Some(selected), selected, output), None);
     }
 }
+
+#[cfg(test)]
+mod bench_selection;

@@ -19,3 +19,6 @@ pub use colour::palette;
 pub use config::{Config, Rect};
 pub use raster::{Quality, Rasterizer};
 pub use sim::{DT, HISTORY_CAPACITY, Ribbons, Sample, Stream};
+
+#[cfg(test)]
+mod bench_ribbons;

@@ -1713,3 +1713,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bench_wayland;

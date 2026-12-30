@@ -39,3 +39,6 @@ pub fn evaluate(input: &str) -> Result<f64, CalcError> {
     let tokens = lexer::tokenize(input)?;
     parser::evaluate_tokens(&tokens)
 }
+
+#[cfg(test)]
+mod bench_calculator;

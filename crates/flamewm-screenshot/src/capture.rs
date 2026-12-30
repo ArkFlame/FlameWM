@@ -1212,3 +1212,6 @@ mod tests {
         assert_eq!(component(0x0010, 0x001f), 132);
     }
 }
+
+#[cfg(test)]
+mod bench_capture;

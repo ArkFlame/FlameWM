@@ -23,3 +23,6 @@ pub mod presets;
 pub mod settings;
 
 pub use dsp::BAND_COUNT;
+
+#[cfg(test)]
+mod bench_eq;

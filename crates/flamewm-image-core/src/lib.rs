@@ -23,6 +23,9 @@ pub mod wallpaper;
 pub mod webp;
 pub mod xpm;
 
+#[cfg(test)]
+mod bench_pixels;
+
 /// Semantic Breeze-style color scheme for SVG `ColorScheme-*` classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SvgColorScheme {
@@ -210,11 +213,17 @@ impl RgbaImage {
 /// True when every RGBA8 pixel in `pixels` has alpha 255.
 #[must_use]
 pub fn rgba8_fully_opaque(pixels: &[u8]) -> bool {
-    pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|pixel| pixel[3] == 255)
+    // 64-byte blocks fold their alphas without branches, so the loop vectorizes and still
+    // stops at the first block holding a translucent pixel.
+    let (blocks, tail) = pixels.as_chunks::<64>();
+    blocks.iter().all(|block| {
+        block
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(255_u8, |alpha, pixel| alpha & pixel[3])
+            == 255
+    }) && tail.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)
 }
 
 /// Alpha of the pixel at (`x`, `y`) in a `width` x `height` RGBA8 buffer, or `None` when out of bounds.
