@@ -2,12 +2,15 @@
 //!
 //! The area covered by the visible windows is cut into cells, and each cell lists, topmost first,
 //! the windows whose reach touches it. A lookup runs the same per-window classification as the
-//! full stack walk, over that list only. The index is rebuilt on the second lookup after a change.
+//! full stack walk, over that list only. The index is rebuilt only after [`REBUILD_AFTER`] lookups on an unchanged model, so its cost is
+//! paid back and a stack that keeps changing never pays it.
 
 use super::{RESIZE_OUTSIDE, WindowModel};
 
 /// Below this stack size the plain walk is as cheap as a lookup.
 const MIN_WINDOWS: usize = 8;
+/// Walks of an unchanged model before building; a rebuild costs about this many walks.
+const REBUILD_AFTER: u8 = 16;
 /// Preferred cell edge in logical pixels.
 const CELL: i64 = 128;
 /// Cells per axis; larger layouts get larger cells.
@@ -26,33 +29,36 @@ pub(super) struct HitIndex {
     cells: Vec<Vec<u32>>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    /// The model changed and no lookup has happened since.
-    #[default]
-    Stale,
-    /// One lookup has walked the unchanged model; the next one builds.
-    Seen,
+    /// The model is unsettled: this many lookups walked it since its last change.
+    Walked(u8),
     Ready,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::Walked(0)
+    }
 }
 
 impl HitIndex {
     pub(super) fn invalidate(&mut self) {
-        self.state = State::Stale;
+        self.state = State::Walked(0);
     }
 
     /// True when [`Self::candidates`] may answer for `model`; false asks for the stack walk.
     pub(super) fn prepare(&mut self, model: &WindowModel) -> bool {
         match self.state {
             State::Ready => true,
-            State::Seen => {
+            State::Walked(walks) if walks >= REBUILD_AFTER => {
                 self.rebuild(model);
                 self.state = State::Ready;
                 true
             }
-            State::Stale => {
+            State::Walked(walks) => {
                 if model.windows.len() >= MIN_WINDOWS {
-                    self.state = State::Seen;
+                    self.state = State::Walked(walks + 1);
                 }
                 false
             }

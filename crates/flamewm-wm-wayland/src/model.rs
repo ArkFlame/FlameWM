@@ -897,7 +897,7 @@ impl WindowModel {
     }
 
     /// Classifies a point against the visible stack, topmost first. A stable model answers from
-    /// the spatial index; the first lookup after a change walks the stack, so a live drag that
+    /// the spatial index; lookups soon after a change walk the stack, so a live drag that
     /// mutates on every event never pays for a rebuild.
     pub fn hit(&self, px: f64, py: f64) -> Option<Hit> {
         let mut index = self.index.borrow_mut();
