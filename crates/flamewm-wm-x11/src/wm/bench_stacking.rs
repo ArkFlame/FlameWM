@@ -174,49 +174,6 @@ fn bench_switcher_order() {
 
 #[test]
 #[ignore = "benchmark"]
-fn bench_transient_group() {
-    for n in [12_u32, 500] {
-        // Every fourth window is a transient of window 1; window 3 follows window 4.
-        let links: Vec<(Window, Option<Window>)> = (1..=n)
-            .map(|w| {
-                let owner = if w == 3 {
-                    Some(4)
-                } else {
-                    (w % 4 == 0).then_some(1)
-                };
-                (w, owner)
-            })
-            .collect();
-        harness::bench("transient_group", "current_scan", n as usize, || {
-            black_box(transient_closure(black_box(1), |parent| {
-                links
-                    .iter()
-                    .filter(move |(_, owner)| *owner == Some(parent))
-                    .map(|&(window, _)| window)
-            }));
-        });
-        harness::bench("transient_group", "children_map", n as usize, || {
-            let mut children: HashMap<Window, Vec<Window>> = HashMap::new();
-            for &(window, owner) in black_box(&links) {
-                if let Some(owner) = owner {
-                    children.entry(owner).or_default().push(window);
-                }
-            }
-            black_box(transient_closure(black_box(1), |parent| {
-                children.get(&parent).into_iter().flatten().copied()
-            }));
-        });
-        harness::bench("transient_group", "no_owner_early_out", n as usize, || {
-            let any = black_box(&links)
-                .iter()
-                .any(|(_, owner)| *owner == Some(black_box(2)));
-            black_box(any);
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
 fn bench_client_list_publish() {
     for n in [12, 500] {
         let tree = frames(n);
@@ -281,5 +238,185 @@ fn bench_desktop_payloads() {
             }
             black_box(names);
         });
+    }
+}
+
+type Links = [(Window, Option<Window>)];
+type Group = fn(&Links) -> Vec<Window>;
+
+fn owned(links: &Links) -> impl Iterator<Item = (Window, Window)> + '_ {
+    links
+        .iter()
+        .filter_map(|&(window, owner)| owner.map(|owner| (owner, window)))
+}
+
+fn scan(links: &Links, parent: Window) -> impl Iterator<Item = Window> + '_ {
+    links
+        .iter()
+        .filter(move |(_, owner)| *owner == Some(parent))
+        .map(|&(window, _)| window)
+}
+
+fn children_map(links: &Links) -> Vec<Window> {
+    let mut children: HashMap<Window, Vec<Window>> = HashMap::new();
+    for (owner, window) in owned(links) {
+        children.entry(owner).or_default().push(window);
+    }
+    transient_closure(1, |parent| {
+        children.get(&parent).into_iter().flatten().copied()
+    })
+}
+
+fn btree_children(links: &Links) -> Vec<Window> {
+    let mut children: BTreeMap<Window, Vec<Window>> = BTreeMap::new();
+    for (owner, window) in owned(links) {
+        children.entry(owner).or_default().push(window);
+    }
+    transient_closure(1, |parent| {
+        children.get(&parent).into_iter().flatten().copied()
+    })
+}
+
+fn sorted_pairs(links: &Links) -> Vec<Window> {
+    let mut pairs: Vec<(Window, Window)> = owned(links).collect();
+    pairs.sort_by_key(|pair| pair.0);
+    transient_closure(1, |parent| {
+        let from = pairs.partition_point(|pair| pair.0 < parent);
+        pairs[from..]
+            .iter()
+            .take_while(move |pair| pair.0 == parent)
+            .map(|pair| pair.1)
+    })
+}
+
+fn owned_links_scan(links: &Links) -> Vec<Window> {
+    let pairs: Vec<(Window, Window)> = owned(links).collect();
+    transient_closure(1, |parent| {
+        pairs
+            .iter()
+            .filter(move |pair| pair.0 == parent)
+            .map(|pair| pair.1)
+    })
+}
+
+fn seen_set(links: &Links) -> Vec<Window> {
+    let mut group = vec![1];
+    let mut seen: HashSet<Window> = HashSet::from([1]);
+    let mut next = 0;
+    while next < group.len() {
+        let parent = group[next];
+        next += 1;
+        group.extend(scan(links, parent).filter(|&child| seen.insert(child)));
+    }
+    group.split_off(1)
+}
+
+/// Window ids are dense in this input, so a flag per id replaces the lookup.
+fn seen_flags(links: &Links) -> Vec<Window> {
+    let mut seen = vec![false; links.len() + 1];
+    seen[1] = true;
+    let mut group = vec![1];
+    let mut next = 0;
+    while next < group.len() {
+        let parent = group[next];
+        next += 1;
+        for child in scan(links, parent) {
+            if !std::mem::replace(&mut seen[child as usize], true) {
+                group.push(child);
+            }
+        }
+    }
+    group.split_off(1)
+}
+
+fn queue_walk(links: &Links) -> Vec<Window> {
+    let mut queue = VecDeque::from([1]);
+    let mut group: Vec<Window> = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for child in scan(links, parent) {
+            if child != 1 && !group.contains(&child) {
+                group.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    group
+}
+
+fn level_by_level(links: &Links) -> Vec<Window> {
+    let mut group: Vec<Window> = Vec::new();
+    let mut level = vec![1];
+    while !level.is_empty() {
+        let mut deeper = Vec::new();
+        for &parent in &level {
+            for child in scan(links, parent) {
+                if child != 1 && !group.contains(&child) {
+                    group.push(child);
+                    deeper.push(child);
+                }
+            }
+        }
+        level = deeper;
+    }
+    group
+}
+
+/// First-child and next-sibling arrays, built back to front to keep link order.
+fn sibling_arrays(links: &Links) -> Vec<Window> {
+    let mut first = vec![0; links.len() + 1];
+    let mut sibling = vec![0; links.len() + 1];
+    for &(window, owner) in links.iter().rev() {
+        if let Some(owner) = owner {
+            sibling[window as usize] = first[owner as usize];
+            first[owner as usize] = window;
+        }
+    }
+    let sibling = &sibling;
+    transient_closure(1, |parent| {
+        std::iter::successors(Some(first[parent as usize]), move |&at| {
+            Some(sibling[at as usize])
+        })
+        .take_while(|&at| at != 0)
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_transient_group() {
+    let variants: [(&str, Group); 9] = [
+        ("children_map", children_map),
+        ("btree_children", btree_children),
+        ("sorted_pairs", sorted_pairs),
+        ("owned_links_scan", owned_links_scan),
+        ("seen_set", seen_set),
+        ("seen_flags", seen_flags),
+        ("queue_walk", queue_walk),
+        ("level_by_level", level_by_level),
+        ("sibling_arrays", sibling_arrays),
+    ];
+    for n in [12_u32, 500] {
+        // Every fourth window is a transient of window 1; window 3 follows window 4.
+        let links: Vec<(Window, Option<Window>)> = (1..=n)
+            .map(|w| {
+                let owner = if w == 3 {
+                    Some(4)
+                } else {
+                    (w % 4 == 0).then_some(1)
+                };
+                (w, owner)
+            })
+            .collect();
+        let expected = transient_closure(1, |parent| scan(&links, parent));
+        harness::bench("transient_group", "current", n as usize, || {
+            black_box(transient_closure(black_box(1), |parent| {
+                scan(&links, parent)
+            }));
+        });
+        for (name, group) in variants {
+            assert_eq!(group(&links), expected, "{name} {n}");
+            harness::bench("transient_group", name, n as usize, || {
+                black_box(group(black_box(&links)));
+            });
+        }
     }
 }

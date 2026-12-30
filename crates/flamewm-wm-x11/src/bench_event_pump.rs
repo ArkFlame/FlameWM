@@ -6,7 +6,7 @@ use std::hint::black_box;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{ConfigureRequestEvent, MotionNotifyEvent, PropertyNotifyEvent};
 
-use crate::event_pump::WmEventPump;
+use crate::event_pump::{WmEventPump, collapse_motions_result, property_run_absorbs};
 
 mod harness {
     include!(concat!(
@@ -99,7 +99,6 @@ fn bench_event_coalescing() {
         for (area, events) in [
             ("coalesce_motion", motion_flood(scale)),
             ("coalesce_configure", configure_storm(scale)),
-            ("coalesce_property", property_storm(scale)),
         ] {
             harness::bench(area, "current", scale, || {
                 black_box(drain_current(black_box(&events)));
@@ -109,6 +108,139 @@ fn bench_event_coalescing() {
             });
             harness::bench(area, "queue_then_dedup", scale, || {
                 black_box(drain_queue_then_dedup(black_box(&events)));
+            });
+        }
+    }
+}
+
+type Count = fn(&[Event]) -> usize;
+
+fn property_key(event: &Event) -> Option<(u32, u32)> {
+    match event {
+        Event::PropertyNotify(e) => Some((e.window, e.atom)),
+        _ => None,
+    }
+}
+
+fn same_run(a: &Event, b: &Event) -> bool {
+    property_key(a).is_some() && property_key(a) == property_key(b)
+}
+
+fn count_peekable(events: &[Event]) -> usize {
+    let mut source = events.iter().cloned().peekable();
+    let mut emitted = 0;
+    while let Some(event) = source.next() {
+        while source.next_if(|next| same_run(&event, next)).is_some() {}
+        black_box(&event);
+        emitted += 1;
+    }
+    emitted
+}
+
+fn count_last_key(events: &[Event]) -> usize {
+    let mut last = None;
+    let mut emitted = 0;
+    for event in events.iter().cloned() {
+        let key = property_key(&event);
+        emitted += usize::from(key.is_none() || key != last);
+        last = key;
+        black_box(event);
+    }
+    emitted
+}
+
+fn count_chunk_by(events: &[Event]) -> usize {
+    events
+        .chunk_by(same_run)
+        .map(|run| black_box(run.last().cloned()))
+        .count()
+}
+
+fn count_windows(events: &[Event]) -> usize {
+    usize::from(!events.is_empty())
+        + events
+            .windows(2)
+            .filter(|pair| !same_run(&pair[0], &pair[1]))
+            .count()
+}
+
+fn count_vec_dedup(events: &[Event]) -> usize {
+    let mut kept = events.to_vec();
+    kept.dedup_by(|next, previous| same_run(previous, next));
+    black_box(kept).len()
+}
+
+fn count_pump_result(events: &[Event]) -> usize {
+    let mut source = events.iter().cloned();
+    let mut pump = WmEventPump::new();
+    let mut fetch = || Ok::<_, std::convert::Infallible>(source.next());
+    let mut emitted = 0;
+    while let Ok(Some(pumped)) = pump.pump_next_result(&mut fetch) {
+        black_box(&pumped);
+        emitted += 1;
+    }
+    emitted
+}
+
+fn count_collapse_direct(events: &[Event]) -> usize {
+    let mut source = events.iter().cloned();
+    let mut fetch = || Ok::<_, std::convert::Infallible>(source.next());
+    let mut pending = None;
+    let mut emitted = 0;
+    while let Some(first) = pending.take().or_else(|| fetch().unwrap_or_default()) {
+        if let Ok(pumped) = collapse_motions_result(first, &mut fetch, &mut pending) {
+            black_box(&pumped);
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+fn count_absorbs(events: &[Event]) -> usize {
+    let mut at = 0;
+    let mut emitted = 0;
+    while at < events.len() {
+        let mut end = at + 1;
+        if let Event::PropertyNotify(seed) = &events[at] {
+            while let Some(Event::PropertyNotify(next)) = events.get(end) {
+                if !property_run_absorbs(seed, next) {
+                    break;
+                }
+                end += 1;
+            }
+        }
+        black_box(events[end - 1].clone());
+        emitted += 1;
+        at = end;
+    }
+    emitted
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_property_coalescing() {
+    let variants: [(&str, Count); 10] = [
+        ("queue_then_dedup", drain_queue_then_dedup),
+        ("uncoalesced", drain_uncoalesced),
+        ("peekable", count_peekable),
+        ("last_key", count_last_key),
+        ("chunk_by", count_chunk_by),
+        ("windows", count_windows),
+        ("vec_dedup_by", count_vec_dedup),
+        ("pump_next_result", count_pump_result),
+        ("collapse_direct", count_collapse_direct),
+        ("property_run_absorbs", count_absorbs),
+    ];
+    for scale in [16, 1024] {
+        let events = property_storm(scale);
+        let expected = drain_current(&events);
+        harness::bench("coalesce_property", "current", scale, || {
+            black_box(drain_current(black_box(&events)));
+        });
+        for (name, count) in variants {
+            assert_eq!(count(&events), expected, "{name} {scale}");
+            harness::bench("coalesce_property", name, scale, || {
+                black_box(count(black_box(&events)));
             });
         }
     }

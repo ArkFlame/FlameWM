@@ -105,69 +105,6 @@ fn cull_union_first(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
     visits
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn bench_region_cull() {
-    for (commands, regions) in [(200, 1), (200, 8), (2000, 8), (2000, 64)] {
-        let commands_list = scene(commands);
-        let strips = grid(regions, 50);
-        let scale = commands * regions;
-        harness::bench("region_cull", "recompute", scale, || {
-            black_box(cull_recompute(
-                black_box(&commands_list),
-                black_box(&strips),
-            ));
-        });
-        harness::bench("region_cull", "current", scale, || {
-            black_box(cull_cached_bounds(
-                black_box(&commands_list),
-                black_box(&strips),
-            ));
-        });
-        harness::bench("region_cull", "union_first", scale, || {
-            black_box(cull_union_first(
-                black_box(&commands_list),
-                black_box(&strips),
-            ));
-        });
-    }
-}
-
-/// Sort by row, then fold horizontal neighbours only.
-fn merge_rows_sorted(regions: &[PixelRegion]) -> Vec<PixelRegion> {
-    let mut sorted = regions.to_vec();
-    sorted.sort_unstable_by_key(|r| (r.y, r.height, r.x));
-    let mut out: Vec<PixelRegion> = Vec::with_capacity(sorted.len());
-    for region in sorted {
-        match out.last_mut() {
-            Some(last)
-                if last.y == region.y
-                    && last.height == region.height
-                    && i64::from(last.x) + i64::from(last.width) == i64::from(region.x) =>
-            {
-                last.width += region.width;
-            }
-            _ => out.push(region),
-        }
-    }
-    out
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_region_merge() {
-    for (count, gap) in [(8, 0), (8, 4), (256, 0), (256, 4)] {
-        let strips = grid(count, gap);
-        let variant = |name: &str| format!("{name}_gap{gap}");
-        harness::bench("region_merge", &variant("current"), count, || {
-            black_box(merge_adjacent_regions(black_box(&strips)));
-        });
-        harness::bench("region_merge", &variant("sorted_rows"), count, || {
-            black_box(merge_rows_sorted(black_box(&strips)));
-        });
-    }
-}
-
 /// Overlap test over a y-sorted copy, stopping at the first rect below the current one.
 fn overlap_sorted(regions: &[PixelRegion]) -> bool {
     let mut sorted = regions.to_vec();
@@ -179,27 +116,6 @@ fn overlap_sorted(regions: &[PixelRegion]) -> bool {
             .take_while(|other| i64::from(other.y) < bottom)
             .any(|other| region.intersects(*other))
     })
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_region_ops() {
-    for count in [1, 8, 64, 256] {
-        let strips = grid(count, 4);
-        assert_eq!(regions_overlap(&strips), regions_overlap_pairwise(&strips));
-        harness::bench("region_overlap", "pairwise", count, || {
-            black_box(regions_overlap_pairwise(black_box(&strips)));
-        });
-        harness::bench("region_overlap", "current", count, || {
-            black_box(regions_overlap(black_box(&strips)));
-        });
-        harness::bench("region_overlap", "sorted_sweep", count, || {
-            black_box(overlap_sorted(black_box(&strips)));
-        });
-        harness::bench("region_ops", "current", count, || {
-            black_box(region_ops(black_box(&strips), None, true));
-        });
-    }
 }
 
 /// One repaint clipped to each of two outputs: the second starts at x = 2560.
@@ -228,6 +144,455 @@ fn bench_output_clip() {
                     black_box(wire_clip_rect(*region, surface));
                 }
             }
+        });
+    }
+}
+
+type Cull = fn(&[PaintCommand], &[PixelRegion]) -> u64;
+
+fn bounds_of(commands: &[PaintCommand]) -> Vec<Option<PixelRegion>> {
+    region_command_bounds(commands, VIEWPORT, 1.0).unwrap_or_default()
+}
+
+/// `(x0, y0, x1, y1)` widened so the ends cannot overflow.
+fn edges(r: PixelRegion) -> [i64; 4] {
+    let (x, y) = (i64::from(r.x), i64::from(r.y));
+    [x, y, x + i64::from(r.width), y + i64::from(r.height)]
+}
+
+fn hits(a: [i64; 4], b: [i64; 4]) -> bool {
+    (a[0] < b[2]) & (b[0] < a[2]) & (a[1] < b[3]) & (b[1] < a[3])
+}
+
+fn cull_commands_outer(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    bounds_of(commands)
+        .iter()
+        .map(|&b| regions.iter().filter(|&&r| !culled(b, r)).count() as u64)
+        .sum()
+}
+
+fn cull_edge_cache(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let cached: Vec<Option<[i64; 4]>> = bounds_of(commands)
+        .into_iter()
+        .map(|b| b.map(edges))
+        .collect();
+    regions
+        .iter()
+        .map(|&r| {
+            let r = edges(r);
+            cached
+                .iter()
+                .filter(|b| b.is_none_or(|b| hits(b, r)))
+                .count() as u64
+        })
+        .sum()
+}
+
+/// Commands without pixels are counted once per region and dropped from the scan.
+fn cull_compacted(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let all = bounds_of(commands);
+    let drawn: Vec<PixelRegion> = all.iter().filter_map(|&b| b).collect();
+    let silent = (all.len() - drawn.len()) as u64;
+    regions
+        .iter()
+        .map(|&r| silent + drawn.iter().filter(|b| b.intersects(r)).count() as u64)
+        .sum()
+}
+
+fn cull_struct_of_arrays(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let all = bounds_of(commands);
+    let drawn: Vec<[i64; 4]> = all.iter().filter_map(|&b| b.map(edges)).collect();
+    let silent = (all.len() - drawn.len()) as u64;
+    let column = |i: usize| drawn.iter().map(|e| e[i]).collect::<Vec<_>>();
+    let (x0, y0, x1, y1) = (column(0), column(1), column(2), column(3));
+    regions
+        .iter()
+        .map(|&r| {
+            let r = edges(r);
+            let count: u64 = (0..drawn.len())
+                .map(|i| u64::from(hits([x0[i], y0[i], x1[i], y1[i]], r)))
+                .sum();
+            silent + count
+        })
+        .sum()
+}
+
+/// Top-sorted bounds: nothing starting at or below the region's bottom can meet it.
+fn cull_sorted_by_top(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let all = bounds_of(commands);
+    let mut drawn: Vec<PixelRegion> = all.iter().filter_map(|&b| b).collect();
+    let silent = (all.len() - drawn.len()) as u64;
+    drawn.sort_unstable_by_key(|b| b.y);
+    regions
+        .iter()
+        .map(|&r| {
+            let below = drawn.partition_point(|b| i64::from(b.y) < edges(r)[3]);
+            silent + drawn[..below].iter().filter(|b| b.intersects(r)).count() as u64
+        })
+        .sum()
+}
+
+fn cull_bitmask(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let all = bounds_of(commands);
+    regions
+        .iter()
+        .map(|&r| {
+            all.chunks(64)
+                .map(|chunk| {
+                    let mask = chunk.iter().enumerate().fold(0_u64, |mask, (i, &b)| {
+                        mask | (u64::from(!culled(b, r)) << i)
+                    });
+                    u64::from(mask.count_ones())
+                })
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+fn cull_fold(commands: &[PaintCommand], regions: &[PixelRegion]) -> u64 {
+    let all = bounds_of(commands);
+    regions.iter().fold(0, |visits, &r| {
+        all.iter()
+            .fold(visits, |visits, &b| visits + u64::from(!culled(b, r)))
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_region_cull() {
+    let variants: [(&str, Cull); 9] = [
+        ("recompute", cull_recompute),
+        ("union_first", cull_union_first),
+        ("commands_outer", cull_commands_outer),
+        ("edge_cache", cull_edge_cache),
+        ("compacted", cull_compacted),
+        ("struct_of_arrays", cull_struct_of_arrays),
+        ("sorted_by_top", cull_sorted_by_top),
+        ("bitmask_chunks", cull_bitmask),
+        ("nested_fold", cull_fold),
+    ];
+    for (commands, regions) in [(200, 1), (200, 8), (2000, 8), (2000, 64)] {
+        let commands_list = scene(commands);
+        let strips = grid(regions, 50);
+        let scale = commands * regions;
+        let expected = cull_cached_bounds(&commands_list, &strips);
+        harness::bench("region_cull", "current", scale, || {
+            black_box(cull_cached_bounds(
+                black_box(&commands_list),
+                black_box(&strips),
+            ));
+        });
+        for (name, cull) in variants {
+            assert_eq!(cull(&commands_list, &strips), expected, "{name} {scale}");
+            harness::bench("region_cull", name, scale, || {
+                black_box(cull(black_box(&commands_list), black_box(&strips)));
+            });
+        }
+    }
+}
+
+type Merge = fn(&[PixelRegion]) -> Option<Vec<PixelRegion>>;
+
+fn mergeable(regions: &[PixelRegion]) -> bool {
+    (2..=MERGE_MAX_REGIONS).contains(&regions.len())
+}
+
+/// The greedy pass with the slot search and merge swapped out.
+fn greedy(
+    regions: &[PixelRegion],
+    mut place: impl FnMut(&mut Vec<PixelRegion>, PixelRegion),
+) -> Option<Vec<PixelRegion>> {
+    if !mergeable(regions) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(regions.len());
+    for &region in regions {
+        place(&mut out, region);
+    }
+    (out.len() < regions.len()).then_some(out)
+}
+
+fn place_iter_find(out: &mut Vec<PixelRegion>, region: PixelRegion) {
+    let found = out
+        .iter_mut()
+        .find_map(|slot| merge_pair(*slot, region).map(|merged| (slot, merged)));
+    match found {
+        Some((slot, merged)) => *slot = merged,
+        None => out.push(region),
+    }
+}
+
+/// Only rects sharing a whole side can merge; checked before calling [`merge_pair`].
+fn side_shared(a: PixelRegion, b: PixelRegion) -> bool {
+    (a.x == b.x && a.width == b.width) || (a.y == b.y && a.height == b.height)
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_region_merge() {
+    let variants: [(&str, Merge); 9] = [
+        ("eager_copy", |r| greedy(r, place_iter_find)),
+        ("indexed_slots", |r| {
+            greedy(r, |out, region| {
+                for i in 0..out.len() {
+                    if let Some(merged) = merge_pair(out[i], region) {
+                        out[i] = merged;
+                        return;
+                    }
+                }
+                out.push(region);
+            })
+        }),
+        ("position_then_merge", |r| {
+            greedy(r, |out, region| {
+                match out
+                    .iter()
+                    .position(|&slot| merge_pair(slot, region).is_some())
+                {
+                    Some(i) => out[i] = merge_pair(out[i], region).unwrap_or(region),
+                    None => out.push(region),
+                }
+            })
+        }),
+        ("try_for_each", |r| {
+            greedy(r, |out, region| {
+                let placed = out
+                    .iter_mut()
+                    .try_for_each(|slot| match merge_pair(*slot, region) {
+                        Some(merged) => {
+                            *slot = merged;
+                            Err(())
+                        }
+                        None => Ok(()),
+                    });
+                if placed.is_ok() {
+                    out.push(region);
+                }
+            })
+        }),
+        ("fold", |r| {
+            if !mergeable(r) {
+                return None;
+            }
+            let out = r.iter().fold(Vec::new(), |mut out, &region| {
+                place_iter_find(&mut out, region);
+                out
+            });
+            (out.len() < r.len()).then_some(out)
+        }),
+        ("side_precheck", |r| {
+            greedy(r, |out, region| {
+                let found = out.iter_mut().find_map(|slot| {
+                    if !side_shared(*slot, region) {
+                        return None;
+                    }
+                    merge_pair(*slot, region).map(|merged| (slot, merged))
+                });
+                match found {
+                    Some((slot, merged)) => *slot = merged,
+                    None => out.push(region),
+                }
+            })
+        }),
+        ("touch_precheck", |r| {
+            greedy(r, |out, region| {
+                let b = edges(region);
+                let found = out.iter_mut().find_map(|slot| {
+                    let a = edges(*slot);
+                    if a[0] > b[2] || b[0] > a[2] || a[1] > b[3] || b[1] > a[3] {
+                        return None;
+                    }
+                    merge_pair(*slot, region).map(|merged| (slot, merged))
+                });
+                match found {
+                    Some((slot, merged)) => *slot = merged,
+                    None => out.push(region),
+                }
+            })
+        }),
+        ("probe_before_alloc", |r| {
+            let any = r
+                .iter()
+                .enumerate()
+                .any(|(i, &b)| r[..i].iter().any(|&a| merge_pair(a, b).is_some()));
+            if any {
+                greedy(r, place_iter_find)
+            } else {
+                None
+            }
+        }),
+        ("copy_then_compact", |r| {
+            if !mergeable(r) {
+                return None;
+            }
+            let mut out = r.to_vec();
+            let mut kept = 0;
+            for read in 0..out.len() {
+                let region = out[read];
+                let found = (0..kept).find_map(|i| merge_pair(out[i], region).map(|m| (i, m)));
+                if let Some((i, merged)) = found {
+                    out[i] = merged;
+                } else {
+                    out[kept] = region;
+                    kept += 1;
+                }
+            }
+            out.truncate(kept);
+            (kept < r.len()).then_some(out)
+        }),
+    ];
+    for (count, gap) in [(8, 0), (8, 4), (256, 0), (256, 4)] {
+        let strips = grid(count, gap);
+        let variant = |name: &str| format!("{name}_gap{gap}");
+        let expected = merge_adjacent_regions(&strips);
+        harness::bench("region_merge", &variant("current"), count, || {
+            black_box(merge_adjacent_regions(black_box(&strips)));
+        });
+        for (name, merge) in variants {
+            assert_eq!(merge(&strips), expected, "{name} {count} {gap}");
+            harness::bench("region_merge", &variant(name), count, || {
+                black_box(merge(black_box(&strips)));
+            });
+        }
+    }
+}
+
+type Overlap = fn(&[PixelRegion]) -> bool;
+
+fn non_empty(regions: &[PixelRegion]) -> impl Iterator<Item = PixelRegion> + '_ {
+    regions.iter().copied().filter(|r| r.area() > 0)
+}
+
+fn overlap_forward(regions: &[PixelRegion]) -> bool {
+    regions
+        .iter()
+        .enumerate()
+        .any(|(i, &a)| a.area() > 0 && non_empty(&regions[i + 1..]).any(|b| a.intersects(b)))
+}
+
+fn overlap_x_sweep(regions: &[PixelRegion]) -> bool {
+    let mut sorted: Vec<PixelRegion> = non_empty(regions).collect();
+    sorted.sort_unstable_by_key(|r| r.x);
+    sorted.iter().enumerate().any(|(i, &a)| {
+        sorted[i + 1..]
+            .iter()
+            .take_while(|b| i64::from(b.x) < edges(a)[2])
+            .any(|&b| a.intersects(b))
+    })
+}
+
+fn overlap_index_sort(regions: &[PixelRegion]) -> bool {
+    let mut order: Vec<usize> = (0..regions.len())
+        .filter(|&i| regions[i].area() > 0)
+        .collect();
+    order.sort_unstable_by_key(|&i| regions[i].y);
+    order.iter().enumerate().any(|(at, &i)| {
+        let a = regions[i];
+        order[at + 1..]
+            .iter()
+            .take_while(|&&j| i64::from(regions[j].y) < edges(a)[3])
+            .any(|&j| a.intersects(regions[j]))
+    })
+}
+
+fn overlap_edge_array(regions: &[PixelRegion]) -> bool {
+    let all: Vec<[i64; 4]> = non_empty(regions).map(edges).collect();
+    all.iter()
+        .enumerate()
+        .any(|(i, &a)| all[..i].iter().any(|&b| hits(a, b)))
+}
+
+/// Top-ordered sweep that keeps only the rects still open at the current top.
+fn overlap_active_list(regions: &[PixelRegion]) -> bool {
+    let mut sorted: Vec<PixelRegion> = non_empty(regions).collect();
+    sorted.sort_unstable_by_key(|r| r.y);
+    let mut active: Vec<PixelRegion> = Vec::new();
+    for a in sorted {
+        active.retain(|&b| edges(b)[3] > i64::from(a.y));
+        if active.iter().any(|&b| a.intersects(b)) {
+            return true;
+        }
+        active.push(a);
+    }
+    false
+}
+
+/// A rect outside the bounding box of all earlier ones needs no pair tests.
+fn overlap_running_bounds(regions: &[PixelRegion]) -> bool {
+    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for (i, &a) in regions.iter().enumerate() {
+        if a.area() == 0 {
+            continue;
+        }
+        let e = edges(a);
+        if hits(e, bounds) && non_empty(&regions[..i]).any(|b| a.intersects(b)) {
+            return true;
+        }
+        bounds = [
+            bounds[0].min(e[0]),
+            bounds[1].min(e[1]),
+            bounds[2].max(e[2]),
+            bounds[3].max(e[3]),
+        ];
+    }
+    false
+}
+
+fn overlap_btree_by_top(regions: &[PixelRegion]) -> bool {
+    let mut seen: std::collections::BTreeMap<(i32, usize), PixelRegion> =
+        std::collections::BTreeMap::new();
+    for (i, a) in non_empty(regions).enumerate() {
+        let bottom = i32::try_from(edges(a)[3]).unwrap_or(i32::MAX);
+        if seen.range(..(bottom, 0)).any(|(_, &b)| a.intersects(b)) {
+            return true;
+        }
+        seen.insert((a.y, i), a);
+    }
+    false
+}
+
+fn overlap_split(regions: &[PixelRegion]) -> bool {
+    if regions.len() <= 8 {
+        return overlap_forward(regions);
+    }
+    let (left, right) = regions.split_at(regions.len() / 2);
+    overlap_split(left)
+        || overlap_split(right)
+        || non_empty(left).any(|a| non_empty(right).any(|b| a.intersects(b)))
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_region_ops() {
+    let variants: [(&str, Overlap); 10] = [
+        ("pairwise", regions_overlap_pairwise),
+        ("sorted_sweep", overlap_sorted),
+        ("forward_pairs", overlap_forward),
+        ("x_sweep", overlap_x_sweep),
+        ("index_sort", overlap_index_sort),
+        ("edge_array", overlap_edge_array),
+        ("active_list", overlap_active_list),
+        ("running_bounds", overlap_running_bounds),
+        ("btree_by_top", overlap_btree_by_top),
+        ("divide_and_conquer", overlap_split),
+    ];
+    for count in [1, 8, 64, 256] {
+        let strips = grid(count, 4);
+        // The grid is disjoint; a negative gap gives the overlapping answer too.
+        let crowded = grid(count, -4);
+        harness::bench("region_overlap", "current", count, || {
+            black_box(regions_overlap(black_box(&strips)));
+        });
+        for (name, overlap) in variants {
+            for input in [&strips, &crowded] {
+                assert_eq!(overlap(input), regions_overlap(input), "{name} {count}");
+            }
+            harness::bench("region_overlap", name, count, || {
+                black_box(overlap(black_box(&strips)));
+            });
+        }
+        harness::bench("region_ops", "current", count, || {
+            black_box(region_ops(black_box(&strips), None, true));
         });
     }
 }
