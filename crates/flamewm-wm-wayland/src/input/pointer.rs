@@ -1008,7 +1008,12 @@ impl State {
                         .iter()
                         .any(|u| u.below && u.surface.wl_surface().as_ref() == Some(&origin))
                 });
-        if from_desktop || self.xdnd.as_ref().is_some_and(|bridge| bridge.active()) {
+        if from_desktop
+            || self
+                .xdnd
+                .as_ref()
+                .is_some_and(super::super::xdnd_bridge::XdndBridge::active)
+        {
             let hover = self.pointer_target(location);
             let surface = hover.focus.as_ref().map(|(surface, _)| surface);
             if self.xdnd_motion(held, surface, location, time) {

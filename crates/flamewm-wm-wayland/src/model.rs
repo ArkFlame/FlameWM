@@ -975,7 +975,7 @@ impl WindowModel {
         if resizable && in_resize_grip(window.rect, grips, window.decorated(), px, py) {
             return Some(Hit::Resize(window.id));
         }
-        return Some(Hit::Client(window.id));
+        Some(Hit::Client(window.id))
     }
 
     /// Alt+Tab: raise the second-topmost visible window and return it.

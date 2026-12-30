@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use smithay::input::Seat;
-use smithay::input::pointer::{Focus, GrabStartData};
+use smithay::input::pointer::GrabStartData;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, Mode as CalloopMode, PostAction};
 use smithay::reexports::wayland_server::Resource;
@@ -33,7 +33,7 @@ use crate::state::State;
 
 const URI_LIST: &str = "text/uri-list";
 const BTN_LEFT: u32 = 0x110;
-/// Matches the gap the FlameWM X11 drag icon keeps from the pointer.
+/// Matches the gap the `FlameWM` X11 drag icon keeps from the pointer.
 const ICON_OFFSET: f64 = 14.0;
 
 pub struct XdndBridge {
@@ -124,7 +124,7 @@ impl XdndBridge {
         self.dragging || self.grabbed || self.native_hover
     }
 
-    /// Tells the FlameWM desktop that its icon drag left for a native window.
+    /// Tells the `FlameWM` desktop that its icon drag left for a native window.
     fn set_native_hover(&mut self, native: bool) {
         if native == self.native_hover {
             return;
@@ -258,7 +258,10 @@ impl State {
         location: Point<f64, Logical>,
         time: u32,
     ) -> bool {
-        let x_client = self.xwayland_client.as_ref().map(|c| c.id());
+        let x_client = self
+            .xwayland_client
+            .as_ref()
+            .map(smithay::reexports::wayland_server::Client::id);
         let over_x = hover.map(|s| s.client().map(|c| c.id()) == x_client);
         let scale = self.xwayland_client_scale();
         let Some(bridge) = self.xdnd.as_mut() else {

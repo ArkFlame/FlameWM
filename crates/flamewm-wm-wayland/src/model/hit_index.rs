@@ -199,7 +199,7 @@ mod tests {
                     (x, y)
                 })
                 .collect();
-            if let Some(frame) = model.get(id).map(|w| w.frame()) {
+            if let Some(frame) = model.get(id).map(super::super::Managed::frame) {
                 for px in [frame.x, frame.x + frame.w] {
                     for py in [frame.y, frame.y + frame.h] {
                         for nudge in [-0.25, 0.0, 0.25] {
