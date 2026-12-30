@@ -672,3 +672,679 @@ fn bench_blur() {
         });
     }
 }
+
+/// Exact-ratio area downscale of an opaque image: `(source, factor)` to tight RGBA8.
+type Shrink = fn(&RgbaImage, usize) -> Vec<u8>;
+
+fn down_current(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let f = factor as u32;
+    scale_rgba(
+        source,
+        source.width / f,
+        source.height / f,
+        ScaleFilter::Area,
+    )
+    .map_or_else(Vec::new, |image| image.pixels)
+}
+
+/// Per output pixel, rows `first..` of the output.
+fn down_rows(source: &RgbaImage, factor: usize, first: usize, out: &mut [u8]) {
+    let sw = source.width as usize;
+    let dw = sw / factor;
+    let area = (factor * factor) as u32;
+    for (index, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % dw, first + index / dw);
+        let mut sum = [0u32; 4];
+        for row in y * factor..(y + 1) * factor {
+            let block = &source.pixels[(row * sw + x * factor) * 4..][..factor * 4];
+            for p in block.as_chunks::<4>().0 {
+                for c in 0..4 {
+                    sum[c] += u32::from(p[c]);
+                }
+            }
+        }
+        *pixel = sum.map(|s| ((s + area / 2) / area) as u8);
+    }
+}
+
+fn down_len(source: &RgbaImage, factor: usize) -> usize {
+    (source.width as usize / factor) * (source.height as usize / factor) * 4
+}
+
+fn down_per_pixel(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let mut out = vec![0u8; down_len(source, factor)];
+    down_rows(source, factor, 0, &mut out);
+    out
+}
+
+fn down_threads4(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let mut out = vec![0u8; down_len(source, factor)];
+    let dw = source.width as usize / factor;
+    let rows = (source.height as usize / factor).div_ceil(4);
+    std::thread::scope(|scope| {
+        for (index, part) in out.chunks_mut(rows * dw * 4).enumerate() {
+            scope.spawn(move || down_rows(source, factor, index * rows, part));
+        }
+    });
+    out
+}
+
+fn down_u64_lanes(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let sw = source.width as usize;
+    let dw = sw / factor;
+    let area = (factor * factor) as u64;
+    let mut out = vec![0u8; down_len(source, factor)];
+    for (index, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % dw, index / dw);
+        let mut sum = 0u64;
+        for row in y * factor..(y + 1) * factor {
+            let block = &source.pixels[(row * sw + x * factor) * 4..][..factor * 4];
+            for p in block.as_chunks::<4>().0 {
+                let w = u64::from(u32::from_le_bytes(*p));
+                sum +=
+                    (w & 0xff) | ((w & 0xff00) << 8) | ((w & 0xff_0000) << 16) | ((w >> 24) << 48);
+            }
+        }
+        *pixel = std::array::from_fn(|c| ((((sum >> (16 * c)) & 0xffff) + area / 2) / area) as u8);
+    }
+    out
+}
+
+fn down_row_u16(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let sw = source.width as usize;
+    let dw = sw / factor;
+    let shift = (factor * factor).trailing_zeros();
+    let half = 1u16 << (shift - 1);
+    let mut out = vec![0u8; down_len(source, factor)];
+    let mut acc = vec![0u16; sw * 4];
+    for (y, line) in out.chunks_exact_mut(dw * 4).enumerate() {
+        acc.fill(0);
+        for row in y * factor..(y + 1) * factor {
+            for (a, &b) in acc.iter_mut().zip(&source.pixels[row * sw * 4..][..sw * 4]) {
+                *a += u16::from(b);
+            }
+        }
+        for (pixel, block) in line
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(acc.chunks_exact(factor * 4))
+        {
+            for c in 0..4 {
+                let sum: u16 = block.iter().skip(c).step_by(4).sum();
+                pixel[c] = ((sum + half) >> shift) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn down_two_pass(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let (sw, sh) = (source.width as usize, source.height as usize);
+    let (dw, dh) = (sw / factor, sh / factor);
+    let area = (factor * factor) as u32;
+    let mut narrow = Vec::with_capacity(dw * sh * 4);
+    for line in source.pixels.chunks_exact(sw * 4) {
+        for block in line.chunks_exact(factor * 4) {
+            for c in 0..4 {
+                narrow.push(
+                    block
+                        .iter()
+                        .skip(c)
+                        .step_by(4)
+                        .map(|&v| u32::from(v))
+                        .sum::<u32>(),
+                );
+            }
+        }
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let (y, x) = (index / (dw * 4), index % (dw * 4));
+        let sum: u32 = (y * factor..(y + 1) * factor)
+            .map(|row| narrow[row * dw * 4 + x])
+            .sum();
+        *byte = ((sum + area / 2) / area) as u8;
+    }
+    out
+}
+
+fn down_integral(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let (sw, sh) = (source.width as usize, source.height as usize);
+    let (dw, dh) = (sw / factor, sh / factor);
+    let area = (factor * factor) as u32;
+    let stride = (sw + 1) * 4;
+    let mut table = vec![0u32; stride * (sh + 1)];
+    for y in 0..sh {
+        let mut run = [0u32; 4];
+        for x in 0..sw {
+            for c in 0..4 {
+                run[c] = run[c].wrapping_add(u32::from(source.pixels[(y * sw + x) * 4 + c]));
+                table[(y + 1) * stride + (x + 1) * 4 + c] =
+                    table[y * stride + (x + 1) * 4 + c].wrapping_add(run[c]);
+            }
+        }
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let (y, x, c) = (index / (dw * 4), index % (dw * 4) / 4, index % 4);
+        let at = |row: usize, col: usize| table[row * factor * stride + col * factor * 4 + c];
+        let sum = at(y + 1, x + 1)
+            .wrapping_sub(at(y, x + 1))
+            .wrapping_sub(at(y + 1, x))
+            .wrapping_add(at(y, x));
+        *byte = ((sum + area / 2) / area) as u8;
+    }
+    out
+}
+
+fn down_area_pixel(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let dw = source.width as usize / factor;
+    let weights = vec![1.0 / factor as f32; factor];
+    let mut out = vec![0u8; down_len(source, factor)];
+    for (index, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *pixel = crate::scale::area_pixel(
+            source,
+            (index % dw * factor, &weights),
+            (index / dw * factor, &weights),
+        );
+    }
+    out
+}
+
+fn down_float_box(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let sw = source.width as usize;
+    let dw = sw / factor;
+    let inverse = 1.0 / (factor * factor) as f32;
+    let mut out = vec![0u8; down_len(source, factor)];
+    for (index, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % dw, index / dw);
+        let mut sum = [0f32; 4];
+        for row in y * factor..(y + 1) * factor {
+            let block = &source.pixels[(row * sw + x * factor) * 4..][..factor * 4];
+            for p in block.as_chunks::<4>().0 {
+                for c in 0..4 {
+                    sum[c] += f32::from(p[c]);
+                }
+            }
+        }
+        *pixel = sum.map(|s| (s * inverse).round() as u8);
+    }
+    out
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_area_downscale_variants() {
+    let variants: [(&str, Shrink); 10] = [
+        ("current", down_current),
+        ("integer_box", box_integer),
+        ("per_pixel_box", down_per_pixel),
+        ("threads4_box", down_threads4),
+        ("u64_lanes", down_u64_lanes),
+        ("row_accumulate_u16", down_row_u16),
+        ("two_pass_sums", down_two_pass),
+        ("integral_image", down_integral),
+        ("area_pixel_fixed_weights", down_area_pixel),
+        ("float_box", down_float_box),
+    ];
+    for (sw, sh, factor) in [(512u32, 512u32, 4usize), (1920, 1080, 4), (3840, 2160, 2)] {
+        let source = image(sw, sh, true);
+        let expected = down_current(&source, factor);
+        for (name, shrink) in variants {
+            assert!(shrink(&source, factor) == expected, "{name} {sw}x{sh}");
+            harness::bench("image_area_downscale", name, (sw * sh) as usize, || {
+                black_box(shrink(black_box(&source), factor));
+            });
+        }
+    }
+}
+
+type Expand = fn(&[u8], u32, u32) -> Vec<u8>;
+
+fn rgb_current(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+    RgbaImage::from_rgb8_opaque(w, h, rgb).map_or_else(Vec::new, |image| image.pixels)
+}
+
+fn rgb_zip(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<3>().0)
+    {
+        *d = [s[0], s[1], s[2], 255];
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_rgb_to_rgba_variants() {
+    let variants: [(&str, Expand); 10] = [
+        ("current", rgb_current),
+        ("zero_then_zip", |rgb, _, _| {
+            let mut out = vec![0u8; rgb.len() / 3 * 4];
+            rgb_zip(rgb, &mut out);
+            out
+        }),
+        ("extend_from_slice", |rgb, _, _| {
+            let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+            for s in rgb.as_chunks::<3>().0 {
+                out.extend_from_slice(&[s[0], s[1], s[2], 255]);
+            }
+            out
+        }),
+        ("push_per_byte", |rgb, _, _| {
+            let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+            for s in rgb.as_chunks::<3>().0 {
+                for &byte in s {
+                    out.push(byte);
+                }
+                out.push(255);
+            }
+            out
+        }),
+        ("opaque_fill_then_rgb", |rgb, _, _| {
+            let mut out = vec![255u8; rgb.len() / 3 * 4];
+            for (d, s) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                d[..3].copy_from_slice(s);
+            }
+            out
+        }),
+        ("index_math", |rgb, _, _| {
+            (0..rgb.len() / 3 * 4)
+                .map(|i| {
+                    if i % 4 == 3 {
+                        255
+                    } else {
+                        rgb[i / 4 * 3 + i % 4]
+                    }
+                })
+                .collect()
+        }),
+        ("three_words_to_four", |rgb, _, _| {
+            let mut out = vec![0u8; rgb.len() / 3 * 4];
+            let (blocks, tail) = rgb.as_chunks::<12>();
+            let (head, rest) = out.split_at_mut(blocks.len() * 16);
+            for (d, s) in head.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+                let word = |at: usize| u32::from_le_bytes([s[at], s[at + 1], s[at + 2], s[at + 3]]);
+                let (a, b, c) = (word(0), word(4), word(8));
+                let pixels = [a, (a >> 24) | (b << 8), (b >> 16) | (c << 16), c >> 8];
+                for (o, p) in d.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                    *o = (p | 0xff00_0000).to_le_bytes();
+                }
+            }
+            rgb_zip(tail, rest);
+            out
+        }),
+        ("expand_in_place", |rgb, _, _| {
+            let count = rgb.len() / 3;
+            let mut out = Vec::with_capacity(count * 4);
+            out.extend_from_slice(rgb);
+            out.resize(count * 4, 0);
+            crate::expand_rgb_to_rgba_in_place(&mut out, count);
+            out
+        }),
+        ("threads4", |rgb, _, _| {
+            let mut out = vec![0u8; rgb.len() / 3 * 4];
+            let part = (rgb.len() / 3).div_ceil(4).max(1);
+            std::thread::scope(|scope| {
+                for (d, s) in out.chunks_mut(part * 4).zip(rgb.chunks(part * 3)) {
+                    scope.spawn(move || rgb_zip(s, d));
+                }
+            });
+            out
+        }),
+        ("block64_stack", |rgb, _, _| {
+            let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+            for block in rgb.chunks(64 * 3) {
+                let mut local = [0u8; 256];
+                rgb_zip(block, &mut local);
+                out.extend_from_slice(&local[..block.len() / 3 * 4]);
+            }
+            out
+        }),
+    ];
+    for (w, h) in [(256u32, 256u32), (3840, 2160)] {
+        let rgb = noise(w as usize * h as usize * 3);
+        let expected = rgb_current(&rgb, w, h);
+        for (name, expand) in variants {
+            assert!(expand(&rgb, w, h) == expected, "{name} {w}x{h}");
+            harness::bench("rgb_to_rgba", name, (w * h) as usize, || {
+                black_box(expand(black_box(&rgb), w, h));
+            });
+        }
+    }
+}
+
+type Unpremultiply = fn(&mut [u8]);
+
+fn un_each(pixels: &mut [u8], f: impl Fn(u8, u8) -> u8) {
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let a = p[3];
+        for c in &mut p[..3] {
+            *c = f(*c, a);
+        }
+    }
+}
+
+fn un_divide(c: u8, a: u8) -> u8 {
+    (u32::from(c) * 255 + u32::from(a) / 2)
+        .checked_div(u32::from(a))
+        .map_or(0, |v| v.min(255) as u8)
+}
+
+fn un_table() -> &'static [u8] {
+    static TABLE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (0..=255u8)
+            .flat_map(|a| (0..=255u8).map(move |c| un_divide(c, a)))
+            .collect()
+    });
+    &TABLE
+}
+
+fn un_magic() -> &'static [u64; 256] {
+    static MAGIC: std::sync::LazyLock<[u64; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|a| {
+            if a == 0 {
+                0
+            } else {
+                (1u64 << 24).div_ceil(a as u64)
+            }
+        })
+    });
+    &MAGIC
+}
+
+fn un_opaque_blocks(pixels: &mut [u8]) {
+    for block in pixels.chunks_mut(64) {
+        if !rgba8_fully_opaque(block) {
+            unpremultiply_swapped_in_place(block);
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_unpremultiply_variants() {
+    let variants: [(&str, Unpremultiply); 11] = [
+        ("current", unpremultiply_swapped_in_place),
+        ("divide", |px| un_each(px, un_divide)),
+        ("table_64k_flat", |px| {
+            unpremultiply_table(px, un_table());
+        }),
+        ("reciprocal_magic", |px| unpremultiply_magic(px, un_magic())),
+        ("opaque_block_skip", un_opaque_blocks),
+        ("row_cached_by_alpha", |px| {
+            let table = un_table();
+            let (mut last, mut row) = (0u8, &table[..256]);
+            for p in px.as_chunks_mut::<4>().0 {
+                if p[3] != last {
+                    last = p[3];
+                    row = &table[usize::from(last) * 256..][..256];
+                }
+                for c in &mut p[..3] {
+                    *c = row[usize::from(*c)];
+                }
+            }
+        }),
+        ("u32_word", |px| {
+            let table = un_table();
+            for p in px.as_chunks_mut::<4>().0 {
+                let word = u32::from_le_bytes(*p);
+                let a = word >> 24;
+                if a != 255 {
+                    let row = &table[a as usize * 256..][..256];
+                    let at = |shift: u32| u32::from(row[(word >> shift) as u8 as usize]) << shift;
+                    *p = (at(0) | at(8) | at(16) | (a << 24)).to_le_bytes();
+                }
+            }
+        }),
+        ("alpha_runs", |px| {
+            let pixels = px.as_chunks_mut::<4>().0;
+            let mut start = 0;
+            while start < pixels.len() {
+                let a = pixels[start][3];
+                let end = pixels[start..]
+                    .iter()
+                    .position(|p| p[3] != a)
+                    .map_or(pixels.len(), |n| start + n);
+                if a == 0 {
+                    pixels[start..end].fill([0; 4]);
+                } else if a != 255 {
+                    unpremultiply_swapped_in_place(pixels[start..end].as_flattened_mut());
+                }
+                start = end;
+            }
+        }),
+        ("zero_and_opaque_branches", |px| {
+            for p in px.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    0 => *p = [0; 4],
+                    255 => {}
+                    a => {
+                        for c in &mut p[..3] {
+                            *c = un_divide(*c, a);
+                        }
+                    }
+                }
+            }
+        }),
+        ("threads4", |px| {
+            let part = (px.len() / 4).div_ceil(4).max(1) * 4;
+            std::thread::scope(|scope| {
+                for chunk in px.chunks_mut(part) {
+                    scope.spawn(move || unpremultiply_swapped_in_place(chunk));
+                }
+            });
+        }),
+        ("block_local_copy", |px| {
+            for block in px.chunks_mut(256) {
+                let mut local = [0u8; 256];
+                local[..block.len()].copy_from_slice(block);
+                unpremultiply_swapped_in_place(&mut local);
+                block.copy_from_slice(&local[..block.len()]);
+            }
+        }),
+    ];
+    for side in [64u32, 1024] {
+        for (area, mostly_solid) in [("unpremultiply_mixed", false), ("unpremultiply_icon", true)] {
+            let mut source = noise(side as usize * side as usize * 4);
+            if mostly_solid {
+                for (index, pixel) in source.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    if index % 16 != 0 {
+                        pixel[3] = if (index / 64) % 2 == 0 { 0 } else { 255 };
+                    }
+                }
+            }
+            let mut expected = source.clone();
+            unpremultiply_swapped_in_place(&mut expected);
+            let mut work = source.clone();
+            for (name, run) in variants {
+                work.copy_from_slice(&source);
+                run(&mut work);
+                assert!(work == expected, "{name} {area} {side}");
+                harness::bench(area, name, (side * side) as usize, || {
+                    work.copy_from_slice(&source);
+                    run(black_box(&mut work));
+                });
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_opaque_check_variants() {
+    let variants: [(&str, fn(&[u8]) -> bool); 11] = [
+        ("current", rgba8_fully_opaque),
+        ("per_pixel_all", |p| {
+            p.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+        }),
+        ("full_fold", |p| {
+            p.as_chunks::<4>().0.iter().fold(255u8, |a, p| a & p[3]) == 255
+        }),
+        ("step_by", |p| {
+            p.iter().skip(3).step_by(4).all(|&a| a == 255)
+        }),
+        ("min_alpha", |p| {
+            p.iter().skip(3).step_by(4).copied().min().unwrap_or(255) == 255
+        }),
+        ("u32_and", |p| {
+            p.as_chunks::<4>()
+                .0
+                .iter()
+                .fold(u32::MAX, |a, p| a & u32::from_le_bytes(*p))
+                >> 24
+                == 255
+        }),
+        ("u64_blocks", |p| {
+            const MASK: u64 = 0xff00_0000_ff00_0000;
+            let (words, tail) = p.as_chunks::<8>();
+            words.iter().all(|w| u64::from_le_bytes(*w) & MASK == MASK)
+                && tail.iter().skip(3).step_by(4).all(|&a| a == 255)
+        }),
+        ("u128_blocks", |p| {
+            const MASK: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+            let (words, tail) = p.as_chunks::<16>();
+            words.iter().all(|w| u128::from_le_bytes(*w) & MASK == MASK)
+                && tail.iter().skip(3).step_by(4).all(|&a| a == 255)
+        }),
+        ("chunk4096_current", |p| {
+            p.chunks(4096).all(rgba8_fully_opaque)
+        }),
+        ("reverse_scan", |p| {
+            p.as_chunks::<4>().0.iter().rev().all(|p| p[3] == 255)
+        }),
+        ("threads4", |p| {
+            let part = (p.len() / 4).div_ceil(4).max(1) * 4;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = p
+                    .chunks(part)
+                    .map(|chunk| scope.spawn(move || rgba8_fully_opaque(chunk)))
+                    .collect();
+                handles.into_iter().all(|h| h.join().unwrap_or(false))
+            })
+        }),
+    ];
+    for (w, h) in [(64u32, 64u32), (1920, 1080), (3840, 2160)] {
+        let source = image(w, h, true);
+        let mut holed = source.pixels.clone();
+        let middle = holed.len() / 2 + 3;
+        holed[middle] = 0;
+        for (name, check) in variants {
+            assert!(check(&source.pixels) && !check(&holed), "{name} {w}x{h}");
+            harness::bench("opaque_check", name, (w * h) as usize, || {
+                black_box(check(black_box(&source.pixels)));
+            });
+        }
+    }
+}
+
+type Compose = fn(&RgbaImage) -> Vec<u8>;
+
+fn composed(natural: &RgbaImage, fit: WallpaperFit) -> Vec<u8> {
+    let (w, h) = (natural.width, natural.height);
+    compose_region(natural, w, h, fit, (0, 0, w, h)).map_or_else(Vec::new, |image| image.pixels)
+}
+
+/// 1:1 composition of an opaque source, which every fit maps to a plain copy.
+#[test]
+#[ignore = "benchmark"]
+fn bench_wallpaper_compose_variants() {
+    let variants: [(&str, Compose); 11] = [
+        ("current", |n| composed(n, WallpaperFit::Fill)),
+        ("compose_tile", |n| composed(n, WallpaperFit::Tile)),
+        ("buffer_clone", |n| n.pixels.clone()),
+        ("row_extend", |n| {
+            let mut out = Vec::with_capacity(n.pixels.len());
+            for row in n.pixels.chunks_exact(n.width as usize * 4) {
+                out.extend_from_slice(row);
+            }
+            out
+        }),
+        ("zeroed_row_copy", |n| {
+            let mut out = vec![0u8; n.pixels.len()];
+            let stride = n.width as usize * 4;
+            for (d, s) in out
+                .chunks_exact_mut(stride)
+                .zip(n.pixels.chunks_exact(stride))
+            {
+                d.copy_from_slice(s);
+            }
+            out
+        }),
+        ("pixel_extend", |n| {
+            let mut out = Vec::with_capacity(n.pixels.len());
+            for pixel in n.pixels.as_chunks::<4>().0 {
+                out.extend_from_slice(pixel);
+            }
+            out
+        }),
+        ("row_copy_clear_transparent", |n| {
+            let mut out = n.pixels.clone();
+            for pixel in out.as_chunks_mut::<4>().0 {
+                if pixel[3] == 0 {
+                    *pixel = [0; 4];
+                }
+            }
+            out
+        }),
+        ("chunk64k_extend", |n| {
+            let mut out = Vec::with_capacity(n.pixels.len());
+            for chunk in n.pixels.chunks(65536) {
+                out.extend_from_slice(chunk);
+            }
+            out
+        }),
+        ("threads4_copy", |n| {
+            let mut out = vec![0u8; n.pixels.len()];
+            let part = n.pixels.len().div_ceil(4);
+            std::thread::scope(|scope| {
+                for (d, s) in out.chunks_mut(part).zip(n.pixels.chunks(part)) {
+                    scope.spawn(move || d.copy_from_slice(s));
+                }
+            });
+            out
+        }),
+        ("compose_into_canvas", |n| {
+            let (w, h) = (n.width, n.height);
+            let mut canvas = RgbaImage {
+                width: w,
+                height: h,
+                pixels: vec![0u8; n.pixels.len()],
+            };
+            let _ = crate::wallpaper::compose_region_into(
+                n,
+                w,
+                h,
+                WallpaperFit::Fill,
+                (0, 0, w, h),
+                &mut canvas,
+                (0, 0),
+            );
+            canvas.pixels
+        }),
+        ("compose_16_bands", |n| {
+            let (w, h) = (n.width, n.height);
+            let band = h.div_ceil(16);
+            let mut out = Vec::with_capacity(n.pixels.len());
+            for y in (0..h).step_by(band as usize) {
+                let rect = (0, y as i32, w, band.min(h - y));
+                if let Some(part) = compose_region(n, w, h, WallpaperFit::Fill, rect) {
+                    out.extend_from_slice(&part.pixels);
+                }
+            }
+            out
+        }),
+    ];
+    for (w, h) in [(1280u32, 720u32), (3840, 2160)] {
+        let natural = image(w, h, true);
+        for (name, compose) in variants {
+            assert!(compose(&natural) == natural.pixels, "{name} {w}x{h}");
+            harness::bench("wallpaper_compose", name, (w * h) as usize, || {
+                black_box(compose(black_box(&natural)));
+            });
+        }
+    }
+}
