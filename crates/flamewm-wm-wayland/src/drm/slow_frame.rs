@@ -52,6 +52,8 @@ fn mode() -> Mode {
 struct Frame {
     total: Duration,
     prep: Duration,
+    /// Thread CPU time spent in `prep`. Far below `prep` means the loop blocked or was preempted.
+    prep_cpu: Duration,
     /// The longest named step inside `prep`, so a stall names what blocked the loop.
     prep_phase: (&'static str, Duration),
     render: Duration,
@@ -68,7 +70,10 @@ struct Frame {
 impl Frame {
     /// Raises each stage of `self` to the worst value seen in `other`.
     fn raise_worst(&mut self, other: &Frame) {
-        self.prep = self.prep.max(other.prep);
+        if other.prep > self.prep {
+            self.prep = other.prep;
+            self.prep_cpu = other.prep_cpu;
+        }
         if other.prep_phase.1 > self.prep_phase.1 {
             self.prep_phase = other.prep_phase;
         }
@@ -102,6 +107,7 @@ struct Live {
     budget: Duration,
     in_pass: bool,
     pass_started: Instant,
+    pass_cpu: Duration,
     render_seen: bool,
     cur: Frame,
     /// Earliest input event not yet painted.
@@ -115,6 +121,7 @@ impl Default for Live {
             budget: DEFAULT_BUDGET,
             in_pass: false,
             pass_started: Instant::now(),
+            pass_cpu: Duration::ZERO,
             render_seen: false,
             cur: Frame::default(),
             input_since: None,
@@ -153,6 +160,7 @@ pub(crate) fn begin(budget: Option<Duration>) -> Pass {
         live.budget = budget.unwrap_or(DEFAULT_BUDGET);
         live.in_pass = true;
         live.pass_started = started;
+        live.pass_cpu = thread_cpu();
         live.render_seen = false;
         live.cur = Frame::default();
     });
@@ -215,10 +223,11 @@ fn finish(
     }
     if mode() == Mode::Frame {
         flamewm_api::diag_eprintln!(
-            "flamewm-wayland: frame total_us={} prep_us={} prep_phase={}:{} render_us={} fence_us={} submit_us={} \
+            "flamewm-wayland: frame total_us={} prep_us={} prep_cpu_us={} prep_phase={}:{} render_us={} fence_us={} submit_us={} \
              outputs={:#x} deferred={} input_age_us={} slow={} refusal={}",
             micros(frame.total),
             micros(frame.prep),
+            micros(frame.prep_cpu),
             frame.prep_phase.0,
             micros(frame.prep_phase.1),
             micros(frame.render),
@@ -277,7 +286,7 @@ fn window_end(live: &mut Live, now: Instant) {
     flamewm_api::diag_eprintln!(
         "flamewm-wayland: slow-frame window_s={} budget_us={} frames={} slow_frames={} \
          slow_dispatch={} missed_vblank={} late_flips={} deferred={} worst_total_us={} \
-         worst_outputs={:#x} worst_prep_us={} worst_prep_phase={}:{} worst_render_us={} worst_fence_us={} worst_submit_us={} \
+         worst_outputs={:#x} worst_prep_us={} worst_prep_cpu_us={} worst_prep_phase={}:{} worst_render_us={} worst_fence_us={} worst_submit_us={} \
          worst_input_age_us={} worst_dispatch={}:{} worst_refusal={} refusals={}",
         WINDOW.as_secs(),
         micros(live.budget),
@@ -290,6 +299,7 @@ fn window_end(live: &mut Live, now: Instant) {
         micros(window.worst_frame.total),
         window.worst_frame.outputs,
         micros(window.worst_stages.prep),
+        micros(window.worst_stages.prep_cpu),
         window.worst_stages.prep_phase.0,
         micros(window.worst_stages.prep_phase.1),
         micros(window.worst_stages.render),
@@ -301,6 +311,15 @@ fn window_end(live: &mut Live, now: Instant) {
         window.worst_frame.refusal.unwrap_or("-"),
         refusals,
     );
+}
+
+/// CPU time of the calling thread; a vDSO read, no syscall.
+fn thread_cpu() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
 }
 
 /// An output is about to render. Sets its bit and, on the first output, the prep time.
@@ -315,6 +334,7 @@ pub(crate) fn note_output(index: usize, started: Instant) {
         if !live.render_seen {
             live.render_seen = true;
             live.cur.prep = started.saturating_duration_since(live.pass_started);
+            live.cur.prep_cpu = thread_cpu().saturating_sub(live.pass_cpu);
         }
         if index < 64 {
             live.cur.outputs |= 1 << index;

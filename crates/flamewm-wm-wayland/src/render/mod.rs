@@ -2908,6 +2908,7 @@ fn store_offscreen_entry(entries: &mut Vec<OffscreenEntry>, entry: OffscreenEntr
 /// Drops every cached offscreen target. Called after the renderer is replaced on a device resume.
 pub(crate) fn drop_offscreen_cache() {
     let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().clear());
+    switcher_thumbs::drop_in_flight();
 }
 
 /// Renders `elements` into an offscreen texture and hands its readback to `read` as RGBA rows

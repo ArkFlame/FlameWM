@@ -9,10 +9,69 @@
 
 use super::*;
 use flamewm_api::switcher::SwitcherThumb;
+use smithay::backend::renderer::gles::GlesMapping;
+use smithay::backend::renderer::sync::SyncPoint;
 
 /// Previews rendered per frame. One offscreen pass per frame keeps a switcher with many windows
 /// from stalling the frame loop; the rest wait for the next frame.
 const CAPTURES_PER_FRAME: usize = 1;
+
+/// A readback whose fence has not signalled after this long is dropped, so it cannot block the queue.
+const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One preview drawn and copied on the GPU, not yet mapped. Mapping before `sync` signals would block
+/// the event loop behind all queued GPU work (same pattern as `backdrop.rs` `ReducedReadback`).
+struct InFlight {
+    id: WindowId,
+    width: u32,
+    height: u32,
+    mapping: GlesMapping,
+    sync: SyncPoint,
+    issued: std::time::Instant,
+}
+
+thread_local! {
+    /// At most one readback is in flight; the next capture starts once it has been mapped.
+    static IN_FLIGHT: std::cell::RefCell<Option<InFlight>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Forgets the readback in flight (lock, or the renderer was replaced on resume).
+pub(super) fn drop_in_flight() {
+    let _ = IN_FLIGHT.try_with(|slot| slot.borrow_mut().take());
+}
+
+/// Maps the readback in flight once its fence has signalled. True while it is still pending.
+fn collect_in_flight(
+    renderer: &mut GlowRenderer,
+    store: impl FnOnce(WindowId, SwitcherThumb),
+) -> bool {
+    let Some(flight) = IN_FLIGHT.take() else {
+        return false;
+    };
+    if flight.issued.elapsed() >= READBACK_TIMEOUT {
+        return false;
+    }
+    if !flight.sync.is_reached() {
+        IN_FLIGHT.set(Some(flight));
+        return true;
+    }
+    match renderer.map_texture(&flight.mapping) {
+        Ok(pixels) => store(
+            flight.id,
+            SwitcherThumb {
+                width: flight.width,
+                height: flight.height,
+                generation: 0,
+                rgba: std::sync::Arc::new(pixels.to_vec()),
+            },
+        ),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}");
+        }
+    }
+    false
+}
 
 /// Largest preview box in pixels. Matches the X11 path (`THUMB_MAX_W` / `THUMB_MAX_H`).
 const THUMB_MAX_W: u32 = 160;
@@ -56,18 +115,30 @@ const fn previews_allowed(session_locked: bool) -> bool {
 /// A refresh that is not yet due arms one timer for its due time; it does not redraw every frame.
 pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
     if !previews_allowed(state.session_locked) {
+        drop_in_flight();
         return;
     }
     let Some(service) = state.control.clone() else {
         return;
     };
     let refreshes_waiting = service.promote_switcher_refreshes(std::time::Instant::now());
+    if collect_in_flight(renderer, |id, thumb| {
+        service.store_switcher_thumb(id, thumb)
+    }) {
+        // The fence has not signalled: look again on the next frame.
+        state.request_redraw();
+        return;
+    }
+    let mut issued = false;
     for _ in 0..CAPTURES_PER_FRAME {
         let Some(id) = service.next_switcher_capture() else {
             break;
         };
         match capture_window(state, renderer, id) {
-            Ok(Some(thumb)) => service.store_switcher_thumb(id, thumb),
+            Ok(Some(flight)) => {
+                IN_FLIGHT.set(Some(flight));
+                issued = true;
+            }
             Ok(None) => {}
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}");
@@ -76,8 +147,8 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
     }
     // One publish for every preview stored in this pass.
     service.flush_switcher_thumbs();
-    if service.switcher_captures_pending() {
-        // Queued captures drain one per frame; the frame itself is the work, not a poll.
+    if issued || service.switcher_captures_pending() {
+        // The next frame maps this readback and starts the next queued capture.
         state.request_redraw();
     } else if refreshes_waiting {
         arm_refresh_recheck(state);
@@ -90,7 +161,7 @@ fn capture_window(
     state: &State,
     renderer: &mut GlowRenderer,
     id: WindowId,
-) -> Result<Option<SwitcherThumb>, Box<dyn std::error::Error>> {
+) -> Result<Option<InFlight>, Box<dyn std::error::Error>> {
     // A hidden window keeps the frame it had when last visible (control/switcher.rs ThumbCache).
     if state.model.is_hidden(id) {
         return Ok(None);
@@ -113,12 +184,14 @@ fn capture_window(
         return Ok(None);
     }
     let size = Size::from((width as i32, height as i32));
-    let rgba = thumb_pixels(renderer, &elements, size)?;
-    Ok(Some(SwitcherThumb {
+    let (mapping, sync) = issue_thumb_readback(renderer, &elements, size)?;
+    Ok(Some(InFlight {
+        id,
         width,
         height,
-        generation: 0,
-        rgba: std::sync::Arc::new(rgba),
+        mapping,
+        sync,
+        issued: std::time::Instant::now(),
     }))
 }
 
@@ -146,16 +219,18 @@ fn keep_sized<T>(slots: &mut Vec<((i32, i32), T)>, size: (i32, i32), value: T) {
     slots.push((size, value));
 }
 
-/// Reads back `elements` drawn into a `size` texture. The damage tracker is sized to the thumbnail,
+/// Draws `elements` into a `size` texture and queues its readback without waiting.
+/// The damage tracker is sized to the thumbnail,
 /// not the output: `OutputDamageTracker::from_output` sets the GL viewport to the output mode, which
 /// squeezes a thumbnail-sized draw into a corner of the texture (the preview came back background only).
 /// Precedent for the sized tracker: `render/dock_backdrop.rs`. The texture is reused across captures
 /// of the same size; the fresh tracker has no prior damage, so the clear covers every pixel of it.
-fn thumb_pixels(
+fn issue_thumb_readback(
     renderer: &mut GlowRenderer,
     elements: &[Elem],
     size: Size<i32, Physical>,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+) -> Result<(GlesMapping, SyncPoint), Box<dyn std::error::Error>> {
+    use smithay::backend::renderer::{Frame as _, Renderer as _};
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let key = (size.w, size.h);
     let mut texture: GlesTexture =
@@ -169,10 +244,13 @@ fn thumb_pixels(
     tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     let mapping =
         renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Abgr8888)?;
-    let pixels = renderer.map_texture(&mapping)?.to_vec();
+    // The fence goes last (no draw calls), so it signals only after the copy above.
+    let sync = renderer
+        .render(&mut target, size, Transform::Normal)?
+        .finish()?;
     drop(target);
     THUMB_TEXTURES.with_borrow_mut(|slots| keep_sized(slots, key, texture));
-    Ok(pixels)
+    Ok((mapping, sync))
 }
 
 /// Aspect-fit a source size into the preview box. Never upscales: a source smaller than the box
