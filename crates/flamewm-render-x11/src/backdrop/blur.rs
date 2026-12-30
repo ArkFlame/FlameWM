@@ -87,7 +87,7 @@ pub(super) fn opaque_argb_words(rgba: &[u8]) -> Vec<u32> {
     rgba.as_chunks::<4>()
         .0
         .iter()
-        .map(|p| 0xff00_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]))
+        .map(|p| 0xff00_0000 | (u32::from_be_bytes(*p) >> 8))
         .collect()
 }
 
@@ -398,5 +398,16 @@ mod tests {
             let borrowed = blurred_argb_words_borrowed(width, height, &rgba, 0, blur);
             assert_eq!(owned, borrowed, "{width}x{height} blur {blur}");
         }
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::opaque_argb_words;
+
+    #[test]
+    fn words_drop_alpha_and_ignore_a_partial_tail() {
+        let rgba = [0x11, 0x22, 0x33, 0x00, 0xfe, 0xdc, 0xba, 0x7f, 0x01, 0x02];
+        assert_eq!(opaque_argb_words(&rgba), [0xff11_2233, 0xfffe_dcba]);
     }
 }

@@ -648,18 +648,13 @@ fn compose_per_monitor(
     let mut canvas = RgbaImage {
         width,
         height,
-        // `check_size_limits` above caps the target at the shared pixel budget, so this byte count
+        // `check_size_limits` above caps the target at the shared pixel budget, so this pixel count
         // cannot overflow `usize`.
-        pixels: vec![0; width as usize * height as usize * 4],
+        pixels: BACKGROUND.repeat(width as usize * height as usize),
     };
     let stride = width as usize * 4;
-    for row in canvas.pixels.chunks_exact_mut(stride) {
-        if cancelled() {
-            return None;
-        }
-        for pixel in row.as_chunks_mut::<4>().0 {
-            *pixel = BACKGROUND;
-        }
+    if cancelled() {
+        return None;
     }
     // A disjoint output can serve as the fitted raster for another output of the same size.
     // Overlaps may have overwritten source pixels, so preserve paint order and resample there.

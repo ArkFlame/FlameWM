@@ -471,3 +471,47 @@ fn failing_backdrop_leaves_the_frame_untouched() {
     );
     assert_eq!(got, frame);
 }
+
+#[test]
+fn swar_image_blend_matches_the_per_channel_blend() {
+    fn reference(pixel: &mut [u8; 4], src: [u8; 4]) {
+        match src[3] {
+            0 => {}
+            255 => *pixel = src,
+            alpha => {
+                let inverse = u32::from(255 - alpha);
+                for channel in 0..3 {
+                    let colour = u32::from(src[channel].min(alpha));
+                    pixel[channel] = (colour + div255(u32::from(pixel[channel]) * inverse)) as u8;
+                }
+                pixel[3] = (u32::from(alpha) + div255(u32::from(pixel[3]) * inverse)) as u8;
+            }
+        }
+    }
+    // Every alpha against every destination byte, with source colour both under and over alpha.
+    for alpha in 0..=255u8 {
+        for under in 0..=255u8 {
+            let src = [under, alpha, 255 - under, alpha];
+            let start = [under, 255 - under, under ^ 0x5a, under];
+            let mut actual = start;
+            let mut expected = start;
+            blend_image_span(&mut actual, &src);
+            reference(&mut expected, src);
+            assert_eq!(actual, expected, "alpha {alpha} under {under}");
+        }
+    }
+    // An unaligned span with a partial trailing pixel.
+    let src: Vec<u8> = (0..40u32).map(|i| (i * 53) as u8).collect();
+    let mut actual: Vec<u8> = (0..40u32).map(|i| (i * 29 + 3) as u8).collect();
+    let mut expected = actual.clone();
+    blend_image_span(&mut actual[1..], &src[3..]);
+    for (pixel, s) in expected[1..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src[3..].as_chunks::<4>().0)
+    {
+        reference(pixel, *s);
+    }
+    assert_eq!(actual, expected);
+}

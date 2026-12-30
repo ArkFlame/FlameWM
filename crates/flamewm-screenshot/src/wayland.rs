@@ -113,14 +113,12 @@ pub fn xrgb_to_rgba_in_place(raw: &mut [u8], width: u32, height: u32, y_invert: 
     if y_invert {
         let last = height as usize - 1;
         for (index, opposite) in (0..height as usize / 2).map(|index| (index, last - index)) {
-            for offset in 0..row {
-                raw.swap(index * row + offset, opposite * row + offset);
-            }
+            let (top, bottom) = raw.split_at_mut(opposite * row);
+            top[index * row..][..row].swap_with_slice(&mut bottom[..row]);
         }
     }
     for pixel in raw.as_chunks_mut::<BPP>().0.iter_mut() {
-        pixel.swap(0, 2);
-        pixel[3] = 0xff;
+        *pixel = crate::capture::swap_red_blue_opaque(*pixel);
     }
     true
 }

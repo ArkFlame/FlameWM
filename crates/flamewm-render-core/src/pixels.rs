@@ -617,6 +617,9 @@ fn blend_mask_span_with(dst: &mut [u8], mask: &[u8], color: [u8; 4], alpha_of: O
 
 /// Premultiplied source-over of `rgba` onto RGBA8 `dst`. Transparent source pixels leave the
 /// destination, opaque ones copy.
+///
+/// Branch-free so it vectorises: alpha 0 gives `inverse == 255` and a zero source (identity), alpha
+/// 255 gives `inverse == 0` (copy).
 fn blend_image_span(dst: &mut [u8], rgba: &[u8]) {
     for (pixel, src) in dst
         .as_chunks_mut::<4>()
@@ -624,20 +627,25 @@ fn blend_image_span(dst: &mut [u8], rgba: &[u8]) {
         .iter_mut()
         .zip(rgba.as_chunks::<4>().0.iter())
     {
-        match src[3] {
-            0 => {}
-            255 => pixel.copy_from_slice(src),
-            alpha => {
-                let inverse = u32::from(255 - alpha);
-                for channel in 0..3 {
-                    // Premultiplied colour never exceeds alpha. Clamping keeps out-of-range input
-                    // from wrapping in `as u8`; valid input is unchanged.
-                    let colour = u32::from(src[channel].min(alpha));
-                    pixel[channel] = (colour + div255(u32::from(pixel[channel]) * inverse)) as u8;
-                }
-                pixel[3] = (u32::from(alpha) + div255(u32::from(pixel[3]) * inverse)) as u8;
-            }
-        }
+        let alpha = src[3];
+        let inverse = u32::from(255 - alpha);
+        // Premultiplied colour never exceeds alpha. Clamping keeps out-of-range input from
+        // carrying into the next channel; valid input is unchanged.
+        let over = u32::from_le_bytes([
+            src[0].min(alpha),
+            src[1].min(alpha),
+            src[2].min(alpha),
+            alpha,
+        ]);
+        // `div255(channel * inverse)` on two 16-bit lanes at once.
+        let lanes = |word: u32| {
+            let t = (word & 0x00ff_00ff) * inverse + 0x0080_0080;
+            ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+        };
+        let below = u32::from_le_bytes(*pixel);
+        let under = lanes(below) | (lanes(below >> 8) << 8);
+        // Each byte sum is at most `alpha + inverse == 255`, so no carry crosses channels.
+        *pixel = (under + over).to_le_bytes();
     }
 }
 

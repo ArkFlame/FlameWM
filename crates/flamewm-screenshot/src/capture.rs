@@ -492,12 +492,25 @@ pub fn decode_ximage<C: Connection>(
     })
 }
 
+/// BGRX bytes to opaque RGBA (and back), as one word operation.
+#[inline]
+pub(crate) fn swap_red_blue_opaque(pixel: [u8; 4]) -> [u8; 4] {
+    let v = u32::from_le_bytes(pixel);
+    ((v & 0x0000_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16) | 0xff00_0000).to_le_bytes()
+}
+
 /// Convert a tightly packed 32-bit X11 reply in place. The owned reply already
 /// occupies four bytes per pixel, so allocating another full RGBA frame is unnecessary.
 /// Non-32-bit or padded replies keep the general decoder below.
 fn decode_32bpp_in_place(data: &mut [u8], masks: [u32; 3], little: bool) {
-    // 8-bit channels (the common case) need only a shift and mask; the general scaling
-    // divides per pixel and dominated the capture time at 1080p.
+    // The usual XRGB8888 layout is a fixed byte swizzle, which vectorises.
+    if little && masks == [0x00ff_0000, 0x0000_ff00, 0x0000_00ff] {
+        for pixel in data.as_chunks_mut::<4>().0 {
+            *pixel = swap_red_blue_opaque(*pixel);
+        }
+        return;
+    }
+    // 8-bit channels need only a shift and mask; the general scaling divides per pixel.
     let channels = Channels::new(masks);
     for pixel in data.as_chunks_mut::<4>().0.iter_mut() {
         let native = if little {
@@ -1215,3 +1228,23 @@ mod tests {
 
 #[cfg(test)]
 mod bench_capture;
+
+#[cfg(test)]
+mod swizzle_tests {
+    use super::{Channels, decode_32bpp_in_place};
+
+    #[test]
+    fn xrgb_fast_path_matches_the_channel_decoder() {
+        let masks = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff];
+        // 33 whole pixels and a three byte tail that must stay untouched.
+        let source: Vec<u8> = (0..135u32).map(|i| (i * 97 + 13) as u8).collect();
+        let mut actual = source.clone();
+        decode_32bpp_in_place(&mut actual[..], masks, true);
+        let channels = Channels::new(masks);
+        let mut expected = source;
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            *pixel = channels.pixel(u32::from_le_bytes(*pixel));
+        }
+        assert_eq!(actual, expected);
+    }
+}
