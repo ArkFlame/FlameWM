@@ -435,6 +435,9 @@ impl SessionLockHandler for State {
         // A lock may have replaced the pointer; show the themed one again afterwards.
         self.cursor_status = CursorImageStatus::default_named();
         self.sync_host_cursor();
+        // Unlocking is user activity, also when no key did it (logind unlock): the idle dim ends
+        // and the idle clock restarts, so the desktop returns at the user's own brightness.
+        self.note_input_activity();
         crate::idle_notify::reschedule_idle_timer(self);
     }
 

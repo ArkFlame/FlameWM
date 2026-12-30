@@ -285,14 +285,22 @@ impl State {
     }
 
     /// Dims or restores the outputs for the idle timer. Repaints only on a change.
+    #[track_caller]
     pub(crate) fn set_idle_dim(&mut self, dimmed: bool) {
         if self.output_brightness.set_idle_dim(dimmed) {
+            // The caller names who dimmed or undimmed: input, inhibitor or settings.
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: idle dim {} by {}",
+                if dimmed { "on" } else { "off" },
+                std::panic::Location::caller(),
+            );
             self.output_brightness_changed();
         }
     }
 
     /// Input ends the idle dim. The idle timer was armed for the dim deadline of the idle period that
     /// just ended, so it is re-armed here; the next dim then comes on its own schedule.
+    #[track_caller]
     pub(crate) fn restore_idle_dim(&mut self) {
         if !self.output_brightness.idle_dimmed() {
             return;
