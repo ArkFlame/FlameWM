@@ -858,6 +858,32 @@ pub(super) fn dock_readback_state(now: Instant) -> Option<ReadbackState> {
     })
 }
 
+/// Scoped repaint for the capture of the site at `rect` (layout space): the outputs the rect does not
+/// reach keep their pixels. A scene paint of any output runs the dock refresh for every site, so a
+/// readback or a waiting site is still served. A rect on no output asks for the whole desktop.
+fn paint_dock_site(state: &State, rect: RectKey) {
+    let (x, y, w, h) = rect;
+    let shown = state.layout_outputs.iter().any(|name| {
+        let output = state.output_rect_on(name);
+        x < output.x + output.w && output.x < x + w && y < output.y + output.h && output.y < y + h
+    });
+    if shown {
+        state.request_paint_in(rect);
+    } else {
+        state.request_paint();
+    }
+}
+
+/// Asks for the frame that maps the queued dock readback, scoped to its site.
+pub(super) fn paint_dock_readback(state: &State) {
+    let rect =
+        DOCK_PENDING.with_borrow(|slot| slot.as_ref().map(|pending| pending.capture.key.rect));
+    match rect {
+        Some(rect) => paint_dock_site(state, rect),
+        None => state.request_paint(),
+    }
+}
+
 /// Whether a dock capture may be taken and shown right now: the gate the refresh applies.
 fn dock_capture_permitted(state: &State) -> bool {
     !dock_backdrop_blocked(state.session_locked, glass_flat())
@@ -1049,6 +1075,7 @@ fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(
 /// blur still running, or the desktop's own result, needs none from here.
 pub(super) fn finish_pending_dock(state: &mut State) {
     let mut settled = false;
+    let mut landed = None;
     let received = DOCK_PENDING.with_borrow_mut(|slot| {
         let received = match slot.as_ref() {
             Some(DockPending {
@@ -1073,10 +1100,13 @@ pub(super) fn finish_pending_dock(state: &mut State) {
     if let Some((capture, pixels)) = received
         && dock_capture_permitted(state)
     {
+        landed = Some(capture.key.rect);
         install_dock(state, capture, pixels);
     }
-    if settled {
-        state.request_paint();
+    match landed {
+        Some(rect) => paint_dock_site(state, rect),
+        None if settled => state.request_paint(),
+        None => {}
     }
 }
 

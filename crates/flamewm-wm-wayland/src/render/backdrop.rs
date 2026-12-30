@@ -1486,7 +1486,7 @@ pub(super) fn schedule_fence_poll(state: &State) {
             }
             FENCE_POLL_ARMED.set(false);
             if dock_actionable {
-                state.request_paint();
+                super::dock_backdrop::paint_dock_readback(state);
             }
             for output in &mappable {
                 paint_output(state, output);
