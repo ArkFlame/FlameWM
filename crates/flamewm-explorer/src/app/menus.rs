@@ -49,6 +49,7 @@ impl ExplorerApp {
         prefs::Prefs {
             show_hidden: self.model.hidden,
             show_type: self.show_type,
+            view_mode: self.view_mode,
             col_modified: self.widths.modified as u32,
             col_size: self.widths.size as u32,
             col_kind: self.widths.kind as u32,
@@ -77,6 +78,13 @@ impl ExplorerApp {
     pub(crate) fn toggle_show_type(&mut self) {
         self.show_type = !self.show_type;
         self.save_prefs();
+    }
+
+    pub(crate) fn set_view_mode(&mut self, mode: prefs::ViewMode) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.save_prefs();
+        }
     }
 
     pub(crate) fn request_open_with(&mut self, path: PathBuf) {

@@ -994,6 +994,9 @@ impl ExplorerApp {
             "explorer.sort.size" => self.sort_by(Column::Size),
             "explorer.sort.modified" => self.sort_by(Column::Modified),
             "explorer.sort.kind" => self.sort_by(Column::Type),
+            "explorer.view.icons" => self.set_view_mode(prefs::ViewMode::Icons),
+            "explorer.view.compact" => self.set_view_mode(prefs::ViewMode::Compact),
+            "explorer.view.details" => self.set_view_mode(prefs::ViewMode::Details),
             "explorer.menu" => {
                 // The overflow button toggles: a second click on it closes the menu.
                 if self.context.is_some() && self.menu_overflow {

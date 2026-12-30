@@ -115,6 +115,7 @@ impl ExplorerApp {
             rubber_flush_scheduled: false,
             widths: Widths::default(),
             show_type: false,
+            view_mode: prefs::ViewMode::default(),
             col_drag: None,
             scroll_drag: None,
             column_sort: ColumnSort::default(),

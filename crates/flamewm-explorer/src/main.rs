@@ -996,6 +996,7 @@ struct ExplorerApp {
     /// Header columns: fixed widths for Modified, Size and Type, and whether the Type column is shown.
     widths: Widths,
     show_type: bool,
+    view_mode: prefs::ViewMode,
     col_drag: Option<(Divider, f32)>,
     /// Scrollbar thumb drag: pointer y and the origin at press time.
     scroll_drag: Option<(f32, usize)>,
@@ -1378,6 +1379,7 @@ fn run() -> Result<(), String> {
         let mut app = app.borrow_mut();
         app.model.hidden = saved.show_hidden;
         app.show_type = saved.show_type;
+        app.view_mode = saved.view_mode;
         app.column_sort = saved.sort;
         app.saved_prefs = saved;
         app.widths = Widths {

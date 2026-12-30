@@ -12,6 +12,7 @@ button:active { background:var(--pressed-fill); }
 /* Flow chrome: fixed heights so the list geometry in main.rs matches exactly. */
 .toolbar { width:100%; height:45px; flex-grow:0; padding:0 10px; display:flex; flex-direction:row; align-items:center; gap:6px; }
 .tool { height:30px; min-width:30px; padding:0 7px; border-radius:6px; }
+.view-tool { min-width:48px; }
 .tool:hover { background:var(--hover-fill); }
 .tool-ico { width:16px; height:16px; flex-grow:0; }
 .tool-sep { width:1px; height:20px; flex-grow:0; background:var(--line); margin:0 4px; }

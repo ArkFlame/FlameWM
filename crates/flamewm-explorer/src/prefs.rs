@@ -9,12 +9,40 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::view::{Column, ColumnSort};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Icons,
+    Compact,
+    Details,
+}
+
+impl ViewMode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Icons => "icons",
+            Self::Compact => "compact",
+            Self::Details => "details",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "icons" => Some(Self::Icons),
+            "compact" => Some(Self::Compact),
+            "details" => Some(Self::Details),
+            _ => None,
+        }
+    }
+}
+
 /// Explorer view preferences. Column widths are pixels; the Name column takes the remaining width.
 /// `sort` is the listing order the user last chose, restored by the next Explorer window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
     pub show_hidden: bool,
     pub show_type: bool,
+    pub view_mode: ViewMode,
     pub col_modified: u32,
     pub col_size: u32,
     pub col_kind: u32,
@@ -26,6 +54,7 @@ impl Default for Prefs {
         Self {
             show_hidden: false,
             show_type: false,
+            view_mode: ViewMode::Icons,
             col_modified: 120,
             col_size: 100,
             col_kind: 130,
@@ -75,6 +104,11 @@ pub fn parse(text: &str) -> Prefs {
             match key.trim() {
                 "show_hidden" => prefs.show_hidden = value == "true",
                 "show_type" => prefs.show_type = value == "true",
+                "view_mode" => {
+                    if let Some(mode) = ViewMode::parse(value) {
+                        prefs.view_mode = mode;
+                    }
+                }
                 "col_modified" => prefs.col_modified = value.parse().unwrap_or(prefs.col_modified),
                 "col_size" => prefs.col_size = value.parse().unwrap_or(prefs.col_size),
                 "col_kind" => prefs.col_kind = value.parse().unwrap_or(prefs.col_kind),
@@ -95,11 +129,12 @@ pub fn parse(text: &str) -> Prefs {
 pub fn render(prefs: &Prefs) -> String {
     format!(
         concat!(
-            "show_hidden = {}\nshow_type = {}\ncol_modified = {}\ncol_size = {}\ncol_kind = {}\n",
+            "show_hidden = {}\nshow_type = {}\nview_mode = {}\ncol_modified = {}\ncol_size = {}\ncol_kind = {}\n",
             "sort_column = {}\nsort_descending = {}\n"
         ),
         prefs.show_hidden,
         prefs.show_type,
+        prefs.view_mode.key(),
         prefs.col_modified,
         prefs.col_size,
         prefs.col_kind,
@@ -212,6 +247,7 @@ fn merge_changed(stored: &Prefs, mine: &Prefs, base: &Prefs) -> Prefs {
     Prefs {
         show_hidden: take(stored.show_hidden, mine.show_hidden, base.show_hidden),
         show_type: take(stored.show_type, mine.show_type, base.show_type),
+        view_mode: take(stored.view_mode, mine.view_mode, base.view_mode),
         col_modified: take(stored.col_modified, mine.col_modified, base.col_modified),
         col_size: take(stored.col_size, mine.col_size, base.col_size),
         col_kind: take(stored.col_kind, mine.col_kind, base.col_kind),
@@ -253,6 +289,7 @@ mod tests {
         let custom = Prefs {
             show_hidden: true,
             show_type: true,
+            view_mode: ViewMode::Details,
             col_modified: 150,
             col_size: 90,
             col_kind: 111,
@@ -312,6 +349,31 @@ mod tests {
         let parsed = parse("col_size = wide\nshow_type = true");
         assert_eq!(parsed.col_size, Prefs::default().col_size);
         assert!(parsed.show_type);
+        assert_eq!(parse("view_mode = invalid").view_mode, ViewMode::Icons);
+    }
+
+    #[test]
+    fn view_mode_round_trips_and_merges_between_windows() {
+        for mode in [ViewMode::Icons, ViewMode::Compact, ViewMode::Details] {
+            let prefs = Prefs {
+                view_mode: mode,
+                ..Prefs::default()
+            };
+            assert_eq!(parse(&render(&prefs)), prefs);
+        }
+
+        let stored = Prefs {
+            view_mode: ViewMode::Details,
+            ..Prefs::default()
+        };
+        let mine = Prefs {
+            show_hidden: true,
+            ..Prefs::default()
+        };
+        assert_eq!(
+            merge_changed(&stored, &mine, &Prefs::default()).view_mode,
+            ViewMode::Details
+        );
     }
 
     #[test]
