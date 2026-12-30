@@ -1,6 +1,7 @@
 use super::*;
 
 use flamewm_api::child_wait;
+use flamewm_api::paths::{find_in_path_from, is_executable_file};
 use flamewm_session_core::diagnostics::{BlastRadius, FailureCode, FailureRecord};
 use flamewm_session_core::{LOCK_REFUSED_DETAIL, LOCK_REFUSED_SUMMARY, lock_exit_refused};
 use x11rb::connection::Connection;
@@ -25,22 +26,11 @@ pub(super) fn resolve_lock_program(
     exe_dir: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> LockProgram {
-    let on_path = path_var
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| dir.join(LOCK_SCREEN_BINARY));
     exe_dir
         .map(|dir| dir.join(LOCK_SCREEN_BINARY))
-        .into_iter()
-        .chain(on_path)
-        .find(|candidate| is_executable_file(candidate))
+        .filter(|candidate| is_executable_file(candidate))
+        .or_else(|| path_var.and_then(|paths| find_in_path_from(LOCK_SCREEN_BINARY, paths)))
         .map_or(LockProgram::Loginctl, LockProgram::Screen)
-}
-
-/// A regular file with an execute bit set: what `execvp` needs from a `PATH` entry.
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Delay before a crashed lock screen is respawned.
@@ -774,9 +764,9 @@ fn lock_action_available_with(program: &LockProgram, path_var: Option<&OsStr>) -
         LockProgram::Screen(_) => true,
         // `Command::new("loginctl")` resolves through `PATH` and needs an executable there,
         // so the probe does the same.
-        LockProgram::Loginctl => path_var.is_some_and(|path| {
-            std::env::split_paths(path).any(|dir| is_executable_file(&dir.join("loginctl")))
-        }),
+        LockProgram::Loginctl => {
+            path_var.is_some_and(|path| find_in_path_from("loginctl", path).is_some())
+        }
     }
 }
 

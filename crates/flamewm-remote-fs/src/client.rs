@@ -1248,8 +1248,8 @@ fn fingerprint_from_cancelled(
 }
 
 fn known_hosts_path() -> Result<PathBuf, Error> {
-    let home = std::env::var_os("HOME").ok_or_else(|| Error::Io("HOME is not set".into()))?;
-    Ok(PathBuf::from(home).join(".ssh").join("known_hosts"))
+    let home = flamewm_api::paths::home_dir().ok_or_else(|| Error::Io("HOME is not set".into()))?;
+    Ok(home.join(".ssh").join("known_hosts"))
 }
 
 /// The `known_hosts` entry to append for `prompt`. It must be exactly one line of

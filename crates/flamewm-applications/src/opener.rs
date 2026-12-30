@@ -23,10 +23,7 @@ pub fn preferred_file_opener(
 
 /// True when `name` is an executable regular file on `PATH`.
 fn path_has_executable(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| flamewm_api::paths::is_executable_file(&dir.join(name)))
+    flamewm_api::paths::find_in_path(name).is_some()
 }
 
 /// The opener is chosen from `PATH` once per session: the binaries do not appear mid-session,

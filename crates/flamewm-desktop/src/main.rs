@@ -189,7 +189,7 @@ pub fn main() -> Result<(), String> {
     flamewm_ui_x11::return_large_frees_to_system();
     flamewm_profiler::init_process("flamewm-desktop");
     flamewm_debug::init_process("desktop");
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = flamewm_api::paths::home_dir().ok_or("HOME is not set")?;
     // Repairs owner-blocked folders the user owns and names the entries another account owns (a root-run
     // first launch), so the log says what to fix instead of the session failing silently later.
     let tree = flamewm_api::user_dirs::check_user_trees(

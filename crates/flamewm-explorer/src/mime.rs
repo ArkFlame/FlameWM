@@ -684,30 +684,15 @@ fn exec_program(exec: &str) -> Option<String> {
     tokens.find(|token| !token.contains('=') && !token.starts_with('-'))
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
 /// Whether `program` resolves to a runnable file: absolute/relative paths
 /// directly, bare names through `PATH`. A desktop entry catalogued without a
 /// usable `TryExec` otherwise shows up here and only fails when launched.
 fn program_available(program: &str, path_cache: &mut HashMap<String, bool>) -> bool {
     *path_cache.entry(program.to_owned()).or_insert_with(|| {
         if program.contains('/') {
-            is_executable_file(Path::new(program))
+            flamewm_api::paths::is_executable_file(Path::new(program))
         } else {
-            std::env::var_os("PATH").is_some_and(|path| {
-                std::env::split_paths(&path).any(|dir| {
-                    let candidate = if dir.as_os_str().is_empty() {
-                        PathBuf::from(program)
-                    } else {
-                        dir.join(program)
-                    };
-                    is_executable_file(&candidate)
-                })
-            })
+            flamewm_api::paths::find_in_path(program).is_some()
         }
     })
 }

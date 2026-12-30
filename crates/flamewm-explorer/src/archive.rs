@@ -10,10 +10,7 @@ use crate::jobs::CancellationToken;
 /// Finds an executable named `ark` in a PATH-style list. Relative PATH entries are ignored.
 #[must_use]
 pub fn find_ark_in(path_var: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("ark"))
-        .find(|candidate| flamewm_api::paths::is_executable_file(candidate))
+    flamewm_api::paths::find_in_path_from("ark", path_var)
 }
 
 #[must_use]

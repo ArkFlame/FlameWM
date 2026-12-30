@@ -838,6 +838,7 @@ dependencies = [
 name = "flamewm-conversion-core"
 version = "0.2.104"
 dependencies = [
+ "flamewm-api",
  "flamewm-desktop-core",
  "rustix 1.1.6",
 ]
@@ -914,6 +915,7 @@ dependencies = [
 name = "flamewm-dm-sessions"
 version = "0.0.0"
 dependencies = [
+ "flamewm-api",
  "flamewm-session-core",
 ]
 

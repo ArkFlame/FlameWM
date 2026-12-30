@@ -38,13 +38,10 @@ fn role(program: &str) -> Option<&'static str> {
 }
 
 fn runnable(program: &str) -> bool {
-    let executable = flamewm_api::paths::is_executable_file;
     if program.contains('/') {
-        return executable(Path::new(program));
+        return flamewm_api::paths::is_executable_file(Path::new(program));
     }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir: PathBuf| executable(&dir.join(program)))
-    })
+    flamewm_api::paths::find_in_path(program).is_some()
 }
 
 fn wait_fd(fd: &OwnedFd, timeout: Duration) -> Result<bool, String> {

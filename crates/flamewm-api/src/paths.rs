@@ -17,20 +17,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// Find a file with this name in the current process's `PATH`.
+/// Find an executable file with this name in the current process's `PATH`.
 #[must_use]
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
-    let paths = env::var_os("PATH")?;
-    find_in_path_from(name, &paths)
+    find_in_path_from(name, &env::var_os("PATH")?)
 }
 
-/// Relative `PATH` entries, including the empty entry POSIX reads as the working directory, are
-/// skipped: a desktop session must not run a program a stray cwd or relative entry provides.
-fn find_in_path_from(name: &str, paths: &OsStr) -> Option<PathBuf> {
+/// [`find_in_path`] over a caller-supplied `PATH` value.
+///
+/// A match must pass [`is_executable_file`]. Relative entries, including the empty entry POSIX
+/// reads as the working directory, are skipped: a desktop session must not run a program a stray
+/// cwd or relative entry provides.
+#[must_use]
+pub fn find_in_path_from(name: &str, paths: &OsStr) -> Option<PathBuf> {
     env::split_paths(paths)
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
-        .find(|path| path.is_file())
+        .find(|path| is_executable_file(path))
 }
 
 /// Whether `path` resolves to a regular file with at least one execute permission bit set.
@@ -259,11 +262,25 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let expected = directory.join("test-command");
         std::fs::write(&expected, "").unwrap();
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&expected, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
 
+        set_mode(0o644);
         assert_eq!(
             find_in_path_from("test-command", directory.as_os_str()),
-            Some(expected)
+            None
         );
+        set_mode(0o755);
+        // A relative entry ahead of the absolute one is skipped, not fatal.
+        let mut paths = OsString::from("relative::");
+        paths.push(&directory);
+        assert_eq!(
+            find_in_path_from("test-command", &paths),
+            Some(expected.clone())
+        );
+        assert_eq!(find_in_path_from("", &paths), None);
         // Relative entries, including the empty entry POSIX reads as the working directory, are never
         // searched. Cargo runs tests from the crate root, which holds `Cargo.toml`.
         assert_eq!(find_in_path_from("Cargo.toml", OsStr::new(".")), None);

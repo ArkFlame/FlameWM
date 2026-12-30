@@ -5,7 +5,6 @@
 //! Absence is never a panic or a hang. A missing program is a logged degradation with a named
 //! user-visible effect; `Blocking` is reserved for a program without which the session cannot run.
 
-use flamewm_api::paths::is_executable_file;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -131,13 +130,7 @@ pub fn find(name: &str) -> Option<&'static Dependency> {
 /// process environment.
 #[must_use]
 pub fn which_in(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    if name.is_empty() {
-        return None;
-    }
-    let path_var = path_var?;
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable_file(candidate))
+    flamewm_api::paths::find_in_path_from(name, path_var?)
 }
 
 /// Process-wide availability cache keyed by program name. A program is probed once per process;

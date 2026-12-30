@@ -830,15 +830,10 @@ pub fn lock_launch_plan(
 #[must_use]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn program_is_launchable(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let is_exec = |path: &std::path::Path| {
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
     if program.contains('/') {
-        return is_exec(std::path::Path::new(program));
+        return flamewm_api::paths::is_executable_file(std::path::Path::new(program));
     }
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(program))))
+    flamewm_api::paths::find_in_path(program).is_some()
 }
 
 /// The `flamewm-lock` binary beside the running compositor, if it exists. Pass the result as

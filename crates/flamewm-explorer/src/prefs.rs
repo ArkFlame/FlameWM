@@ -85,12 +85,8 @@ pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FLAMEWM_CONFIG_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"),
-            PathBuf::from,
-        );
+    let base = flamewm_api::paths::xdg_dir("XDG_CONFIG_HOME", ".config")
+        .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("flamewm")
 }
 

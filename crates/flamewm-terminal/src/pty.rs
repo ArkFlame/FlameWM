@@ -199,9 +199,7 @@ fn usable_shell(value: &str) -> bool {
     }
     if !value.contains('/') {
         // A bare name is resolved through PATH by the spawn; check it would be found.
-        return std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(value)))
-        });
+        return flamewm_api::paths::find_in_path(value).is_some();
     }
     is_executable_file(std::path::Path::new(value))
 }

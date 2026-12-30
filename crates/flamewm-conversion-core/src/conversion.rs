@@ -3,7 +3,6 @@
 //! File creation is atomic in the source directory and NEVER overwrites files.
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -112,18 +111,9 @@ fn available_program(program: &str) -> Option<PathBuf> {
     }
     // Resolve outside the lock: the PATH sweep stats every directory on the UI thread,
     // so holding the cache mutex across it would block every other provider query.
-    let found = path_env.as_deref().and_then(|paths| {
-        std::env::split_paths(paths)
-            // A relative PATH entry (an empty one counts) resolves against the working directory,
-            // where an untrusted file of the same name may sit. Only absolute entries are searched.
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(program))
-            .find(|candidate| {
-                candidate.metadata().is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })
-    });
+    let found = path_env
+        .as_deref()
+        .and_then(|paths| flamewm_api::paths::find_in_path_from(program, paths));
     program_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

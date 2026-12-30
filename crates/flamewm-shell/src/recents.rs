@@ -190,13 +190,6 @@ fn unescape_id(line: &str) -> String {
 /// Resolve the shell recents path from XDG state storage or the home-directory fallback.
 #[must_use]
 pub fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".local/state"))
-        })?;
+    let base = flamewm_api::paths::xdg_dir("XDG_STATE_HOME", ".local/state")?;
     Some(base.join("flamewm/launcher-recents"))
 }

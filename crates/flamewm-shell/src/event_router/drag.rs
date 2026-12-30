@@ -28,9 +28,7 @@ impl StartAppDrag {
 }
 
 pub(super) fn create_app_shortcut(app_id: &flamewm_api::DesktopAppId) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set".to_owned())?;
+    let home = flamewm_api::paths::home_dir().ok_or_else(|| "HOME is not set".to_owned())?;
     let user_dirs = fs::read_to_string(home.join(".config/user-dirs.dirs")).ok();
     let desktop =
         flamewm_desktop_core::model::DesktopDirResolver::resolve(&home, user_dirs.as_deref());

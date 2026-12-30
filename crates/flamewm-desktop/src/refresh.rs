@@ -475,10 +475,8 @@ pub(crate) fn selected_deletable_paths(state: &DesktopState) -> Vec<PathBuf> {
 }
 
 pub(crate) fn state_path(name: &str) -> Result<PathBuf, String> {
-    let base = match env::var_os("XDG_STATE_HOME") {
-        Some(state) => PathBuf::from(state),
-        None => PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?).join(".local/state"),
-    };
+    let base =
+        flamewm_api::paths::xdg_dir("XDG_STATE_HOME", ".local/state").ok_or("HOME is not set")?;
     Ok(base.join(name))
 }
 

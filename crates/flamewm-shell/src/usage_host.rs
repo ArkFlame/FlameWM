@@ -4,7 +4,6 @@
 //! never stored on this type or rendered.
 
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -340,7 +339,7 @@ pub fn spawn_usage_fetch(
                     .unwrap_or_default()
             });
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = flamewm_api::paths::home_dir().unwrap_or_default();
         let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
         let codex_home = std::env::var("CODEX_HOME").ok();
         let now = chrono::Utc::now().timestamp();
@@ -404,7 +403,7 @@ pub fn probe_widget_visible(providers: &[UsageProvider], cancellation: &UsageCan
                 })
         });
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = flamewm_api::paths::home_dir().unwrap_or_default();
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let states: Vec<CredentialState> = providers

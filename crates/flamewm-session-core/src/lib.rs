@@ -631,7 +631,7 @@ fn gnome_keyring_installed_at(cache: &Mutex<SessionProbeCache>, now: Instant) ->
     // Fail-open: a vanished/unreadable PATH component is simply not found,
     // exactly as the uncached scan behaved.
     let value = key.as_ref().is_some_and(|path| {
-        std::env::split_paths(path).any(|dir| dir.join("gnome-keyring-daemon").is_file())
+        flamewm_api::paths::find_in_path_from("gnome-keyring-daemon", path).is_some()
     });
     note_probe(&mut lock_or_recover(cache).gnome_keyring, key, value, now);
     value

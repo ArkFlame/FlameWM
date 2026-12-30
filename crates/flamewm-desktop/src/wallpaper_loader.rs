@@ -1337,10 +1337,7 @@ mod tests {
         };
         assert_eq!((image.width, image.height), (4, 2));
 
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        let base = flamewm_api::paths::xdg_dir("XDG_CACHE_HOME", ".cache")
             .expect("cache dir")
             .join("flamewm")
             .join("decoded");

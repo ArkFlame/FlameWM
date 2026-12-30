@@ -674,18 +674,9 @@ fn try_exec_available(program: &str) -> bool {
         return false;
     }
     if program.contains('/') {
-        return is_executable(Path::new(program));
+        return flamewm_api::paths::is_executable_file(Path::new(program));
     }
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .any(|dir| is_executable(&dir.join(program)))
-    })
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    flamewm_api::paths::find_in_path(program).is_some()
 }
 
 fn desktop_mimes(text: &str) -> Vec<String> {

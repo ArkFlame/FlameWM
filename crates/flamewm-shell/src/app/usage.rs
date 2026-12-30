@@ -141,7 +141,7 @@ fn probe_key(
 /// fixture file), each stat taken here, and the Command Code env presence.
 #[must_use]
 fn current_probe_key(providers: &[UsageProvider], cancellation: &UsageCancellation) -> ProbeKey {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = flamewm_api::paths::home_dir().unwrap_or_default();
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let files = std::env::var_os("FLAMEWM_USAGE_FIXTURE").map_or_else(
