@@ -576,7 +576,7 @@ fn restack_partition(stack: &[(Window, Option<StackLayer>)]) -> Vec<LayerMove> {
         return Vec::new();
     };
     let anchor = stack[at].0;
-    let (unders, tops): (Vec<_>, Vec<_>) = stack[at + 1..]
+    let (unders, tops): (Vec<&(Window, Option<StackLayer>)>, Vec<&(Window, Option<StackLayer>)>) = stack[at + 1..]
         .iter()
         .chain(&stack[at..at + 1])
         .filter(|e| e.1.is_some())
