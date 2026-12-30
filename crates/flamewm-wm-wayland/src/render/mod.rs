@@ -18,8 +18,9 @@ use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
+use smithay::backend::renderer::gles::{GlesMapping, GlesTexProgram, GlesTexture};
 use smithay::backend::renderer::glow::GlowRenderer;
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::backend::winit::WinitGraphicsBackend;
@@ -61,10 +62,13 @@ pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
 }
 
 mod overview_paint;
+mod screencopy_readback;
 mod shadow;
 mod switcher_thumbs;
 mod titlebar;
 mod transition_overlay;
+pub use screencopy_readback::collect_screencopy;
+pub(crate) use screencopy_readback::{fail_screencopy_in_flight, screencopy_in_flight};
 pub use switcher_thumbs::serve_switcher_thumbs;
 pub(crate) use titlebar::{premultiplied_argb_bytes, put};
 
@@ -2449,6 +2453,7 @@ fn render_into(
     scene_dirty: bool,
 ) -> Result<(), Box<dyn Error>> {
     let size = backend.window_size();
+    collect_screencopy(state, backend.renderer());
     // One bump per observed scene change; a cursor-only frame leaves the generation untouched.
     if scene_dirty {
         bump_scene_generation();
@@ -2909,6 +2914,7 @@ fn store_offscreen_entry(entries: &mut Vec<OffscreenEntry>, entry: OffscreenEntr
 pub(crate) fn drop_offscreen_cache() {
     let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().clear());
     switcher_thumbs::drop_in_flight();
+    screencopy_readback::fail_screencopy_in_flight();
 }
 
 /// Renders `elements` into an offscreen texture and hands its readback to `read` as RGBA rows
@@ -2922,6 +2928,59 @@ pub fn with_offscreen_pixels<R, E: RenderElement<GlowRenderer>>(
     size: Size<i32, Physical>,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<dyn Error>> {
+    let mut entry = draw_offscreen(renderer, output, elements, size)?;
+    // The mapping borrows the GPU readback buffer and is dropped at the end of this block, before
+    // the texture goes back into the slot. `read` gets the mapped slice directly: no copy.
+    let out = {
+        let target = renderer.bind(&mut entry.texture)?;
+        let mapping = renderer.copy_framebuffer(
+            &target,
+            Rectangle::from_size(Size::from((size.w, size.h))),
+            Fourcc::Abgr8888,
+        )?;
+        let pixels: &[u8] = renderer.map_texture(&mapping)?;
+        read(pixels)
+    };
+    keep_offscreen(entry);
+    Ok(out)
+}
+
+/// Draws `elements` offscreen and queues the readback without waiting. The returned fence signals
+/// once the copy has landed; mapping before that would block the event loop. The texture can be
+/// reused at once: the GPU orders later draws after the queued copy.
+fn issue_readback<E: RenderElement<GlowRenderer>>(
+    renderer: &mut GlowRenderer,
+    output: &smithay::output::Output,
+    elements: &[E],
+    size: Size<i32, Physical>,
+) -> Result<(GlesMapping, SyncPoint), Box<dyn Error>> {
+    use smithay::backend::renderer::{Frame as _, Renderer as _};
+    let mut entry = draw_offscreen(renderer, output, elements, size)?;
+    let queued = {
+        let mut target = renderer.bind(&mut entry.texture)?;
+        let mapping = renderer.copy_framebuffer(
+            &target,
+            Rectangle::from_size(Size::from((size.w, size.h))),
+            Fourcc::Abgr8888,
+        )?;
+        // The fence goes last (no draw calls), so it signals only after the copy above.
+        let sync = renderer
+            .render(&mut target, size, Transform::Normal)?
+            .finish()?;
+        (mapping, sync)
+    };
+    keep_offscreen(entry);
+    Ok(queued)
+}
+
+/// Draws `elements` into a cached offscreen target. The caller reads it and hands it back to
+/// [`keep_offscreen`]; an entry dropped on an error is allocated again by the next call.
+fn draw_offscreen<E: RenderElement<GlowRenderer>>(
+    renderer: &mut GlowRenderer,
+    output: &smithay::output::Output,
+    elements: &[E],
+    size: Size<i32, Physical>,
+) -> Result<OffscreenEntry, Box<dyn Error>> {
     // The texture and tracker survive between calls (screencopy runs every frame while a client
     // waits). Each cache entry is keyed by the texture target and by the output's scale and
     // transform, so a rebuilt renderer or a changed output never reuses them. Rendering is at age 0:
@@ -2954,31 +3013,17 @@ pub fn with_offscreen_pixels<R, E: RenderElement<GlowRenderer>>(
         crate::colour_pass::clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
-    // The mapping borrows the GPU readback buffer and is dropped at the end of this block, before
-    // the texture goes back into the slot. `read` gets the mapped slice directly: no copy.
-    let out = {
-        let target = renderer.bind(&mut texture)?;
-        let mapping = renderer.copy_framebuffer(
-            &target,
-            Rectangle::from_size(buffer_size),
-            Fourcc::Abgr8888,
-        )?;
-        let pixels: &[u8] = renderer.map_texture(&mapping)?;
-        read(pixels)
-    };
+    Ok(OffscreenEntry {
+        key,
+        tracker_key,
+        texture,
+        tracker,
+    })
+}
+
+fn keep_offscreen(entry: OffscreenEntry) {
     // A slot that cannot be reached drops the texture, so the next call allocates.
-    let _ = OFFSCREEN.try_with(|slot| {
-        store_offscreen_entry(
-            &mut slot.borrow_mut(),
-            OffscreenEntry {
-                key,
-                tracker_key,
-                texture,
-                tracker,
-            },
-        );
-    });
-    Ok(out)
+    let _ = OFFSCREEN.try_with(|slot| store_offscreen_entry(&mut slot.borrow_mut(), entry));
 }
 
 pub fn dump_offscreen<E: RenderElement<GlowRenderer>>(
@@ -3093,29 +3138,35 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
             continue;
         }
         let draw = readback_elements(elements, cursor_len, overlay_cursor);
-        let copies = group.len();
-        // The copies move into the closure only when the readback reaches it. A readback that
-        // fails earlier leaves them in `waiting`, so they can still be failed below.
-        let mut waiting = Some(group);
-        let readback = with_offscreen_pixels(renderer, output, draw, size, |rgba| {
-            if let Some(group) = waiting.take() {
-                if screencopy_diag() {
-                    let (r, g, b, lit) = readback_summary(rgba);
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-screencopy-diag: output={} size={width}x{height} copies={copies} \
-                         overlay_cursor={overlay_cursor} cursor_prefix={cursor_len} \
-                         elements={} drawn={} mean_rgb={r},{g},{b} lit={lit:.4}",
-                        output.name(),
-                        elements.len(),
-                        draw.len(),
-                    );
-                }
-                crate::screencopy::serve(group, width, height, rgba);
-            }
+        let diag = screencopy_diag().then(|| {
+            format!(
+                "flamewm-screencopy-diag: output={} size={width}x{height} copies={} \
+                 overlay_cursor={overlay_cursor} cursor_prefix={cursor_len} elements={} drawn={}",
+                output.name(),
+                group.len(),
+                elements.len(),
+                draw.len(),
+            )
         });
-        if let Err(error) = readback {
-            flamewm_api::diag_eprintln!("flamewm-wayland: screencopy readback failed: {error}");
-            if let Some(group) = waiting.take() {
+        let stamp = crate::screencopy::timestamp();
+        match issue_readback(renderer, output, draw, size) {
+            Ok((mapping, sync)) => screencopy_readback::push_in_flight(
+                state,
+                screencopy_readback::InFlight {
+                    copies: group,
+                    mapping,
+                    sync,
+                    issued: Instant::now(),
+                    stamp,
+                    output: output.name(),
+                    announced: state.screencopy_capture_size(&output.name()),
+                    width,
+                    height,
+                    diag,
+                },
+            ),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: screencopy readback failed: {error}");
                 crate::screencopy::fail(group);
             }
         }
