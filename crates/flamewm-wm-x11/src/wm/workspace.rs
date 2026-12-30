@@ -42,6 +42,9 @@ impl<C: Connection> Wm<'_, C> {
         workspace_counters().switch_total.increment();
         let visibility = self.apply_workspace_visibility(target);
         let _ = self.conn.ungrab_server();
+        // Overlays live on the renderer's connection: flush the ungrab before touching it.
+        let settled = self.conn.flush().map_err(ReplyError::from);
+        let settled = settled.and_then(|()| self.settle_hidden_overlays());
         // The switch already changed `current_workspace`: a failed visibility pass must still
         // publish the new desktop and reconcile focus below, and report its error last.
         let visibility_changed = visibility.as_ref().copied().unwrap_or(true);
@@ -81,6 +84,7 @@ impl<C: Connection> Wm<'_, C> {
             workspace_counters().shell_publish.increment();
         }
         visibility.map(|_| ())?;
+        settled?;
         focus
     }
 
@@ -199,6 +203,7 @@ impl<C: Connection> Wm<'_, C> {
         self.conn.flush()?;
         ungrab?;
         result?;
+        self.settle_hidden_overlays()?;
         if repaint {
             self.paint_chrome(client)?;
         }
@@ -386,7 +391,8 @@ impl<C: Connection> Wm<'_, C> {
                 self.move_one_to_workspace(transient, target)?;
             }
         }
-        self.move_one_to_workspace(client, target)
+        self.move_one_to_workspace(client, target)?;
+        self.settle_hidden_overlays()
     }
 
     fn move_one_to_workspace(&mut self, client: Window, target: usize) -> Result<(), ReplyError> {

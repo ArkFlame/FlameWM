@@ -69,6 +69,18 @@ pub(super) fn workspace_switch_touches_windows(
     visibility_changed || focus_changed
 }
 
+/// Overlay owners whose window is not on the new desktop, each once, in ascending order. Their
+/// override-redirect snapshots would otherwise stay painted over it.
+pub(super) fn stale_overlay_clients(
+    held: impl Iterator<Item = u32>,
+    visible: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let mut stale: Vec<u32> = held.filter(|&client| !visible(client)).collect();
+    stale.sort_unstable();
+    stale.dedup();
+    stale
+}
+
 #[cfg(test)]
 mod frame_mapped_delta_tests {
     use super::frame_visibility_delta;
@@ -89,5 +101,21 @@ mod frame_mapped_delta_tests {
     fn unmapped_frame_that_becomes_visible_is_mapped() {
         // A restore that lands mid-flight: the frame is unmapped, the target is visible.
         assert_eq!(frame_visibility_delta(false, true), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod stale_overlay_tests {
+    use super::stale_overlay_clients;
+
+    #[test]
+    fn only_windows_hidden_on_the_new_desktop_are_settled_once() {
+        let held = [9, 3, 5, 3].into_iter();
+        assert_eq!(stale_overlay_clients(held, |client| client == 5), [3, 9]);
+    }
+
+    #[test]
+    fn visible_owners_keep_their_overlays() {
+        assert!(stale_overlay_clients([1, 2].into_iter(), |_| true).is_empty());
     }
 }

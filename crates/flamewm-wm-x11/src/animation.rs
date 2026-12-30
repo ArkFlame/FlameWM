@@ -485,6 +485,11 @@ impl<T> Linger<T> {
             .push((client, value, now + Duration::from_millis(LINGER_MS)));
     }
 
+    /// Clients that currently have a hold.
+    pub fn clients(&self) -> impl Iterator<Item = u32> + '_ {
+        self.held.iter().map(|(client, _, _)| *client)
+    }
+
     /// Drops the hold for `client` at once (input to it, unmap, or destroy).
     pub fn remove(&mut self, client: u32) {
         self.held.retain(|(c, _, _)| *c != client);
