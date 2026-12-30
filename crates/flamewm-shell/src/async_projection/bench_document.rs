@@ -141,7 +141,7 @@ fn bench_start_open_documents() {
             let category = if step % 2 == 0 {
                 StartCategory::Development
             } else {
-                StartCategory::Network
+                StartCategory::Internet
             };
             rail(&mut rail_document, &model, category);
             flyout(&mut flyout_document, &model, category, 0);

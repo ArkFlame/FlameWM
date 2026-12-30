@@ -61,7 +61,7 @@ fn bench_wallpaper_compose() {
 #[ignore = "benchmark"]
 fn bench_wallpaper_mean() {
     for (width, height) in [(1920_u32, 1080_u32), (7680, 2160)] {
-        let raster = WallpaperRaster {
+        let raster = crate::entry::wallpaper_loader::WallpaperRaster {
             source: "bench".to_owned(),
             width,
             height,
