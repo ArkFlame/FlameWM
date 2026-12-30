@@ -190,6 +190,7 @@ mod edid;
 mod failed_scanout;
 mod flip_ts;
 mod frame_clock;
+mod fullscreen_cost;
 // Feedback ownership for one rendered submission. The alias keeps it apart from `crate::presentation_scale`.
 #[path = "presentation_scale.rs"]
 mod submission_feedback;
@@ -2271,6 +2272,8 @@ pub struct Drm {
     /// Occluded windows of the last full scene, reused by cursor-only paints: the window stack is
     /// part of the scene, so a paint that reuses the scene can reuse this answer too.
     occluded: Option<Vec<crate::model::WindowId>>,
+    /// Per-10 s compositor cost log while a fullscreen window is active.
+    fullscreen_cost: fullscreen_cost::FullscreenCost,
     /// CRTC and vblank sequence of the event being handled, read by the callback-before-wait answer
     /// so it shares the per-output prepaint memory. DRM sequences are per CRTC, so the pair is kept:
     /// one output's sequence must never be compared against another output's memory. `None` outside
@@ -3465,11 +3468,21 @@ impl Drm {
                 .surfaces
                 .iter()
                 .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0);
+        // The only scene request is a fullscreen window's own pixels, contained in its output: no
+        // other output can change, even when this paint takes the full build (mouse motion, scrub).
+        let contained = pixel_window.filter(|&id| {
+            !veil_changed
+                && !veil_stale
+                && stamp_verdict != Some(false)
+                && self.scene.is_some()
+                && state.game_fast_path_overlay_clear()
+                && state.contained_fullscreen(id)
+        });
         let scope = dirty_scope(dirty, scene_dirty, self.scene.is_some(), pending);
         // The snap ring is a cursor-slice overlay like the marquee: a cursor-only paint wakes the
         // outputs the ring covers now or covered on the last drawn paint, plus the cursor's outputs.
         let scoped = scope == DirtyScope::Cursor;
-        let wake_scoped = scoped || fast_window.is_some();
+        let wake_scoped = scoped || fast_window.is_some() || contained.is_some();
         // The rubber band moves in the cursor slice, so it is scoped like the cursor: the outputs it
         // covers now, plus those it covered on the last drawn paint.
         let marquee_now = marquee_outputs(state);
@@ -3533,8 +3546,14 @@ impl Drm {
             let overlay = marquee_touches_now_or_drawn(&marquee_now, name)
                 || snap_touches_now_or_drawn(&snap_now, name);
             let affected = overlay
-                || match fast_window {
-                    Some(id) => state.output_overlaps_window(name, id),
+                || match fast_window.or(contained) {
+                    // A contained window outside the fast path is a full build: the cursor still
+                    // wakes its own outputs.
+                    Some(id) => {
+                        state.output_overlaps_window(name, id)
+                            || (fast_window.is_none()
+                                && cursor_affected(previous_cursor, &cursor_name, name, false))
+                    }
                     None => cursor_affected(
                         previous_cursor,
                         &cursor_name,
@@ -3557,8 +3576,11 @@ impl Drm {
             // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
             // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
-            let scene_skip =
-                scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);
+            // The damage rect is in device px and padded by the overflow margin, so it can reach a
+            // neighbour that a contained fullscreen window cannot draw on.
+            let scene_skip = scene_dirty
+                && (contained.is_some_and(|id| !state.output_overlaps_window(name, id))
+                    || !crate::state::scene_owed_to_output(true, scene_damage, out_rect));
             // An output may still owe an earlier global effect while its previous
             // flip is in flight. A later bounded paint must not clear that debt.
             if scene_skip && !affected && !owed && !out.frames.dirty {
@@ -3645,6 +3667,23 @@ impl Drm {
             // cursor name on the final position rather than the one the wake was scoped with.
             cursor_name = state.output_name_under_pointer();
             let _ = state.take_redraw();
+            // The scoped wake was judged before the motion: wake the output the pointer entered.
+            if contained.is_some() {
+                for (index, out) in self.surfaces.iter_mut().enumerate() {
+                    let name = out.output.name();
+                    if !asleep[index]
+                        && cursor_affected(
+                            self.cursor_output.as_deref(),
+                            &cursor_name,
+                            &name,
+                            false,
+                        )
+                    {
+                        out.frames.dirty = true;
+                        callbacks[index] = true;
+                    }
+                }
+            }
             // Entering a hovered control changes the scene: undo the cursor-only wake so the
             // full mirror still paints the new decoration on every output.
             if state.take_scene_dirty() {
@@ -3849,11 +3888,16 @@ impl Drm {
         });
         let fast_used = fast.is_some();
         if fast_window.is_some() && !fast_used {
-            // The window-scoped wake only served the fast path: a full build paints every output.
-            for out in &mut self.surfaces {
+            // The window-scoped wake only served the fast path: a full build paints every output
+            // the window can reach.
+            for (out, callback) in self.surfaces.iter_mut().zip(callbacks.iter_mut()) {
+                if contained.is_some_and(|id| !state.output_overlaps_window(&out.output.name(), id))
+                {
+                    continue;
+                }
                 out.frames.dirty = true;
+                *callback = true;
             }
-            callbacks.fill(true);
         }
         // One output-mode lookup serves both the backdrop capture and the screencopy readback.
         let output_size = state.physical_output_size();
@@ -3980,12 +4024,17 @@ impl Drm {
         // request and a capture of the same frame see identical pixels.
         let primary_output = state.output.clone();
         // What the main screen shows, in its own framebuffer coordinates (see the draw pass).
-        let shifted: Option<Vec<_>> = primary_scene_origin(state).map(|origin| {
-            elements
-                .iter()
-                .map(|element| output_scene_element(element, origin))
-                .collect()
-        });
+        // Built only for a capture or dump of this frame: otherwise it is an allocation per paint.
+        let capturing = !state.screencopy_pending.is_empty() || state.dump.is_some();
+        let shifted: Option<Vec<_>> =
+            primary_scene_origin(state)
+                .filter(|_| capturing)
+                .map(|origin| {
+                    elements
+                        .iter()
+                        .map(|element| output_scene_element(element, origin))
+                        .collect()
+                });
         slow_frame::phase("screencopy", || match &shifted {
             None => render::serve_screencopy_frame(
                 state,
@@ -4037,6 +4086,12 @@ impl Drm {
             }
         }
 
+        let fullscreen_active = state
+            .model
+            .fullscreen_windows()
+            .any(|window| window.fullscreen_phase != crate::model::FullscreenPhase::Suspended);
+        self.fullscreen_cost
+            .begin(&mut self.renderer, fullscreen_active);
         // Covered skips the in-loop callback-before-wait sends left pending, across every draw pass of this
         // paint. The final callback pass below merges them in before it settles the rechecks.
         let (draw_rejected, mut early_skips, mut queued_this_pass) =
@@ -4097,6 +4152,8 @@ impl Drm {
                 }
             }
         }
+        self.fullscreen_cost
+            .end(&mut self.renderer, queued_this_pass.len());
 
         if lock_wake_drawn {
             // The lock cover is queued on each held output (or drawing failed): its power-on may land now.
@@ -4491,30 +4548,41 @@ impl Drm {
             // same value `frame_flags` consumes below: eligibility must not grant scanout while the
             // pointer is composited by software on this output.
             let effective_cursor = effective_cursor_path(cursor_path, out.cursor_verdict);
-            let (candidate, candidate_key) =
-                scanout_candidate(state, &out.output, effective_cursor);
-            let overlay_requested = candidate.overlay_plane_requested;
-            if overlay_requested {
-                note_overlay_scanout_requested();
-            }
-            // `None` when the frame may scan out, else the reason it may not (the hysteresis keeps it as the
-            // exit reason, so no string is built on this path).
-            let ineligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
-                // The kernel already refused this exact candidate: composite instead of asking again.
-                note_rejection("failed_scanout_cached");
-                Some("failed_scanout_cached")
-            } else {
-                match scanout_opt_in().and_then(|()| scanout_eligible(candidate)) {
-                    Ok(()) => {
-                        note_stats(|stats| stats.scanout_eligible += 1);
-                        None
+            // Without the opt-in nothing may scan out, so the scene walk and layer scan behind the
+            // candidate are skipped and only the reason is counted.
+            let (overlay_requested, candidate_key, ineligible) =
+                if let Err(reason) = scanout_opt_in() {
+                    note_rejection(reason);
+                    (false, None, Some(reason))
+                } else {
+                    let (candidate, candidate_key) =
+                        scanout_candidate(state, &out.output, effective_cursor);
+                    let overlay_requested = candidate.overlay_plane_requested;
+                    if overlay_requested {
+                        note_overlay_scanout_requested();
                     }
-                    Err(reason) => {
-                        note_rejection(reason);
-                        Some(reason)
-                    }
-                }
-            };
+                    // `None` when the frame may scan out, else the reason it may not (the hysteresis
+                    // keeps it as the exit reason, so no string is built on this path).
+                    let ineligible =
+                        if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
+                            // The kernel already refused this exact candidate: composite instead of
+                            // asking again.
+                            note_rejection("failed_scanout_cached");
+                            Some("failed_scanout_cached")
+                        } else {
+                            match scanout_eligible(candidate) {
+                                Ok(()) => {
+                                    note_stats(|stats| stats.scanout_eligible += 1);
+                                    None
+                                }
+                                Err(reason) => {
+                                    note_rejection(reason);
+                                    Some(reason)
+                                }
+                            }
+                        };
+                    (overlay_requested, candidate_key, ineligible)
+                };
             // The decision drives both the plane permission and VRR. Ineligibility drops both on this
             // frame; only re-entry waits for SCANOUT_ENTER_FRAMES.
             let before = out.scanout_hold;

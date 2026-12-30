@@ -1813,6 +1813,45 @@ impl State {
         true
     }
 
+    /// True when window `id` is a fullscreen window exactly filling its owner output whose root
+    /// surface draws nothing outside that rect: a pixel commit of it cannot change another output.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn contained_fullscreen(&self, id: WindowId) -> bool {
+        let Some(managed) = self.model.get(id) else {
+            return false;
+        };
+        let exact = managed.mode == crate::model::Mode::Fullscreen
+            && managed.fullscreen_phase != crate::model::FullscreenPhase::Suspended
+            && managed
+                .fullscreen_owner
+                .as_deref()
+                .is_some_and(|owner| self.output_rect_on(owner) == managed.rect);
+        // An animated pose may still be drawn over a neighbour.
+        if !exact || super::transition::pose_of(id).is_some() {
+            return false;
+        }
+        // A fitted client is scaled into its rect.
+        if self.window_stretch(id).is_some() {
+            return true;
+        }
+        let Some(surface) = self.window_wl_surface(id) else {
+            return false;
+        };
+        let Some((w, h)) = crate::render::drawn_surface_size(&surface) else {
+            return false;
+        };
+        let client_scale = if self.is_x11_surface(&surface) {
+            self.xwayland_client_scale()
+        } else {
+            1.0
+        };
+        let fits =
+            |drawn: i32, space: i32| f64::from(drawn) / client_scale <= f64::from(space) + 0.5;
+        crate::handlers::xdg_window_geometry_offset(&surface) == (0, 0)
+            && fits(w, managed.rect.w)
+            && fits(h, managed.rect.h)
+    }
+
     /// True when output `name` overlaps window `id`'s rect: a pixel paint of that window owes it a flip.
     /// A window with no model entry wakes the output, since skipping it could hide the frame.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -1821,12 +1860,18 @@ impl State {
             return true;
         };
         let output = self.output_rect_on(name);
-        let window = overflow_wake_bounds((
+        let rect = (
             managed.rect.x,
             managed.rect.y,
             managed.rect.w,
             managed.rect.h,
-        ));
+        );
+        // The overflow margin would wake the neighbour of a fullscreen window on every game frame.
+        let window = if self.contained_fullscreen(id) {
+            rect
+        } else {
+            overflow_wake_bounds(rect)
+        };
         wake_overlaps((output.x, output.y, output.w, output.h), &[window])
     }
 }
