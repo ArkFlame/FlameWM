@@ -1936,3 +1936,6 @@ mod osc7_tests {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bench_history;

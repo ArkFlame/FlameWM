@@ -69,13 +69,12 @@ fn trim_end(chars: &[char], start: usize, mut end: usize) -> usize {
 /// Every link on one row, in order. A scheme must not follow a letter, digit or `_`.
 #[must_use]
 pub fn links_in(row: &[char]) -> Vec<Link> {
-    let lower: Vec<char> = row.iter().map(char::to_ascii_lowercase).collect();
     let mut links = Vec::new();
     let mut col = 0;
     while col < row.len() {
         let boundary = col == 0 || !(row[col - 1].is_alphanumeric() || row[col - 1] == '_');
         let scheme = boundary
-            .then(|| SCHEMES.iter().find(|s| starts_with(&lower, col, s)))
+            .then(|| SCHEMES.iter().find(|s| starts_with(row, col, s)))
             .flatten();
         let Some(scheme) = scheme else {
             col += 1;
@@ -96,14 +95,13 @@ pub fn links_in(row: &[char]) -> Vec<Link> {
     links
 }
 
-fn starts_with(haystack: &[char], at: usize, needle: &str) -> bool {
-    let mut chars = needle.chars();
-    haystack[at..]
-        .iter()
-        .take(needle.len())
-        .zip(chars.by_ref())
-        .all(|(&h, n)| h == n)
-        && haystack.len() - at >= needle.len()
+/// Whether `needle` (lowercase ASCII) sits at `at`, ignoring ASCII case, without building a lowercased row.
+fn starts_with(row: &[char], at: usize, needle: &str) -> bool {
+    row.len() - at >= needle.len()
+        && row[at..]
+            .iter()
+            .zip(needle.chars())
+            .all(|(c, n)| c.to_ascii_lowercase() == n)
 }
 
 /// The link covering `col`, as text.

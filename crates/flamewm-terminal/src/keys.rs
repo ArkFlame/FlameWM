@@ -13,11 +13,14 @@ impl Mods {
     pub fn from_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Self {
         let mut mods = Self::default();
         for name in names {
-            match name.to_ascii_lowercase().as_str() {
-                "shift" => mods.shift = true,
-                "alt" | "mod1" => mods.alt = true,
-                "ctrl" | "control" => mods.ctrl = true,
-                _ => {}
+            // Case-insensitive compare: no lowercased copy per modifier on every key press.
+            let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
+            if is("shift") {
+                mods.shift = true;
+            } else if is("alt") || is("mod1") {
+                mods.alt = true;
+            } else if is("ctrl") || is("control") {
+                mods.ctrl = true;
             }
         }
         mods

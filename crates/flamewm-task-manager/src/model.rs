@@ -1122,3 +1122,6 @@ mod sampling_schedule_tests;
 
 #[cfg(test)]
 mod detail_due_tests;
+
+#[cfg(test)]
+mod bench_model;

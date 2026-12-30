@@ -938,3 +938,6 @@ mod tests {
         assert_eq!(stale.pending[0].0, 2);
     }
 }
+
+#[cfg(test)]
+mod bench_clipboard;
