@@ -1503,18 +1503,17 @@ impl Perform for Screen {
                     &self.primary
                 };
                 let line = &grid[row];
-                let mut changed = false;
-                for offset in 0..take {
-                    let cell = &line[col + offset];
-                    let expected = Cell {
-                        ch: char::from(rest[offset]),
-                        ..template
-                    };
-                    if *cell != expected {
-                        changed = true;
-                        break;
-                    }
-                }
+                let changed =
+                    line[col..col + take]
+                        .iter()
+                        .zip(&rest[..take])
+                        .any(|(cell, &byte)| {
+                            *cell
+                                != Cell {
+                                    ch: char::from(byte),
+                                    ..template
+                                }
+                        });
                 if changed {
                     // Overwriting the spacer (or the lead) of a wide glyph at either edge of the run leaves its
                     // partner behind, so blank it the way `put_char` does.
@@ -1533,9 +1532,10 @@ impl Perform for Screen {
                 if left_spacer {
                     line[col - 1] = Cell::blank(line[col - 1].bg);
                 }
-                for offset in 0..take {
-                    line[col + offset] = Cell {
-                        ch: char::from(rest[offset]),
+                // Zipped slices: the range is checked once, not per cell.
+                for (cell, &byte) in line[col..col + take].iter_mut().zip(&rest[..take]) {
+                    *cell = Cell {
+                        ch: char::from(byte),
                         ..template
                     };
                 }
