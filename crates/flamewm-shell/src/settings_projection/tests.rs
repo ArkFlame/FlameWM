@@ -1291,7 +1291,7 @@ fn inactive_pager_cells_match_and_active_cell_keeps_accent() {
         names: Vec::new(),
         occupancy: vec![1, 0, 1],
     };
-    crate::projection::project_pager(&mut doc, Some(&snapshot)).expect("pager projects");
+    crate::projection::project_pager(&mut doc, Some(&snapshot), false).expect("pager projects");
     // Cells: index 0 -> cell 1, index 1 -> cell 3 (empty), index 2 -> cell 2 (active).
     assert_eq!(
         doc.backgrounds["workspace-1"],

@@ -204,15 +204,16 @@ pub(crate) fn tray_scope_unchanged<'a, K>(
 pub(crate) fn project_pager_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
+    single_row: bool,
     retained: &mut Option<PagerCellsKey>,
 ) -> Result<(), String> {
     let _span = crate::runtime::shell_span("shell.pager.project").start();
-    let key = pager_cells_key(snapshot.workspaces.as_ref());
+    let key = pager_cells_key(snapshot.workspaces.as_ref(), single_row);
     if retained.as_ref() == Some(&key) {
         return Ok(());
     }
     *retained = None;
-    crate::projection::project_pager(document, snapshot.workspaces.as_ref())?;
+    crate::projection::project_pager(document, snapshot.workspaces.as_ref(), single_row)?;
     *retained = Some(key);
     Ok(())
 }
@@ -230,10 +231,12 @@ pub(crate) struct PagerCellsKey {
     occupied_mask: u64,
     factor_bits: u32,
     active_fill: UiColor,
+    single_row: bool,
 }
 
 fn pager_cells_key(
     workspaces: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
+    single_row: bool,
 ) -> PagerCellsKey {
     let (count, active_index, occupied_mask) = match workspaces {
         Some(workspaces) => {
@@ -258,6 +261,7 @@ fn pager_cells_key(
         occupied_mask,
         factor_bits: crate::taskbar_scale::factor().to_bits(),
         active_fill: crate::projection::pager_active_fill(),
+        single_row,
     }
 }
 
@@ -390,7 +394,11 @@ pub(super) fn project_panel_geometry(
     )?;
     crate::projection::project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;
-    crate::projection::project_pager_visibility(document, snapshot.workspaces.as_ref())?;
+    crate::projection::project_pager_visibility(
+        document,
+        snapshot.workspaces.as_ref(),
+        view.items.single_row_workspaces,
+    )?;
     crate::projection::project_element_backgrounds(
         document,
         view.items,
@@ -479,9 +487,20 @@ pub(super) fn project_panel_scoped_reporting(
     }
     if scope.task_slots {
         project_task_slots_async(document, view, loader, icon_cache)?;
+        crate::projection::project_window_title(
+            document,
+            view.snapshot,
+            view.items,
+            crate::projection::taskbar_is_vertical(&view),
+        )?;
     }
     if scope.pager {
-        project_pager_async(document, view.snapshot, &mut icon_cache.pager)?;
+        project_pager_async(
+            document,
+            view.snapshot,
+            view.items.single_row_workspaces,
+            &mut icon_cache.pager,
+        )?;
         document.visible(
             "workspace-pager",
             crate::projection::workspace_pager_visible(
@@ -646,7 +665,7 @@ mod tests {
             ..ShellSnapshot::default()
         };
         let mut doc = FakeDoc::default();
-        project_pager_async(&mut doc, &snapshot, &mut None).expect("pager projects");
+        project_pager_async(&mut doc, &snapshot, false, &mut None).expect("pager projects");
         // Labels follow the cell each workspace sits in.
         assert_eq!(doc.texts.get("workspace-1").map(String::as_str), Some("1"));
         assert_eq!(doc.texts.get("workspace-3").map(String::as_str), Some("2"));

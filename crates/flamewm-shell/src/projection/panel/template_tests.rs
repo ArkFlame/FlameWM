@@ -57,7 +57,7 @@ fn separate_mode_nodes_share_one_top_and_height() {
         doc.size("taskbar", bar_w, bar_h).expect("taskbar sizes");
         project_taskbar_metrics(&mut doc, false).expect("metrics project");
         project_task_slots_extent(&mut doc, 3, false).expect("slots extent");
-        project_pager(&mut doc, Some(&pager_snapshot(4, 0))).expect("pager projects");
+        project_pager(&mut doc, Some(&pager_snapshot(4, 0)), false).expect("pager projects");
         doc.visible("workspace-pager", true).expect("pager visible");
         project_element_backgrounds(&mut doc, TaskbarItems::default(), 3, true, true)
             .expect("backgrounds project");
@@ -465,7 +465,7 @@ fn single_workspace_has_no_pager_capsule_and_multiple_workspaces_restore_it() {
     // must not leave a separate-mode glass outline or a layout gap.
     let mut document = decode_panel_without_tasks();
     for (snapshot, expected) in [(&single, false), (&multiple, true), (&single, false)] {
-        project_pager(&mut document, Some(snapshot)).expect("pager projects");
+        project_pager(&mut document, Some(snapshot), false).expect("pager projects");
         document
             .visible(
                 "workspace-pager",
@@ -514,7 +514,7 @@ fn pager_cells_follow_the_two_row_workspace_topology() {
 
     // Four workspaces: `1 2 / 3 4`. Workspace index 0/1 fill the upper
     // cells of columns 1/2, index 2/3 the lower ones.
-    project_pager(&mut document, Some(&pager_snapshot(4, 0))).expect("pager projects");
+    project_pager(&mut document, Some(&pager_snapshot(4, 0)), false).expect("pager projects");
     let (pager_x, pager_y, pager_width_px, pager_height) = rect(&document, "workspace-pager");
     assert_eq!(
         (pager_width_px, pager_height),
@@ -554,7 +554,7 @@ fn pager_cells_follow_the_two_row_workspace_topology() {
     }
 
     // Six workspaces: `1 2 3 / 4 5 6` needs a third column and a 74px box.
-    project_pager(&mut document, Some(&pager_snapshot(6, 5))).expect("pager projects");
+    project_pager(&mut document, Some(&pager_snapshot(6, 5)), false).expect("pager projects");
     let (pager_x, pager_y, pager_width_px, _) = rect(&document, "workspace-pager");
     assert_eq!(pager_width_px, 74.0);
     for (index, cell, column, row) in [
@@ -584,7 +584,7 @@ fn pager_cells_follow_the_two_row_workspace_topology() {
     }
 
     // Eighteen workspaces: nine columns, a 212px box, every cell filled.
-    project_pager(&mut document, Some(&pager_snapshot(18, 9))).expect("pager projects");
+    project_pager(&mut document, Some(&pager_snapshot(18, 9)), false).expect("pager projects");
     let (pager_x, pager_y, pager_width_px, _) = rect(&document, "workspace-pager");
     assert_eq!(pager_width_px, 212.0);
     let columns = column_rects(&document);
@@ -1088,7 +1088,7 @@ fn inactive_workspaces_keep_the_same_fill_with_or_without_windows() {
     let mut snapshot = pager_snapshot(3, 0);
     snapshot.occupancy = vec![1, 2, 0];
     let mut document = flamewm_ui_x11::test_support::RecordingUiDoc::default();
-    project_pager(&mut document, Some(&snapshot)).unwrap();
+    project_pager(&mut document, Some(&snapshot), false).unwrap();
     let occupied = &document.backgrounds["workspace-2"];
     let empty = &document.backgrounds["workspace-3"];
     assert_eq!(occupied, empty);

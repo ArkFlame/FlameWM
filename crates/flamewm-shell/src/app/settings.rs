@@ -421,6 +421,8 @@ impl ShellLoop {
         // A domain refresh already projected the slots, so it skips this whole block.
         if full_reprojection {
             self.clock_text_cache.clear();
+            // Pager cell rects move with the one-row setting.
+            self.pager_cells_published = false;
             let shell_snapshot = self.shell.snapshot();
             // Taskbar item settings (tray, clock, pager visibility) follow the same reprojection.
             let task_changed = flamewm_shell::runtime::ChangedDomains {
