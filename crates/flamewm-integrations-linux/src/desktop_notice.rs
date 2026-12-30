@@ -5,7 +5,7 @@
 use std::thread;
 use std::time::Duration;
 
-use flamewm_dbus_reactor::{BusKind, BusPump, Message, MessageItem, NotifyRequest};
+use flamewm_dbus_reactor::{BusKind, BusPump, Message, MessageItem, NotifyRequest, escape_markup};
 
 const APP_NAME: &str = "FlameWM";
 /// The freedesktop `urgency` hint for "normal", the level the screenshot failure notice uses.
@@ -33,13 +33,6 @@ pub fn send_detached(source: &'static str, summary: &str, body: &str) {
 /// The body text as shown: cut to `MAX_BODY_CHARS` first, then escaped, so no entity is split.
 fn notice_body(text: &str) -> String {
     escape_markup(&text.chars().take(MAX_BODY_CHARS).collect::<String>())
-}
-
-/// `&` is replaced first so the entities added for `<` and `>` are not escaped again.
-fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn send(source: &str, summary: &str, body: &str) {

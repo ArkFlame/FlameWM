@@ -24,7 +24,7 @@ use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::dispatcher::MAX_DISPATCH_PER_TURN;
 
 mod notify;
-pub use notify::NotifyRequest;
+pub use notify::{NotifyRequest, escape_markup};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusKind {

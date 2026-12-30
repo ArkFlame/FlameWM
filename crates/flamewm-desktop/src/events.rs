@@ -781,12 +781,11 @@ pub(crate) fn report_open_failure(error: String) {
     let body = notification_text(&error);
     report_action_failure("open item", error);
     spawn_failure_counter().increment();
-    let mut command = std::process::Command::new("notify-send");
-    command
-        .arg("--app-name=FlameWM Desktop")
-        .arg("--")
-        .arg("Could not open item")
-        .arg(body);
+    let mut command = flamewm_api::notify_send::command(
+        "FlameWM Desktop",
+        None,
+        &["--", "Could not open item", &body],
+    );
     if let Err(notify_error) = flamewm_applications::spawn_reaped(&mut command) {
         flamewm_api::diag_eprintln!("desktop: notification unavailable: {notify_error}");
     }

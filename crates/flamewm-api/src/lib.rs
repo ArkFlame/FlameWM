@@ -31,6 +31,7 @@ pub mod input;
 pub mod keysym;
 pub mod log_cap;
 pub mod motion;
+pub mod notify_send;
 pub mod output_brightness;
 pub mod panels;
 pub mod paths;

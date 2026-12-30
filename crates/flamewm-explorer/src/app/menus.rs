@@ -327,11 +327,8 @@ impl ExplorerApp {
 
     /// Desktop notification through the same `notify-send` path the file-operation jobs use.
     fn notify_desktop(title: &str, body: &str) {
-        let mut command = Command::new("notify-send");
-        command
-            .arg("--app-name=FlameWM Explorer")
-            .arg(title)
-            .arg(body);
+        let mut command =
+            flamewm_api::notify_send::command("FlameWM Explorer", None, &[title, body]);
         if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
             eprintln!("flamewm-explorer: notification unavailable: {e}");
         }

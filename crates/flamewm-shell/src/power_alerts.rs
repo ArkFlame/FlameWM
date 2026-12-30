@@ -139,18 +139,13 @@ pub fn notice(alert: PowerAlert) -> Notice {
 /// Sends one alert as a desktop notification. A spawn failure reaches the diagnostic log only.
 pub fn deliver(alert: PowerAlert) {
     let text = notice(alert);
-    let urgency = if text.critical {
-        "--urgency=critical"
-    } else {
-        "--urgency=normal"
-    };
-    let mut command = std::process::Command::new("notify-send");
+    let urgency = if text.critical { "critical" } else { "normal" };
+    let mut command = flamewm_api::notify_send::command(
+        "FlameWM",
+        Some(urgency),
+        &["--", text.summary, &text.body],
+    );
     command
-        .arg("--app-name=FlameWM")
-        .arg(urgency)
-        .arg("--")
-        .arg(text.summary)
-        .arg(&text.body)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

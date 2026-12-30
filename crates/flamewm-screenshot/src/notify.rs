@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use flamewm_dbus_reactor::{
     BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageType, NotifyRequest,
+    escape_markup,
 };
 
 const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
@@ -135,14 +136,6 @@ fn is_stop_action(message: &Message, id: u32) -> bool {
         && message
             .read2::<u32, &str>()
             .is_ok_and(|(invoked, action)| invoked == id && action == "stop")
-}
-
-/// Escapes the three characters a notification daemon reads as markup in a body. `&` goes first so
-/// the entities added for `<` and `>` are not escaped a second time.
-fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// The success body, or `None` when there is nothing to announce. The path is user-chosen text in a
