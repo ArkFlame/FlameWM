@@ -1820,7 +1820,7 @@ fn theme_root_allowed(dir: &Path) -> bool {
         PathBuf::from("/usr/local/share"),
         PathBuf::from("/var/lib/flatpak"),
     ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = flamewm_api::paths::home_dir() {
         data_bases.push(home.join(".local/share"));
         data_bases.push(home.join(".icons"));
     }

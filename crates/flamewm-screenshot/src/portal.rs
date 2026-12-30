@@ -130,8 +130,8 @@ pub fn file_uri(path: &Path) -> String {
 
 /// `$HOME/Pictures/Screenshots`, the portal's conventional screenshot folder.
 fn output_dir() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(PathBuf::from(home).join("Pictures").join("Screenshots"))
+    let home = flamewm_api::paths::home_dir().ok_or("HOME is not set")?;
+    Ok(home.join("Pictures").join("Screenshots"))
 }
 
 /// Backends of the full-output fallback chain, in priority order.

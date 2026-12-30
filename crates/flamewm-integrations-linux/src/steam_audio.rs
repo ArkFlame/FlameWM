@@ -84,10 +84,8 @@ fn installed_game(steam: &Path, id: u32) -> Option<String> {
 }
 
 fn steam_roots() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|path| path.join(".local/share")));
+    let home = flamewm_api::paths::home_dir();
+    let data = flamewm_api::paths::xdg_dir("XDG_DATA_HOME", ".local/share");
     data.into_iter()
         .map(|path| path.join("Steam"))
         .chain(home.into_iter().map(|path| path.join(".steam/steam")))

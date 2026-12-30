@@ -203,7 +203,7 @@ impl State {
             ACTION_OPEN_FILES_SUPER | ACTION_OPEN_FILES_CTRL_ALT => {
                 // The signed-in user's home folder is not the login screen's to open.
                 if !crate::greeter::is_active() {
-                    let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
+                    let home = flamewm_api::paths::home_dir().unwrap_or_else(|| "/".into());
                     self.spawn("xdg-open", &[&home.to_string_lossy()]);
                 }
             }

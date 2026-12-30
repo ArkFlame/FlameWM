@@ -162,16 +162,9 @@ fn strip_field_codes(arg: &str) -> String {
 /// True when `bin` is an absolute executable file, or a name found on `PATH`.
 pub fn program_exists(bin: &str) -> bool {
     if bin.starts_with('/') {
-        return is_executable(Path::new(bin));
+        return flamewm_api::paths::is_executable_file(Path::new(bin));
     }
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(bin))))
-}
-
-/// A regular file with at least one execute bit set. Symlinks are followed, as a shell would.
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    flamewm_api::paths::find_in_path(bin).is_some()
 }
 
 #[cfg(test)]

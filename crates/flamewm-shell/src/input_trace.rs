@@ -32,10 +32,7 @@ fn detect() -> bool {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    flamewm_api::paths::xdg_dir("XDG_CONFIG_HOME", ".config")
 }
 
 /// Writes one trace line when the trace is on and the per-second cap allows it.

@@ -199,10 +199,7 @@ fn resolve(cwd: &Path, dir_text: &str) -> Option<PathBuf> {
         return Some(cwd.to_path_buf());
     }
     if let Some(rest) = dir_text.strip_prefix("~/") {
-        return std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest));
-    }
-    if dir_text == "~/" {
-        return std::env::var_os("HOME").map(PathBuf::from);
+        return flamewm_api::paths::home_dir().map(|home| home.join(rest));
     }
     Some(cwd.join(dir_text))
 }

@@ -5,7 +5,6 @@
 //! directory, as in Konsole.
 
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::App;
@@ -133,7 +132,7 @@ impl App {
         } else {
             live.or(reported)
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = flamewm_api::paths::home_dir();
         window_title(
             tab.title.as_deref(),
             program_title,

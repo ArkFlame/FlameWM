@@ -292,8 +292,8 @@ impl<C: Connection> Wm<'_, C> {
             }
             // Same spawn and supervision path as the Lock session action.
             ACTION_OPEN_FILES_SUPER | ACTION_OPEN_FILES_CTRL_ALT => {
-                let home = std::env::var_os("HOME")
-                    .map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
+                let home =
+                    flamewm_api::paths::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
                 if let Err(error) = flamewm_applications::spawn_reaped(
                     std::process::Command::new("xdg-open").arg(home),
                 ) {

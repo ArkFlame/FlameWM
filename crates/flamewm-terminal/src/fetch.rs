@@ -50,14 +50,9 @@ impl Default for Config {
     }
 }
 fn config_path() -> PathBuf {
-    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
-        PathBuf::from(base).join("flamewm/flamefetch.toml")
-    } else {
-        home().join(".config/flamewm/flamefetch.toml")
-    }
-}
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    flamewm_api::paths::xdg_dir("XDG_CONFIG_HOME", ".config")
+        .unwrap_or_else(|| PathBuf::from("/.config"))
+        .join("flamewm/flamefetch.toml")
 }
 fn dequote(text: &str) -> &str {
     text.trim()

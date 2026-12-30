@@ -221,10 +221,7 @@ impl TerminalConfig {
 
 /// Resolves the configuration directory: `$XDG_CONFIG_HOME/flamewm/terminal`, else `~/.config/flamewm/terminal`.
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    let base = flamewm_api::paths::xdg_dir("XDG_CONFIG_HOME", ".config")
         .unwrap_or_else(|| PathBuf::from(".config"));
     base.join("flamewm").join("terminal")
 }

@@ -102,11 +102,7 @@ fn program_path(
             return Some(path);
         }
     }
-    path_var.and_then(|paths| {
-        std::env::split_paths(paths)
-            .map(|dir| dir.join(program))
-            .find(|path| is_executable_file(path))
-    })
+    path_var.and_then(|paths| flamewm_api::paths::find_in_path_from(program, paths))
 }
 
 /// A candidate's own metadata: directory stamps alone cannot see `chmod +x/-x` or an

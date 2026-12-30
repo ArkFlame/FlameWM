@@ -155,10 +155,7 @@ fn executable_exists(program: &str) -> bool {
     if path.components().count() > 1 {
         return flamewm_api::paths::is_executable_file(path);
     }
-    env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .any(|dir| flamewm_api::paths::is_executable_file(&dir.join(program)))
+    flamewm_api::paths::find_in_path(program).is_some()
 }
 
 fn eligible(entry: &Entry, desktops: &[String]) -> bool {
