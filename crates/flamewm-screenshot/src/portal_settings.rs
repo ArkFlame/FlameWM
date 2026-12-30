@@ -5,13 +5,15 @@
 //! `FLAMEWM_APPEARANCE` wins, then the persisted `appearance` in the settings file, then the default.
 //! That is the order the window manager uses ([`resolve_startup_appearance`]). The mode maps through
 //! the session's own mapping ([`portal_color_scheme`]); System maps to the spec's "no preference" value.
-//! The file is read on every call. [`ColorSchemeWatch`] polls it and emits `SettingChanged` when the
+//! The file is read on every call. [`ColorSchemeWatch`] watches it and emits `SettingChanged` when the
 //! value changes, so a switch reaches open apps without a restart. Accent colour and contrast are not
 //! served: a `Read` of them is refused with `NotFound`, and the frontend falls through to the next
 //! backend. This backend never writes settings or GSettings state.
 
 use std::ffi::CString;
 use std::io::Read as _;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,8 @@ use flamewm_dbus_reactor::{
     BusPump, Message, MessageDisposition, MessageItem, MessageItemDict, Signature,
 };
 use flamewm_session_core::appearance::{portal_color_scheme, resolve_startup_appearance};
+use rustix::fs::inotify;
+use rustix::io::Errno;
 
 use crate::portal::OBJECT_PATH;
 
@@ -34,7 +38,8 @@ const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 /// The explicit appearance override the window manager also honours.
 const APPEARANCE_ENV: &str = "FLAMEWM_APPEARANCE";
-/// How often the settings file is checked for a mode switch: one bounded read of a small file per tick.
+/// How often the settings file is checked for a mode switch when it cannot be watched (no config
+/// directory yet, or a symlinked file whose target changes elsewhere).
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Answers a call on the Settings interface. `None` when the message is not one this backend serves.
@@ -154,35 +159,67 @@ fn effective_mode() -> AppearanceMode {
     resolve_startup_appearance(explicit.as_deref(), persisted)
 }
 
-/// Tracks `color-scheme` between ticks and emits `SettingChanged` when it moves. The session writes
-/// the mode to the settings file without a bus signal, so the file is the only source of change.
+/// Tracks `color-scheme` and emits `SettingChanged` when it moves. The session writes the mode to the
+/// settings file without a bus signal, so the file is the only source of change. It is watched with
+/// inotify, so an idle backend never wakes; a timer covers the cases a directory watch cannot see.
 pub struct ColorSchemeWatch {
+    events: Option<OwnedFd>,
     last: u32,
     next_check: Instant,
+}
+
+/// What the queued inotify events of one wake amount to.
+enum Drained {
+    Nothing,
+    Changed,
+    /// The watched directory went away, so the watch reports nothing further.
+    Lost,
 }
 
 impl ColorSchemeWatch {
     #[must_use]
     pub fn new(now: Instant) -> Self {
+        // The watch comes first, so a write between the two is not missed.
         Self {
+            events: watch_settings_dir(),
             last: color_scheme(),
             next_check: now + WATCH_INTERVAL,
         }
     }
 
-    /// The instant of the next check. The serve loop wakes no later than this.
+    /// The fd that turns readable on a settings change, or `None` while the timer is in use.
     #[must_use]
-    pub const fn next_check(&self) -> Instant {
-        self.next_check
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.events.as_ref()?.as_fd())
     }
 
-    /// Checks the mode once `next_check` has passed and sends one `SettingChanged` per change. The new
-    /// value is kept even when the send fails, so a lost signal is not repeated on every tick.
+    /// The instant of the next timed check, or `None` while the file is watched.
+    #[must_use]
+    pub fn next_check(&self) -> Option<Instant> {
+        self.events.is_none().then_some(self.next_check)
+    }
+
+    /// Checks the mode after a file event, or once the timer is due, and sends one `SettingChanged`
+    /// per change. The new value is kept even when the send fails, so a lost signal is not repeated.
     pub fn tick(&mut self, pump: &BusPump, now: Instant) {
-        if now < self.next_check {
-            return;
+        if let Some(fd) = &self.events {
+            match drain(fd) {
+                Drained::Nothing => return,
+                Drained::Changed => {}
+                Drained::Lost => {
+                    self.events = None;
+                    self.next_check = now + WATCH_INTERVAL;
+                }
+            }
+        } else {
+            if now < self.next_check {
+                return;
+            }
+            self.next_check = now + WATCH_INTERVAL;
+            // Retried so a config directory created after start ends the timer. The read below
+            // follows the new watch, so nothing is missed.
+            self.events = watch_settings_dir();
         }
-        self.next_check = now + WATCH_INTERVAL;
         let value = color_scheme();
         if value == self.last {
             return;
@@ -195,6 +232,47 @@ impl ColorSchemeWatch {
         });
         if let Err(text) = sent {
             eprintln!("flamewm-screenshot portal: SettingChanged not sent: {text}");
+        }
+    }
+}
+
+/// Watches the directory of the settings file, which also sees an atomic replace of the file.
+fn watch_settings_dir() -> Option<OwnedFd> {
+    let (path, _) = flamewm_api::paths::settings_path();
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return None;
+    }
+    let dir = path.parent()?;
+    let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).ok()?;
+    let changes = inotify::WatchFlags::CLOSE_WRITE
+        | inotify::WatchFlags::CREATE
+        | inotify::WatchFlags::DELETE
+        | inotify::WatchFlags::MOVED_FROM
+        | inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::DELETE_SELF
+        | inotify::WatchFlags::MOVE_SELF;
+    inotify::add_watch(&fd, dir, changes).ok()?;
+    Some(fd)
+}
+
+/// Empties the event queue without blocking.
+fn drain(fd: &OwnedFd) -> Drained {
+    let mut buffer = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut reader = inotify::Reader::new(fd, &mut buffer);
+    let mut drained = Drained::Nothing;
+    loop {
+        match reader.next() {
+            Ok(event) => {
+                let gone = inotify::ReadFlags::IGNORED | inotify::ReadFlags::MOVE_SELF;
+                if event.events().intersects(gone) {
+                    drained = Drained::Lost;
+                } else if matches!(drained, Drained::Nothing) {
+                    drained = Drained::Changed;
+                }
+            }
+            Err(Errno::AGAIN) => return drained,
+            Err(Errno::INTR) => {}
+            Err(_) => return Drained::Lost,
         }
     }
 }

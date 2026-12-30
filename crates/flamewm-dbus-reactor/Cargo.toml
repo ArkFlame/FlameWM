@@ -12,6 +12,8 @@ flamewm-api = { path = "../flamewm-api" }
 flamewm-integrations-core = { path = "../flamewm-integrations-core" }
 # `BusWatch` converts into `flamewm_reactor::BusFdState`, so the reactor is a normal dependency.
 flamewm-reactor = { path = "../flamewm-reactor" }
+# `BusPump::wait_ready_or` polls the bus fd together with a caller's fd.
+rustix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 # Real-IPC tests poll the bus fd with `rustix::event::poll` through `flamewm_reactor::BorrowedRawFd`
