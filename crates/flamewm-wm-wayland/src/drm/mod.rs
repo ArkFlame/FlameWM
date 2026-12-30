@@ -536,6 +536,15 @@ fn scanout_one_to_one(state: &State, id: Option<crate::model::WindowId>, output:
     )
 }
 
+/// Direct scanout runs only with `FLAMEWM_DIRECT_SCANOUT=1`: the path never engaged before and an
+/// earlier attempt froze games, so it stays off until it is verified on real hardware.
+fn scanout_opt_in() -> Result<(), &'static str> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED
+        .get_or_init(|| std::env::var_os("FLAMEWM_DIRECT_SCANOUT").is_some_and(|v| v == "1"));
+    if enabled { Ok(()) } else { Err("opt_in_off") }
+}
+
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
 /// `DirectScanoutError` (`gfx_api.rs:1453-1483`). Each reason is counted by [`PresentationStats`].
 fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
@@ -732,6 +741,7 @@ const REJECTION_REASONS: &[&str] = &[
     "failed_scanout_cached",
     "plane_not_assigned",
     "atomic_test_failed",
+    "opt_in_off",
 ];
 
 /// Number of rejection slots, derived from [`REJECTION_REASONS`].
@@ -4477,7 +4487,7 @@ impl Drm {
                 note_rejection("failed_scanout_cached");
                 Some("failed_scanout_cached")
             } else {
-                match scanout_eligible(candidate) {
+                match scanout_opt_in().and_then(|()| scanout_eligible(candidate)) {
                     Ok(()) => {
                         note_stats(|stats| stats.scanout_eligible += 1);
                         None
