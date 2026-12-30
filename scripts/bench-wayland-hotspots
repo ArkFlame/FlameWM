@@ -11,7 +11,7 @@
 # Scenarios: xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing
 #            xwayland-video60 xwayland-game-fullscreen xwayland-game-windowed workspace-switch
 #            native-scroll native-video60
-# Game scenarios run glxgears with vsync forced on; fullscreen uses the compositor's Super+Shift+F.
+# Game scenarios run glxgears with vsync forced on; fullscreen uses glxgears -fullscreen.
 # The winit backend has no DRM scanout and never takes the game fast path (both live in src/drm), so
 # the composition line reports full composition here; direct/fast paths are not measurable nested.
 # `native-*` report UNMEASURED: flamewm-terminal and every shipped client are X11 (see compose-scenario),
@@ -216,7 +216,7 @@ start_static_xterm() {
 # vsync forced on for both Mesa (vblank_mode) and NVIDIA (__GL_SYNC_TO_VBLANK).
 start_gears() {
   DISPLAY="$CLIENT_DISPLAY" vblank_mode=3 __GL_SYNC_TO_VBLANK=1 \
-    timeout --signal=TERM --kill-after=1s 30s "$GLX_BIN" >"$RUN_DIR/client.log" 2>&1 &
+    timeout --signal=TERM --kill-after=1s 30s "$GLX_BIN" "$@" >"$RUN_DIR/client.log" 2>&1 &
   CLIENT_PID=$!
   wait_client_window glxgears || true
 }
@@ -336,12 +336,7 @@ run_scenario() {
     xwayland-game-windowed)
       start_gears ;;
     xwayland-game-fullscreen)
-      start_gears
-      pause 0.5
-      local ox oy
-      read -r ox oy < <(host_origin)
-      DISPLAY="$XDISP" "$XINJECT" move "$((ox + 400))" "$((oy + 300))" >/dev/null 2>&1 || true
-      chord Super_L Shift_L f ;;
+      start_gears -fullscreen ;;
     workspace-switch)
       start_static_xterm ws1a 40
       start_static_xterm ws1b 160
