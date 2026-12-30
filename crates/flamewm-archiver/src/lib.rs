@@ -31,3 +31,6 @@ pub use visit::{
     Entry, Kind, Listing, list, list_cancellable, list_stamped, visit, visit_cancellable,
     visit_with_password,
 };
+
+#[cfg(test)]
+mod bench_archive;

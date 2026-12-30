@@ -49,6 +49,8 @@ pub mod run_file;
 /// the library, where the band selection state is defined.
 #[path = "app/marquee.rs"]
 mod marquee;
+#[cfg(test)]
+mod bench_explorer;
 /// Row widgets in the template. The list viewport decides how many of them are shown: the window plus
 /// `scroll::OVERSCAN_ROWS` painted rows on each side (see `scroll::max_window_rows`).
 pub const ROW_SLOTS: usize = 30;
@@ -671,16 +673,17 @@ impl Tab {
     /// Invert selection among the current filtered rows, preserving selections outside the filter.
     pub fn invert_selection_filtered(&mut self) {
         if self.search_rows.is_none() && self.search.is_empty() {
+            // Remove first: a path is only cloned when it joins the selection.
             for entry in &self.entries {
-                if !self.selected_paths.insert(entry.path.clone()) {
-                    self.selected_paths.remove(&entry.path);
+                if !self.selected_paths.remove(&entry.path) {
+                    self.selected_paths.insert(entry.path.clone());
                 }
             }
         } else {
             let paths:Vec<PathBuf>=self.visible().map(|entry|entry.path.clone()).collect();
             for path in paths {
-                if !self.selected_paths.insert(path.clone()) {
-                    self.selected_paths.remove(&path);
+                if !self.selected_paths.remove(&path) {
+                    self.selected_paths.insert(path);
                 }
             }
         }
@@ -712,7 +715,8 @@ impl Tab {
     pub fn ordered_selection(&self) -> Vec<PathBuf> {
         // Never depend on HashSet iteration order for transfer job ordering.
         let mut paths=self.selected_paths.iter().cloned().collect::<Vec<_>>();
-        paths.sort();paths
+        // The set holds no duplicates, so an unstable sort gives the same order with no merge buffer.
+        paths.sort_unstable();paths
     }
     pub fn clear_selection(&mut self) { self.selected_paths.clear();self.selected=None;self.anchor=None; }
     /// Select the window rows `from_row..=to_row` (slots relative to the scroll offset).
