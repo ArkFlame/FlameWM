@@ -24,15 +24,23 @@ pub(super) fn round_popup_rgba(rgba: &mut [u8], width: usize, height: usize, rad
     }
     let (w, h) = (width as f32, height as f32);
     let r = (radius as f32).min(w / 2.0).min(h / 2.0);
-    for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = (index % width, index / width);
-        let (lx, ly) = (x as f32 + 0.5, y as f32 + 0.5);
-        let cx = lx.clamp(r, w - r);
-        let cy = ly.clamp(r, h - r);
-        let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
-        let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
-        if coverage < 1.0 {
-            px[3] = (f32::from(px[3]) * coverage).round() as u8;
+    // Only the four corner squares can have coverage below 1: everywhere else the distance to the
+    // inner rect is at most `r - 0.5`.
+    let n = r.ceil() as usize;
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    for y in (0..n.min(height)).chain(height.saturating_sub(n).max(n)..height) {
+        for x in (0..n.min(width)).chain(width.saturating_sub(n).max(n)..width) {
+            let Some(px) = pixels.get_mut(y * width + x) else {
+                return;
+            };
+            let (lx, ly) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = lx.clamp(r, w - r);
+            let cy = ly.clamp(r, h - r);
+            let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+            let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if coverage < 1.0 {
+                px[3] = (f32::from(px[3]) * coverage).round() as u8;
+            }
         }
     }
 }
@@ -3686,3 +3694,7 @@ mod tiled_blur_tests {
 #[cfg(test)]
 #[path = "bench_backdrop.rs"]
 mod bench_backdrop;
+
+#[cfg(test)]
+#[path = "bench_popup_tile.rs"]
+mod bench_popup_tile;
