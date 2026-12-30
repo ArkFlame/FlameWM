@@ -22,6 +22,8 @@ pub use dbus::{Message, MessageType, Path, Signature};
 use flamewm_api::ports::FdEvents;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::dispatcher::MAX_DISPATCH_PER_TURN;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::os::fd::BorrowedFd;
 
 mod notify;
 pub use notify::{NotifyRequest, escape_markup};
@@ -385,6 +387,34 @@ impl BusPump {
         self.channel
             .read_write(Some(timeout))
             .map_err(|()| FlameError::unavailable("D-Bus connection read/write failed"))
+    }
+
+    /// Like [`Self::wait_ready`], but also returns once `extra` is readable, so one blocking wait
+    /// covers the bus and another event source. `None` waits without limit. It neither reads nor
+    /// dispatches: callers must follow with `on_ready`.
+    pub fn wait_ready_or(
+        &self,
+        extra: BorrowedFd<'_>,
+        timeout: Option<Duration>,
+    ) -> FlameResult<()> {
+        let watch = self.watch()?;
+        let bus = flamewm_reactor::BorrowedRawFd(watch.fd);
+        let mut interest = PollFlags::IN;
+        if watch.events.contains(FdEvents::WRITABLE) {
+            interest |= PollFlags::OUT;
+        }
+        // A duration too large for the kernel waits without limit.
+        let timeout = timeout.and_then(|timeout| Timespec::try_from(timeout).ok());
+        let mut fds = [
+            PollFd::new(&bus, interest),
+            PollFd::new(&extra, PollFlags::IN),
+        ];
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(error) => Err(FlameError::unavailable(format!(
+                "D-Bus poll failed: {error}"
+            ))),
+        }
     }
 
     /// Drive queued replies to the socket before a service shuts down. The

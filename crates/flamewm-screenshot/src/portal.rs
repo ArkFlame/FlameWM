@@ -41,6 +41,8 @@ pub const RESPONSE_OTHER: u32 = 2;
 /// libdbus's "wait forever". The wait wakes on bus fd activity (activation calls, name-owner
 /// signals); only a connection failure ends the serve loop, and an idle bus costs zero wakeups.
 const WAIT_UNTIL_ACTIVITY: Duration = Duration::from_millis(u32::MAX as u64);
+/// While a screencast session is live, the longest wait before its consumer is looked at again.
+const LIVE_SESSION_TICK: Duration = Duration::from_secs(1);
 
 /// The validated arguments of one `Screenshot` call.
 #[derive(Debug, PartialEq, Eq)]
@@ -495,7 +497,7 @@ fn wait_for_bus(pump: &BusPump, timeout: Duration) -> Result<(), String> {
 }
 
 /// The wait before one poll: the given deadline, or libdbus's unbounded wait when there is none.
-/// The serve loop always passes the settings check, so it wakes at least once a second. Pure: `now`
+/// The serve loop passes no deadline while idle with the settings file watched. Pure: `now`
 /// is a parameter.
 fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
     deadline.map_or(WAIT_UNTIL_ACTIVITY, |deadline| {
@@ -503,7 +505,8 @@ fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
     })
 }
 
-/// The earlier of the screencast expiry and the settings check, so the loop wakes for whichever is due.
+/// The earlier of the screencast expiry and the timed settings check, so the loop wakes for whichever
+/// is due.
 fn next_wake(expiry: Option<Instant>, settings_check: Instant) -> Instant {
     expiry.map_or(settings_check, |expiry| expiry.min(settings_check))
 }
@@ -533,15 +536,28 @@ pub fn serve() -> Result<(), String> {
     let inhibit = RefCell::new(portal_inhibit::Backend::default());
     let mut scheme_watch = portal_settings::ColorSchemeWatch::new(Instant::now());
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
-    dispatch(&pump, &screencast, &inhibit)?;
+    while dispatch(&pump, &screencast, &inhibit)? > 0 {}
     loop {
-        let wake = next_wake(screencast.borrow().next_expiry(), scheme_watch.next_check());
-        let timeout = poll_timeout(Some(wake), Instant::now());
-        wait_for_bus(&pump, timeout)?;
-        dispatch(&pump, &screencast, &inhibit)?;
+        let now = Instant::now();
+        let expiry = screencast
+            .borrow()
+            .next_expiry()
+            .map(|expiry| expiry.min(now + LIVE_SESSION_TICK));
+        let deadline = scheme_watch
+            .next_check()
+            .map_or(expiry, |check| Some(next_wake(expiry, check)));
+        if let Some(settings) = scheme_watch.fd() {
+            let timeout = deadline.map(|at| at.saturating_duration_since(now));
+            pump.wait_ready_or(settings, timeout)
+                .map_err(|e| e.to_string())?;
+        } else {
+            wait_for_bus(&pump, poll_timeout(deadline, now))?;
+        }
+        // The next wait may be unbounded, so no received message may stay queued.
+        while dispatch(&pump, &screencast, &inhibit)? > 0 {}
         // A wake with no call is the armed expiry: end idle sessions and their streams.
         screencast.borrow_mut().sweep(Instant::now());
-        // Settings are checked on every wake; the watch acts only once its own deadline has passed.
+        // Settings are checked on every wake; the watch acts only on a file event or a due timer.
         scheme_watch.tick(&pump, Instant::now());
     }
 }
