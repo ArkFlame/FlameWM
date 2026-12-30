@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
@@ -68,6 +69,24 @@ fn lock() -> std::sync::MutexGuard<'static, Gate> {
     GATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether stderr takes a short write without blocking. It is a pipe to the session log writer, and a
+/// stalled disk there must not park the event loop on a trace line. An unanswered poll counts as
+/// writable.
+fn stderr_writable() -> bool {
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    !matches!(
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0
+            })
+        ),
+        Ok(0)
+    )
+}
+
 /// Writes one line, subject to the per-second cap. Callers check `enabled()` first.
 fn emit(now: Instant, text: std::fmt::Arguments<'_>) {
     let mut gate = lock();
@@ -76,13 +95,16 @@ fn emit(now: Instant, text: std::fmt::Arguments<'_>) {
         .is_some_and(|start| now.duration_since(start) < WINDOW);
     if !window_open {
         if gate.dropped > 0 {
-            flamewm_api::diag_eprintln!("input-trace: {} lines over the cap dropped", gate.dropped);
+            flamewm_api::diag_eprintln!(
+                "input-trace: {} lines over the cap or with the log pipe full dropped",
+                gate.dropped
+            );
         }
         gate.window_start = Some(now);
         gate.lines = 0;
         gate.dropped = 0;
     }
-    if gate.lines >= LINES_PER_SECOND {
+    if gate.lines >= LINES_PER_SECOND || !stderr_writable() {
         gate.dropped += 1;
         return;
     }

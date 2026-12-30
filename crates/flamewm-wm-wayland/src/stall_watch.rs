@@ -148,6 +148,7 @@ impl EventSource for PhaseMarker {
     }
 
     fn before_handle_events(&mut self, _events: EventIterator<'_>) {
+        crate::loop_turn::begin();
         phase(Phase::Handle);
     }
 }

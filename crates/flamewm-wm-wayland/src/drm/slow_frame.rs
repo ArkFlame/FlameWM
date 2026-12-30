@@ -5,6 +5,8 @@
 //!   least one output) or an event-source callback that overran the frame budget is counted. At
 //!   most one `slow-frame` line per [`WINDOW`] carries the counts and the worst cases, and only
 //!   when something was slow. A healthy session logs nothing from here.
+//!   A loop turn over budget is counted as `slow_turns`; its longest step comes from
+//!   [`crate::loop_turn`].
 //! * `1`: **frame**. Every painted frame also gets one `frame` line.
 //! * `0`: **off**. Every entry point returns after one `OnceLock` load.
 //!
@@ -25,6 +27,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::{PresentationStats, presentation_stats};
+use crate::loop_turn::{self, Turn, thread_cpu};
 
 /// Length of one summary window. A summary line is printed at most once per window.
 const WINDOW: Duration = Duration::from_secs(10);
@@ -56,6 +59,8 @@ struct Frame {
     prep_cpu: Duration,
     /// The longest named step inside `prep`, so a stall names what blocked the loop.
     prep_phase: (&'static str, Duration),
+    /// Sum of the named steps inside `prep`; the rest of `prep` is untimed.
+    prep_timed: Duration,
     render: Duration,
     fence: Duration,
     submit: Duration,
@@ -73,6 +78,7 @@ impl Frame {
         if other.prep > self.prep {
             self.prep = other.prep;
             self.prep_cpu = other.prep_cpu;
+            self.prep_timed = other.prep_timed;
         }
         if other.prep_phase.1 > self.prep_phase.1 {
             self.prep_phase = other.prep_phase;
@@ -99,6 +105,8 @@ struct Window {
     /// The slow frame with the largest total, with its outputs and refusal reason.
     worst_frame: Frame,
     worst_dispatch: (&'static str, Duration),
+    slow_turns: u64,
+    worst_turn: Option<Turn>,
     /// Refusal reasons that moved during slow frames, with the number of refusals.
     refusals: Vec<(&'static str, u64)>,
 }
@@ -223,13 +231,14 @@ fn finish(
     }
     if mode() == Mode::Frame {
         flamewm_api::diag_eprintln!(
-            "flamewm-wayland: frame total_us={} prep_us={} prep_cpu_us={} prep_phase={}:{} render_us={} fence_us={} submit_us={} \
+            "flamewm-wayland: frame total_us={} prep_us={} prep_cpu_us={} prep_phase={}:{} prep_untimed_us={} render_us={} fence_us={} submit_us={} \
              outputs={:#x} deferred={} input_age_us={} slow={} refusal={}",
             micros(frame.total),
             micros(frame.prep),
             micros(frame.prep_cpu),
             frame.prep_phase.0,
             micros(frame.prep_phase.1),
+            micros(frame.prep.saturating_sub(frame.prep_timed)),
             micros(frame.render),
             micros(frame.fence),
             micros(frame.submit),
@@ -256,7 +265,12 @@ impl Window {
     }
 
     fn any_slow(&self) -> bool {
-        self.slow_frames + self.slow_dispatch + self.missed_vblank + self.late_flips > 0
+        self.slow_frames
+            + self.slow_dispatch
+            + self.slow_turns
+            + self.missed_vblank
+            + self.late_flips
+            > 0
     }
 }
 
@@ -273,6 +287,11 @@ fn window_end(live: &mut Live, now: Instant) {
     if !window.any_slow() {
         return;
     }
+    let turn = window.worst_turn.unwrap_or(Turn {
+        total: Duration::ZERO,
+        cpu: Duration::ZERO,
+        step: ("-", Duration::ZERO),
+    });
     let refusals = if window.refusals.is_empty() {
         "-".to_owned()
     } else {
@@ -287,7 +306,8 @@ fn window_end(live: &mut Live, now: Instant) {
         "flamewm-wayland: slow-frame window_s={} budget_us={} frames={} slow_frames={} \
          slow_dispatch={} missed_vblank={} late_flips={} deferred={} worst_total_us={} \
          worst_outputs={:#x} worst_prep_us={} worst_prep_cpu_us={} worst_prep_phase={}:{} worst_render_us={} worst_fence_us={} worst_submit_us={} \
-         worst_input_age_us={} worst_dispatch={}:{} worst_refusal={} refusals={}",
+         worst_input_age_us={} worst_dispatch={}:{} worst_refusal={} refusals={} \
+         worst_prep_untimed_us={} slow_turns={} worst_turn_us={} worst_turn_cpu_us={} worst_turn_step={}:{}",
         WINDOW.as_secs(),
         micros(live.budget),
         window.frames,
@@ -310,16 +330,18 @@ fn window_end(live: &mut Live, now: Instant) {
         micros(window.worst_dispatch.1),
         window.worst_frame.refusal.unwrap_or("-"),
         refusals,
+        micros(
+            window
+                .worst_stages
+                .prep
+                .saturating_sub(window.worst_stages.prep_timed)
+        ),
+        window.slow_turns,
+        micros(turn.total),
+        micros(turn.cpu),
+        turn.step.0,
+        micros(turn.step.1),
     );
-}
-
-/// CPU time of the calling thread; a vDSO read, no syscall.
-fn thread_cpu() -> Duration {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Duration::new(
-        u64::try_from(now.tv_sec).unwrap_or(0),
-        u32::try_from(now.tv_nsec).unwrap_or(0),
-    )
 }
 
 /// An output is about to render. Sets its bit and, on the first output, the prep time.
@@ -350,9 +372,13 @@ pub(crate) fn phase<R>(name: &'static str, step: impl FnOnce() -> R) -> R {
     let started = Instant::now();
     let result = step();
     let elapsed = started.elapsed();
+    loop_turn::record(name, elapsed);
     with(|live| {
-        if live.in_pass && !live.render_seen && elapsed > live.cur.prep_phase.1 {
-            live.cur.prep_phase = (name, elapsed);
+        if live.in_pass && !live.render_seen {
+            live.cur.prep_timed += elapsed;
+            if elapsed > live.cur.prep_phase.1 {
+                live.cur.prep_phase = (name, elapsed);
+            }
         }
     });
     result
@@ -360,6 +386,7 @@ pub(crate) fn phase<R>(name: &'static str, step: impl FnOnce() -> R) -> R {
 
 /// `render_frame` returned after `elapsed`.
 pub(crate) fn note_render(elapsed: Duration) {
+    loop_turn::record("render", elapsed);
     if mode() == Mode::Off {
         return;
     }
@@ -377,6 +404,7 @@ pub(crate) fn note_fence(waited_ms: u128) {
         return;
     }
     let waited = Duration::from_millis(u64::try_from(waited_ms).unwrap_or(u64::MAX));
+    loop_turn::record("fence", waited);
     with(|live| {
         if live.in_pass {
             live.cur.fence += waited;
@@ -386,6 +414,7 @@ pub(crate) fn note_fence(waited_ms: u128) {
 
 /// `queue_frame` took `elapsed` to hand the atomic commit to KMS.
 pub(crate) fn note_submit(elapsed: Duration) {
+    loop_turn::record("submit", elapsed);
     if mode() == Mode::Off {
         return;
     }
@@ -422,6 +451,10 @@ pub(crate) fn note_input() {
 /// callbacks that paint (the DRM notifier) include the paint pass, so their time overlaps
 /// `slow_frames`.
 pub(crate) fn note_dispatch(source: &'static str, elapsed: Duration) {
+    // Only `input` is a turn step: `drm` wraps the paint, whose phases are finer.
+    if source == "input" {
+        loop_turn::record(source, elapsed);
+    }
     if mode() == Mode::Off {
         return;
     }
@@ -432,6 +465,28 @@ pub(crate) fn note_dispatch(source: &'static str, elapsed: Duration) {
             live.window.slow_dispatch += 1;
             if elapsed > live.window.worst_dispatch.1 {
                 live.window.worst_dispatch = (source, elapsed);
+            }
+        }
+        window_end(live, now);
+    });
+}
+
+/// A loop turn ended. One over budget is counted and the worst is kept.
+pub(crate) fn note_turn(turn: Turn) {
+    if mode() == Mode::Off {
+        return;
+    }
+    let now = Instant::now();
+    with(|live| {
+        live.window.start(now);
+        if turn.total > live.budget {
+            live.window.slow_turns += 1;
+            if live
+                .window
+                .worst_turn
+                .is_none_or(|worst| turn.total > worst.total)
+            {
+                live.window.worst_turn = Some(turn);
             }
         }
         window_end(live, now);

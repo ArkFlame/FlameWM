@@ -845,6 +845,7 @@ impl Service {
         // was per-motion work on the input path. Mirror changes mark `mirror_dirty`, either through
         // a full redraw or a metadata-only sync request.
         if state.take_mirror_dirty() {
+            let _step = crate::loop_turn::timed("mirror_sync");
             self.sync(state);
         }
         // Snapshots held back while the bus refused bytes go out once it accepts them again.
@@ -852,6 +853,7 @@ impl Service {
             flamewm_api::diag_eprintln!("flamewm-wayland: held snapshot publish failed: {error}");
         }
         if self.publish_pending.replace(false) {
+            let _step = crate::loop_turn::timed("publish");
             self.publish_changes();
             // A software brightness key moves only system state: without this the overlay never
             // hears of it until unrelated bus traffic arrives. Unchanged state returns early.
@@ -879,7 +881,10 @@ impl Service {
         // Runs on every loop dispatch, input included: the bus wake alone never fires for a settings
         // file write, and an idle compositor has no timer.
         crate::debug_outputs::poll_removal(state);
-        self.sync_output_scale(state);
+        {
+            let _step = crate::loop_turn::timed("output_scale");
+            self.sync_output_scale(state);
+        }
         self.sync_write_watch(state);
     }
 
@@ -914,6 +919,7 @@ impl Service {
                     if !service.bus_source_is(generation) {
                         return Ok(PostAction::Remove);
                     }
+                    let _step = crate::loop_turn::timed("control_bus");
                     service.turn(state);
                 }
                 Ok(PostAction::Continue)

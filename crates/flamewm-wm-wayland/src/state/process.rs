@@ -277,6 +277,7 @@ impl State {
         startup_id: Option<&str>,
         expects_window: bool,
     ) {
+        let _step = crate::loop_turn::timed("spawn");
         // Sweep children whose pidfd watch failed; they have no wake-up of their own.
         self.reap_children();
         // A loop of control-API launches must not become a process flood: refuse past a generous

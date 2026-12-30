@@ -204,7 +204,7 @@ mod gpu_select;
 mod render_budget;
 mod resume;
 mod scanout_hidden_layer;
-mod slow_frame;
+pub(crate) mod slow_frame;
 use resume::*;
 
 pub(crate) mod acquire;
