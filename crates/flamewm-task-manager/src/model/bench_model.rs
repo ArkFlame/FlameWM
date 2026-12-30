@@ -37,34 +37,191 @@ fn processes(count: usize) -> Vec<Process> {
         .collect()
 }
 
+/// The first 22 fields after the command name.
+type Fields<'a> = [&'a [u8]; 22];
+type Tokenize = for<'a> fn(&'a [u8]) -> Option<Fields<'a>>;
+
+fn take<'a>(mut fields: impl Iterator<Item = &'a [u8]>) -> Option<Fields<'a>> {
+    let mut out: Fields<'a> = [b""; 22];
+    for slot in &mut out {
+        *slot = fields.next()?;
+    }
+    Some(out)
+}
+
+fn tok_slice_split(rest: &[u8]) -> Option<Fields<'_>> {
+    take(
+        rest.split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty()),
+    )
+}
+
+fn tok_str_ascii(rest: &[u8]) -> Option<Fields<'_>> {
+    let text = std::str::from_utf8(rest).ok()?;
+    take(text.split_ascii_whitespace().map(str::as_bytes))
+}
+
+fn tok_str_unicode(rest: &[u8]) -> Option<Fields<'_>> {
+    let text = std::str::from_utf8(rest).ok()?;
+    take(text.split_whitespace().map(str::as_bytes))
+}
+
+fn tok_collect(rest: &[u8]) -> Option<Fields<'_>> {
+    let all: Vec<&[u8]> = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty())
+        .collect();
+    all.get(..22)?.try_into().ok()
+}
+
+fn tok_chunk_by(rest: &[u8]) -> Option<Fields<'_>> {
+    take(
+        rest.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace())
+            .filter(|run| !run[0].is_ascii_whitespace()),
+    )
+}
+
+fn tok_single_space(rest: &[u8]) -> Option<Fields<'_>> {
+    take(rest.trim_ascii().split(|&byte| byte == b' '))
+}
+
+fn tok_splitn(rest: &[u8]) -> Option<Fields<'_>> {
+    take(rest.trim_ascii().splitn(23, |&byte| byte == b' '))
+}
+
+fn tok_from_fn(mut rest: &[u8]) -> Option<Fields<'_>> {
+    take(std::iter::from_fn(move || {
+        rest = rest.trim_ascii_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(rest.len());
+        let (field, tail) = rest.split_at(end);
+        rest = tail;
+        Some(field)
+    }))
+}
+
+fn tok_separator_positions(rest: &[u8]) -> Option<Fields<'_>> {
+    let mut start = 0;
+    let separators = rest
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| byte.is_ascii_whitespace())
+        .map(|(at, _)| at)
+        .chain(std::iter::once(rest.len()));
+    take(separators.filter_map(move |end| {
+        let field = &rest[start..end];
+        start = end + 1;
+        (!field.is_empty()).then_some(field)
+    }))
+}
+
+fn tok_boundaries(rest: &[u8]) -> Option<Fields<'_>> {
+    let mut out: Fields<'_> = [b""; 22];
+    let mut count = 0;
+    let mut begin = None;
+    for (at, byte) in rest.iter().chain(b" ").enumerate() {
+        match (byte.is_ascii_whitespace(), begin) {
+            (false, None) => begin = Some(at),
+            (true, Some(from)) => {
+                out[count] = &rest[from..at];
+                count += 1;
+                if count == 22 {
+                    return Some(out);
+                }
+                begin = None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+const TOKENIZERS: [(&str, Tokenize); 10] = [
+    ("slice_split", tok_slice_split),
+    ("str_split_ascii", tok_str_ascii),
+    ("str_split_unicode", tok_str_unicode),
+    ("collect_vec", tok_collect),
+    ("chunk_by", tok_chunk_by),
+    ("single_space", tok_single_space),
+    ("splitn", tok_splitn),
+    ("from_fn", tok_from_fn),
+    ("separator_positions", tok_separator_positions),
+    ("state_machine", tok_boundaries),
+];
+
+fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+fn parse_with(
+    pid: u32,
+    text: &[u8],
+    cached: Option<&Arc<str>>,
+    tokenize: Tokenize,
+) -> Option<Process> {
+    let first = text.iter().position(|&byte| byte == b'(')?;
+    let last = text.iter().rposition(|&byte| byte == b')')?;
+    if first >= last || number::<u32>(text.get(..first)?.trim_ascii())? != pid {
+        return None;
+    }
+    let fields = tokenize(text.get(last + 1..)?)?;
+    let comm = text.get(first + 1..last)?;
+    let name = match cached {
+        Some(existing) if existing.as_bytes() == comm => Arc::clone(existing),
+        _ => Arc::from(sanitize(&String::from_utf8_lossy(comm), 64)),
+    };
+    Some(Process {
+        pid,
+        ppid: number(fields[1])?,
+        name,
+        state: char::from(*fields[0].first()?),
+        priority: number(fields[15])?,
+        nice: number(fields[16])?,
+        threads: number(fields[17])?,
+        start: number(fields[19])?,
+        virt_kib: number::<u64>(fields[20])? / 1024,
+        rss_kib: number::<u64>(fields[21])?.saturating_mul(4096) / 1024,
+        ticks: number::<u64>(fields[11])?.saturating_add(number(fields[12])?),
+        ..Process::default()
+    })
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_parse_stat() {
     for count in SCALES {
         let stats: Vec<String> = (1..=count as u32).map(stat).collect();
+        for (i, text) in stats.iter().enumerate() {
+            let pid = i as u32 + 1;
+            let current = format!("{:?}", parse_stat_bytes(pid, text.as_bytes(), 4096, None));
+            assert!(current.starts_with("Some"));
+            for (name, tokenize) in TOKENIZERS {
+                let got = parse_with(pid, text.as_bytes(), None, tokenize);
+                assert_eq!(format!("{got:?}"), current, "{name}");
+            }
+        }
         let parse = |name: Option<&Arc<str>>| {
             for (i, text) in stats.iter().enumerate() {
                 black_box(parse_stat_bytes(i as u32 + 1, text.as_bytes(), 4096, name));
             }
         };
-        bench("tm_parse_stat", "current_new_name", count, || parse(None));
+        bench("tm_parse_stat", "current", count, || parse(None));
         let cached: Arc<str> = Arc::from("Web Content");
         bench("tm_parse_stat", "current_cached_name", count, || {
             parse(Some(&cached));
         });
-        bench("tm_parse_stat", "split_collect", count, || {
-            for text in &stats {
-                let fields: Vec<&str> = text
-                    .rsplit_once(')')
-                    .map(|(_, rest)| rest.split_whitespace().collect())
-                    .unwrap_or_default();
-                let ticks: u64 = [11, 12, 19, 20, 21]
-                    .iter()
-                    .filter_map(|&i| fields.get(i)?.parse::<u64>().ok())
-                    .sum();
-                black_box(ticks);
-            }
-        });
+        for (name, tokenize) in TOKENIZERS {
+            bench("tm_parse_stat", name, count, || {
+                for (i, text) in stats.iter().enumerate() {
+                    black_box(parse_with(i as u32 + 1, text.as_bytes(), None, tokenize));
+                }
+            });
+        }
     }
 }
 
