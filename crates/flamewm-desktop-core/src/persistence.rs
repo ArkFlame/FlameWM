@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 #[cfg(test)]
 use std::fs;
 use std::io::Read;
@@ -9,6 +10,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flamewm_api::format::push_hex;
 use flamewm_api::safe_config::{self, ReadFailure};
 use flamewm_api::{ErrorCode, FlameError, FlameResult, OutputId};
 
@@ -282,20 +284,18 @@ pub struct LayoutStore;
 impl LayoutStore {
     #[must_use]
     pub fn serialize(positions: &BTreeMap<PathBuf, StoredPosition>) -> String {
-        positions
-            .iter()
-            .map(|(path, position)| {
-                format!(
-                    "{}\t{}\t{}\t{}",
-                    hex(path.as_os_str().as_bytes()),
-                    hex(position.output.as_str().as_bytes()),
-                    position.cell.column,
-                    position.cell.row
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n"
+        let mut text = String::new();
+        for (path, position) in positions {
+            push_hex(&mut text, path.as_os_str().as_bytes());
+            text.push('\t');
+            push_hex(&mut text, position.output.as_str().as_bytes());
+            let _ = writeln!(text, "\t{}\t{}", position.cell.column, position.cell.row);
+        }
+        // An empty layout is stored as one blank line.
+        if text.is_empty() {
+            text.push('\n');
+        }
+        text
     }
 
     pub fn parse(text: &str) -> FlameResult<BTreeMap<PathBuf, StoredPosition>> {

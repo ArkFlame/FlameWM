@@ -426,17 +426,22 @@ enum FieldTier {
 /// comment sentence matches almost any short query.
 fn field_score(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
     let lane = u8::from(tier != FieldTier::Name);
-    let (kind, gaps) = if tier == FieldTier::Incidental {
-        field.contains(needle).then_some((2, 0))?
-    } else if field.starts_with(needle) {
-        (0, 0)
-    } else if field
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.starts_with(needle))
-    {
-        (1, 0)
-    } else if field.contains(needle) {
-        (2, 0)
+    // One `contains` rejects most fields before the prefix and word-start tests.
+    let (kind, gaps) = if field.contains(needle) {
+        if tier == FieldTier::Incidental {
+            (2, 0)
+        } else if field.starts_with(needle) {
+            (0, 0)
+        } else if field
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.starts_with(needle))
+        {
+            (1, 0)
+        } else {
+            (2, 0)
+        }
+    } else if tier == FieldTier::Incidental {
+        return None;
     } else {
         (3, fuzzy_score(field, needle)?)
     };
@@ -711,6 +716,11 @@ impl StartModel {
     }
 
     pub fn replace_applications(&mut self, applications: Vec<DesktopApplication>) {
+        // A catalog revision bump often republishes the same set: keep the index, the ranked
+        // cache and the generation.
+        if self.applications == applications {
+            return;
+        }
         self.applications = applications;
         // Keep the `set_favorites` invariant: a favorite whose application left the catalog must
         // not keep the Favorites row visible over an empty flyout.
@@ -912,8 +922,14 @@ impl StartModel {
                     .map(|score| (index, score))
             })
             .collect();
-        // `alpha` is unique per application, so an unstable sort has one possible result.
-        ranked.sort_unstable_by_key(|&(index, score)| (score, self.entries[index].alpha));
+        if narrowed.is_none() {
+            // Candidates come from `sorted`, already in `alpha` order: a stable sort by score
+            // alone gives the same result.
+            ranked.sort_by_key(|&(_, score)| score);
+        } else {
+            // `alpha` is unique per application, so an unstable sort has one possible result.
+            ranked.sort_unstable_by_key(|&(index, score)| (score, self.entries[index].alpha));
+        }
         let indices = ranked.into_iter().map(|(index, _)| index).collect();
         drop(cache);
         *self.search_cache.borrow_mut() =

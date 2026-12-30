@@ -88,29 +88,44 @@ pub(super) fn over(pixel: &mut [f32; 4], color: Rgb, coverage: f32) {
     pixel[3] = alpha;
 }
 
-/// RGBA8 analog face: 60 ticks (5-minute ticks heavier), hour/minute hands,
-/// accent-colored second hand and hub. Numerals are HTML nodes, not pixels.
-pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: Rgb) -> Vec<u8> {
-    let size = size.max(1);
+type Hand = (Rgb, (f32, f32), (f32, f32), f32);
+
+/// The part of an analog face that never moves between seconds: its ticks, for one size and color.
+struct TickLayer {
+    size: u32,
+    color: Rgb,
+    pixels: Vec<[f32; 4]>,
+    bytes: Vec<u8>,
+}
+
+/// Faces kept per thread: enough for two analog clocks of different size or color.
+const TICK_LAYERS: usize = 2;
+
+thread_local! {
+    static TICK_LAYER_CACHE: std::cell::RefCell<Vec<TickLayer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn face_point(center: f32, turn: f32, r: f32) -> (f32, f32) {
+    let angle = turn * std::f32::consts::TAU;
+    (center + r * angle.sin(), center - r * angle.cos())
+}
+
+fn face_bytes(pixel: [f32; 4]) -> [u8; 4] {
+    [
+        pixel[0].round() as u8,
+        pixel[1].round() as u8,
+        pixel[2].round() as u8,
+        (pixel[3] * 255.0).round() as u8,
+    ]
+}
+
+fn tick_layer(size: u32, color: Rgb) -> TickLayer {
     let side = size as f32;
     let center = side / 2.0;
     let radius = center - 1.0;
-    let point = |turn: f32, r: f32| {
-        let angle = turn * std::f32::consts::TAU;
-        (center + r * angle.sin(), center - r * angle.cos())
-    };
-    let turns = hand_turns(time);
     let hour_half = (side * 0.012).max(0.6);
     let minute_half = (side * 0.005).max(0.5);
-    let hand_specs = [
-        (hands, turns.hour, -0.12, 0.5, side * 0.028),
-        (hands, turns.minute, -0.12, 0.78, side * 0.018),
-        (accent, turns.second, -0.25, 0.9, (side * 0.006).max(0.6)),
-    ];
-    let mut pixels = vec![[0.0f32; 4]; (size * size) as usize];
-    // Tick and hand endpoints depend only on time and geometry, never on the pixel, so they are
-    // resolved once per face instead of once per pixel (60 ticks x sin/cos over the whole face
-    // was the dominant cost of a seconds clock).
     // Each tick is a radial capsule: every point on it lies between `inner` and `radius` from the
     // centre. A pixel whose centre is outside `[near, far]` is at least `half + 0.5` from the tick,
     // so its coverage is zero and the evaluation is skipped. The 1.5 px margin (instead of 0.5)
@@ -125,8 +140,8 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
                 (radius * 0.95, minute_half)
             };
             (
-                point(turn, inner),
-                point(turn, radius),
+                face_point(center, turn, inner),
+                face_point(center, turn, radius),
                 half,
                 inner - half - 1.5,
                 radius + half + 1.5,
@@ -138,49 +153,95 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
     let ring_min = ticks
         .iter()
         .fold(f32::INFINITY, |min, tick| min.min(tick.3));
-    #[allow(clippy::type_complexity)]
-    let hands_geom: Vec<(Rgb, (f32, f32), (f32, f32), f32)> = hand_specs
-        .iter()
-        .map(|&(color, turn, from, to, half)| {
-            (
-                color,
-                point(turn, radius * from),
-                point(turn, radius * to),
-                half,
-            )
-        })
-        .collect();
+    let mut pixels = vec![[0.0f32; 4]; (size * size) as usize];
     for y in 0..size {
         for x in 0..size {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let pixel = &mut pixels[(y * size + x) as usize];
             let dist = (px - center).hypot(py - center);
             if dist >= ring_min {
+                let pixel = &mut pixels[(y * size + x) as usize];
                 for &(from, to, half, near, far) in &ticks {
                     if dist > near && dist < far {
-                        over(pixel, hands, segment_coverage(px, py, from, to, half));
+                        over(pixel, color, segment_coverage(px, py, from, to, half));
                     }
                 }
             }
-            for &(color, from, to, half) in &hands_geom {
-                over(pixel, color, segment_coverage(px, py, from, to, half));
-            }
-            let hub = segment_coverage(px, py, (center, center), (center, center), side * 0.035);
-            over(pixel, hands, hub);
         }
     }
-    // Pre-sized: a `flat_map` collect has no exact size hint and grew the buffer several times per
-    // one-second face refresh.
     let mut bytes = Vec::with_capacity(pixels.len() * 4);
-    for pixel in &pixels {
-        bytes.extend([
-            pixel[0].round() as u8,
-            pixel[1].round() as u8,
-            pixel[2].round() as u8,
-            (pixel[3] * 255.0).round() as u8,
-        ]);
+    for &pixel in &pixels {
+        bytes.extend(face_bytes(pixel));
+    }
+    TickLayer {
+        size,
+        color,
+        pixels,
+        bytes,
+    }
+}
+
+/// Copies the tick layer and redraws only the pixels a hand or the hub can reach.
+fn draw_hands(layer: &TickLayer, hands: &[Hand]) -> Vec<u8> {
+    let size = layer.size;
+    let mut bytes = layer.bytes.clone();
+    for &(_, from, to, half) in hands {
+        // Coverage is zero from `half + 0.5` away; the extra pixel absorbs f32 rounding.
+        let reach = half + 1.5;
+        let low = |a: f32, b: f32| ((a.min(b) - reach).max(0.0) as u32).min(size - 1);
+        let high = |a: f32, b: f32| ((a.max(b) + reach).max(0.0) as u32).min(size - 1);
+        for y in low(from.1, to.1)..=high(from.1, to.1) {
+            for x in low(from.0, to.0)..=high(from.0, to.0) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let index = (y * size + x) as usize;
+                // Always composited from the tick layer with every hand, so a pixel visited by
+                // two boxes gets the same value twice.
+                let mut pixel = layer.pixels[index];
+                for &(color, from, to, half) in hands {
+                    over(&mut pixel, color, segment_coverage(px, py, from, to, half));
+                }
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&face_bytes(pixel));
+            }
+        }
     }
     bytes
+}
+
+/// RGBA8 analog face: 60 ticks (5-minute ticks heavier), hour/minute hands,
+/// accent-colored second hand and hub. Numerals are HTML nodes, not pixels.
+pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: Rgb) -> Vec<u8> {
+    let size = size.max(1);
+    let side = size as f32;
+    let center = side / 2.0;
+    let radius = center - 1.0;
+    let turns = hand_turns(time);
+    // The hub is a zero-length capsule drawn over the hands.
+    let geometry = [
+        (hands, turns.hour, -0.12, 0.5, side * 0.028),
+        (hands, turns.minute, -0.12, 0.78, side * 0.018),
+        (accent, turns.second, -0.25, 0.9, (side * 0.006).max(0.6)),
+        (hands, 0.0, 0.0, 0.0, side * 0.035),
+    ]
+    .map(|(color, turn, from, to, half): (Rgb, f32, f32, f32, f32)| {
+        (
+            color,
+            face_point(center, turn, radius * from),
+            face_point(center, turn, radius * to),
+            half,
+        )
+    });
+    TICK_LAYER_CACHE.with_borrow_mut(|cache| {
+        let found = cache
+            .iter()
+            .position(|layer| layer.size == size && layer.color == hands);
+        let index = found.unwrap_or_else(|| {
+            if cache.len() == TICK_LAYERS {
+                cache.remove(0);
+            }
+            cache.push(tick_layer(size, hands));
+            cache.len() - 1
+        });
+        draw_hands(&cache[index], &geometry)
+    })
 }
 
 pub(super) fn color(rgb: Rgb, alpha: u8) -> UiColor {
@@ -267,3 +328,77 @@ pub(crate) fn ring_pixels(
 #[cfg(test)]
 #[path = "bench_pixels.rs"]
 mod bench_pixels;
+
+#[cfg(test)]
+mod face_cache_tests {
+    use super::*;
+
+    /// Every layer composited over every pixel, without cache or culling.
+    fn full_face(size: u32, time: WallTime, hands: Rgb, accent: Rgb) -> Vec<u8> {
+        let side = size as f32;
+        let center = side / 2.0;
+        let radius = center - 1.0;
+        let turns = hand_turns(time);
+        let mut out = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut pixel = [0.0f32; 4];
+                for minute in 0..60 {
+                    let (inner, half) = if minute % 5 == 0 {
+                        (0.84, (side * 0.012).max(0.6))
+                    } else {
+                        (0.95, (side * 0.005).max(0.5))
+                    };
+                    let turn = minute as f32 / 60.0;
+                    let from = face_point(center, turn, radius * inner);
+                    let to = face_point(center, turn, radius);
+                    over(&mut pixel, hands, segment_coverage(px, py, from, to, half));
+                }
+                let mut draw = |color, turn, from: f32, to: f32, half| {
+                    let from = face_point(center, turn, radius * from);
+                    let to = face_point(center, turn, radius * to);
+                    over(&mut pixel, color, segment_coverage(px, py, from, to, half));
+                };
+                draw(hands, turns.hour, -0.12, 0.5, side * 0.028);
+                draw(hands, turns.minute, -0.12, 0.78, side * 0.018);
+                draw(accent, turns.second, -0.25, 0.9, (side * 0.006).max(0.6));
+                draw(hands, 0.0, 0.0, 0.0, side * 0.035);
+                out.extend(face_bytes(pixel));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cached_face_matches_full_render() {
+        let white = Rgb::new(255, 255, 255);
+        let dark = Rgb::new(20, 20, 20);
+        let accent = Rgb::new(239, 64, 72);
+        // Repeated sizes hit the cache; the third entry evicts one.
+        for (size, color) in [
+            (96, white),
+            (96, white),
+            (97, dark),
+            (192, white),
+            (96, white),
+        ] {
+            for (hour, minute, second) in [(0, 0, 0), (10, 8, 37), (4, 38, 22), (23, 59, 59)] {
+                let time = WallTime {
+                    year: 2026,
+                    month: 12,
+                    day: 30,
+                    weekday: 3,
+                    hour,
+                    minute,
+                    second,
+                };
+                assert_eq!(
+                    analog_face_pixels(size, time, color, accent),
+                    full_face(size, time, color, accent),
+                    "size {size} at {hour}:{minute}:{second}"
+                );
+            }
+        }
+    }
+}
