@@ -244,12 +244,7 @@ fn device_scale_from_thousandths(thousandths: Option<u32>) -> f64 {
 /// root (issue #501).
 fn root_device_scale(conn: &RustConnection, root: Window) -> f64 {
     let read = || -> Option<u32> {
-        let atom = conn
-            .intern_atom(true, b"_FLAMEWM_DEVICE_SCALE")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
+        let atom = crate::atoms::intern(conn, true, b"_FLAMEWM_DEVICE_SCALE").ok()?;
         if atom == 0 {
             return None;
         }

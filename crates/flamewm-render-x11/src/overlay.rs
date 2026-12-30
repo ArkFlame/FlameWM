@@ -21,6 +21,7 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_ulong;
 
 use crate::app::cached_argb32_visual;
+use crate::app::intern_cached;
 use crate::lamp::{self, LampBand, PanelEdge};
 use crate::warp::{self, WarpRect, WarpSource};
 use crate::xcomposite::{CapturedImage, check_capture_size, upload_argb_pixmap};
@@ -28,7 +29,7 @@ use crate::xlib::{
     ALLOC_NONE, CW_BACK_PIXEL, CW_COLORMAP, CW_OVERRIDE_REDIRECT, Colormap, Display,
     INPUT_OUTPUT_CLASS, Pixmap, TRANSPARENT_CLEAR_PIXEL, Window, XCreateColormap, XCreatePixmap,
     XCreateWindow, XDefaultDepth, XDefaultScreen, XDefaultVisual, XDestroyWindow, XFlush,
-    XFreeColormap, XInternAtom, XMapWindow, XRaiseWindow, XRootWindow, XSetWindowAttributes,
+    XFreeColormap, XMapWindow, XRaiseWindow, XRootWindow, XSetWindowAttributes,
 };
 use crate::xrender_transform::{PICT_STANDARD_RGB_24, XRenderTransformApi};
 use crate::xshape::{XShapeBridge, rounded_mask_spans};
@@ -73,7 +74,7 @@ pub fn compositing_manager_running(display: *mut Display) -> bool {
     // SAFETY: the display is live per the caller contract; the name is a static NUL-terminated
     // string and `only_if_exists` keeps the atom lookup from creating it.
     unsafe {
-        let atom = XInternAtom(display, c"_NET_WM_CM_S0".as_ptr().cast(), 1);
+        let atom = intern_cached(display, "_NET_WM_CM_S0", true);
         atom != 0 && XGetSelectionOwner(display, atom) != 0
     }
 }

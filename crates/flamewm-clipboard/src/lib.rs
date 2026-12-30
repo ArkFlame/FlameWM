@@ -153,6 +153,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use flamewm_api::clipboard::ClipboardHistoryEntry;
+use flamewm_x11_desktop::atoms::intern_many;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode, Property};
@@ -803,16 +804,9 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Interns `names` with all requests pipelined before the first reply.
+/// Interns `names` in one pipeline, with this crate's error type.
 fn intern(conn: &RustConnection, names: &[&str]) -> Result<Vec<Atom>, String> {
-    let cookies = names
-        .iter()
-        .map(|name| conn.intern_atom(false, name.as_bytes()).map_err(err))
-        .collect::<Result<Vec<_>, _>>()?;
-    cookies
-        .into_iter()
-        .map(|cookie| Ok(cookie.reply().map_err(err)?.atom))
-        .collect()
+    intern_many(conn, false, names).map_err(err)
 }
 
 #[cfg(test)]

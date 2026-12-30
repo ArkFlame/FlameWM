@@ -966,12 +966,11 @@ fn automatic_frame_redirect_available<C: Connection>(conn: &C, screen_num: usize
     if !composite {
         return false;
     }
-    let owner = conn
-        .intern_atom(true, format!("_NET_WM_CM_S{screen_num}").as_bytes())
+    let name = format!("_NET_WM_CM_S{screen_num}");
+    let owner = flamewm_x11_desktop::atoms::intern(conn, true, name.as_bytes())
         .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .filter(|reply| reply.atom != x11rb::NONE)
-        .and_then(|reply| conn.get_selection_owner(reply.atom).ok())
+        .filter(|&atom| atom != x11rb::NONE)
+        .and_then(|atom| conn.get_selection_owner(atom).ok())
         .and_then(|cookie| cookie.reply().ok())
         .map_or(x11rb::NONE, |reply| reply.owner);
     owner == x11rb::NONE

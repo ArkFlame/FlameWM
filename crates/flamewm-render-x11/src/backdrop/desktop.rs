@@ -52,11 +52,7 @@ pub(crate) unsafe fn published_desktop_frame(display: *mut Display) -> Option<De
 ///
 /// `display` must be live.
 pub(crate) unsafe fn intern_desktop_frame_atom(display: *mut Display) -> Atom {
-    let Ok(name) = std::ffi::CString::new(DESKTOP_FRAME_PROPERTY) else {
-        return 0;
-    };
-    // SAFETY: live display per the contract; `only_if_exists` keeps the lookup from creating it.
-    unsafe { XInternAtom(display, name.as_ptr(), 1) }
+    crate::app::intern_cached(display, DESKTOP_FRAME_PROPERTY, true)
 }
 
 /// The published desktop frame as last read from the root, plus the property's atom. A read
@@ -166,11 +162,7 @@ pub(super) unsafe fn root_cardinals(
     name: &str,
     max_words: usize,
 ) -> Vec<u32> {
-    let Ok(name) = std::ffi::CString::new(name) else {
-        return Vec::new();
-    };
-    // SAFETY: live display per the contract; `only_if_exists` keeps the lookup from creating it.
-    let atom = unsafe { XInternAtom(display, name.as_ptr(), 1) };
+    let atom = crate::app::intern_cached(display, name, true);
     if atom == 0 {
         return Vec::new();
     }

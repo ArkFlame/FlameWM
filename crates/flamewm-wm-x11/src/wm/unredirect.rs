@@ -30,10 +30,7 @@ pub(super) fn opacity_atom<C: Connection>(conn: &C) -> u32 {
     if !env_enabled() {
         return 0;
     }
-    conn.intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .map_or(0, |reply| reply.atom)
+    flamewm_x11_desktop::atoms::intern(conn, false, b"_NET_WM_WINDOW_OPACITY").unwrap_or(0)
 }
 
 /// The opacity verdict from the replies `probe_opaque` reads. A zero atom means the opacity property

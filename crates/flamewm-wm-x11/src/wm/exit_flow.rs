@@ -252,7 +252,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// The `_NET_WM_PID` of `window`, when the client sets it.
     fn client_pid(&self, window: Window) -> Result<Option<u32>, ReplyError> {
-        let atom = self.conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let atom = flamewm_x11_desktop::atoms::intern(&*self.conn, false, b"_NET_WM_PID")?;
         let reply = self
             .conn
             .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?

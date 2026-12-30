@@ -162,15 +162,10 @@ impl X11Desktop {
             "WM_DELETE_WINDOW",
             "_NET_SUPPORTING_WM_CHECK",
         ];
-        // Send every InternAtom before reading any reply: one round trip, not one per name.
-        let cookies = names
-            .iter()
-            .map(|name| conn.intern_atom(false, name.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
+        let interned = flamewm_x11_desktop::atoms::intern_many(&*conn, false, &names)
             .map_err(FlameError::io)?;
         let mut atoms = BTreeMap::new();
-        for (name, cookie) in names.into_iter().zip(cookies) {
-            let atom = cookie.reply().map_err(FlameError::io)?.atom;
+        for (name, atom) in names.into_iter().zip(interned) {
             atoms.insert(name.to_owned(), atom);
         }
         Ok(Self {

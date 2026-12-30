@@ -251,10 +251,8 @@ impl SurfaceController {
 
     pub(super) fn icon_geometry_atom(&mut self) -> Atom {
         if self.icon_geometry_atom == 0 {
-            let Ok(name) = std::ffi::CString::new("_NET_WM_ICON_GEOMETRY") else {
-                return 0;
-            };
-            self.icon_geometry_atom = unsafe { XInternAtom(self.display, name.as_ptr(), 0) };
+            self.icon_geometry_atom =
+                crate::app::intern_cached(self.display, "_NET_WM_ICON_GEOMETRY", false);
         }
         self.icon_geometry_atom
     }

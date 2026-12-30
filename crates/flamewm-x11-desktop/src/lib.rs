@@ -1,5 +1,6 @@
 //! X11 helpers used by `flamewm-wm-x11`: lock and session plumbing, shortcut grabs, shared
 //! EWMH/RandR bodies and the workspace plan writer. The window manager owns its `X11Desktop`.
+//! [`atoms`] is the atom interning owner for every `x11rb` client on the workspace x11rb version.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -21,6 +22,7 @@ use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+pub mod atoms;
 mod session;
 pub use session::*;
 mod lock;
@@ -53,12 +55,8 @@ impl SessionLockChannel {
     pub(crate) fn connect() -> FlameResult<Self> {
         let (conn, screen) = x11rb::connect(None).map_err(FlameError::io)?;
         let root = conn.setup().roots[screen].root;
-        let atom = conn
-            .intern_atom(false, SESSION_LOCKED_PROPERTY.as_bytes())
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?
-            .atom;
+        let atom = atoms::intern(&conn, false, SESSION_LOCKED_PROPERTY.as_bytes())
+            .map_err(FlameError::io)?;
         Ok(Self { conn, root, atom })
     }
 }
@@ -108,16 +106,8 @@ pub fn apply_workspace_plan_to_root(
         "UTF8_STRING",
     ];
     plan.validate()?;
-    let cookies = NAMES
-        .iter()
-        .map(|name| conn.intern_atom(false, name.as_bytes()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(FlameError::io)?;
-    let mut atoms: [Atom; 6] = [0; 6];
-    for (slot, cookie) in atoms.iter_mut().zip(cookies) {
-        *slot = cookie.reply().map_err(FlameError::io)?.atom;
-    }
-    let [client_list, desktop, count, names_atom, current, utf8] = atoms;
+    let [client_list, desktop, count, names_atom, current, utf8] =
+        atoms::intern_array(conn, false, NAMES).map_err(FlameError::io)?;
 
     let mut names = Vec::new();
     for name in &plan.new_names {

@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 use flamewm_api::{FlameError, FlameResult};
+use flamewm_x11_desktop::atoms::intern;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use x11rb::connection::Connection;
@@ -88,12 +89,7 @@ impl X11ManagerPort {
     fn atom(&mut self, name: &str) -> FlameResult<u32> {
         let conn = &self.conn;
         self.atoms.get_or_intern(name, || {
-            Ok(conn
-                .intern_atom(false, name.as_bytes())
-                .map_err(x11_error)?
-                .reply()
-                .map_err(x11_error)?
-                .atom)
+            intern(conn, false, name.as_bytes()).map_err(x11_error)
         })
     }
 

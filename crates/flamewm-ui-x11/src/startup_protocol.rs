@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, RawFd};
 
+use flamewm_x11_desktop::atoms::intern_array;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -51,11 +52,7 @@ impl StartupX11Observer {
             b"_NET_CLIENT_LIST",
             b"_NET_ACTIVE_WINDOW",
         ];
-        let cookies = names.map(|name| conn.intern_atom(false, name).map_err(|e| e.to_string()));
-        let mut atoms: [Atom; 7] = [0; 7];
-        for (slot, cookie) in atoms.iter_mut().zip(cookies) {
-            *slot = cookie?.reply().map_err(|e| e.to_string())?.atom;
-        }
+        let atoms = intern_array(&conn, false, names).map_err(|e| e.to_string())?;
         let [
             begin,
             cont,

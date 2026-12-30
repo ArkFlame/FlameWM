@@ -8,6 +8,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use flamewm_x11_desktop::atoms::intern;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
@@ -882,16 +884,8 @@ pub fn grab<C: Connection>(conn: &C, screen: usize, requested: Rect) -> Result<I
     Ok(image)
 }
 
-fn atom<C: Connection>(conn: &C, name: &[u8]) -> Result<u32> {
-    conn.intern_atom(false, name)
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map(|r| r.atom)
-        .map_err(|e| e.to_string())
-}
-
 pub fn active_window<C: Connection>(conn: &C, root: Window) -> Result<Window> {
-    let active = atom(conn, b"_NET_ACTIVE_WINDOW")?;
+    let active = intern(conn, false, b"_NET_ACTIVE_WINDOW").map_err(|e| e.to_string())?;
     let property = conn
         .get_property(false, root, active, AtomEnum::WINDOW, 0, 1)
         .map_err(|e| e.to_string())?
