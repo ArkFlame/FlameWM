@@ -275,7 +275,7 @@ use smithay::wayland::pointer_constraints::{
 };
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
     set_data_device_focus,
 };
 use smithay::wayland::selection::primary_selection::set_primary_focus;
@@ -2256,7 +2256,6 @@ impl ClientDndGrabHandler for State {
         self.request_paint();
     }
 }
-impl ServerDndGrabHandler for State {}
 
 delegate_data_device!(State);
 

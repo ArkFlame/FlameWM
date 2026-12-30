@@ -147,6 +147,7 @@ mod transient;
 mod virtual_output;
 mod watchdog;
 mod xdg_foreign;
+mod xdnd_bridge;
 mod xwayland;
 mod xwayland_xsettings;
 

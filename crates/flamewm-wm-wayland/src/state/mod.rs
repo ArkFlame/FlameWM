@@ -930,6 +930,8 @@ pub struct State {
     pub props: Option<Props>,
     /// The `XWayland` client, kept so the client scale can follow output scale changes (issue #501).
     pub xwayland_client: Option<Client>,
+    /// X11 to Wayland drag-and-drop; `None` without `XWayland`.
+    pub xdnd: Option<crate::xdnd_bridge::XdndBridge>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
     pub(crate) component_owner: Option<component_reload::ComponentOwner>,

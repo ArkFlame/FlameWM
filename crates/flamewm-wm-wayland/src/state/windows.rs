@@ -282,6 +282,7 @@ impl State {
             display_number: None,
             props: None,
             xwayland_client: None,
+            xdnd: None,
             autostart: std::env::var("FLAMEWM_WAYLAND_AUTOSTART")
                 .map(|value| {
                     value
