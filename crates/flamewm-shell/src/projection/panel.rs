@@ -396,11 +396,20 @@ fn project_pager_layout(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
     shown: &[bool],
+    single_row: bool,
 ) -> Result<(), String> {
-    let columns = pager_columns(snapshot.map_or(0, |snapshot| snapshot.count));
+    let count = snapshot.map_or(0, |snapshot| snapshot.count);
+    let columns = pager_columns(count);
+    // One row: each column keeps its top cell and its bottom cell moves `columns` to the right,
+    // which preserves the row-major workspace order without renumbering cell ids.
+    let (rows_shown, column_top) = if single_row {
+        (1.0, (PAGER_CELL_HEIGHT + PAGER_CELL_GAP) / 2.0)
+    } else {
+        (2.0, 0.0)
+    };
     document.size(
         "workspace-pager",
-        scaled(pager_width(columns)),
+        scaled(pager_width(if single_row { count } else { columns })),
         taskbar_scale::node_height(taskbar_scale::factor()),
     )?;
     // One reused buffer for every column and cell id: the layout pass runs on each panel
@@ -410,11 +419,11 @@ fn project_pager_layout(
         id.clear();
         let _ = write!(id, "workspace-column-{}", column + 1);
         if column < columns {
-            document.position(&id, scaled(cell_left(column)), 0.0)?;
+            document.position(&id, scaled(cell_left(column)), scaled(column_top))?;
             document.size(
                 &id,
                 scaled(PAGER_CELL_WIDTH),
-                scaled(2.0 * PAGER_CELL_HEIGHT + PAGER_CELL_GAP),
+                scaled(rows_shown * PAGER_CELL_HEIGHT + (rows_shown - 1.0) * PAGER_CELL_GAP),
             )?;
             document.visible(&id, true)?;
         } else {
@@ -425,6 +434,13 @@ fn project_pager_layout(
         id.clear();
         let _ = write!(id, "workspace-{cell}");
         document.visible(&id, shown.get(cell).copied().unwrap_or(false))?;
+        // Cells are numbered column by column: odd on top, even below.
+        let (left, top) = match (cell % 2 == 0, single_row) {
+            (false, _) => (0.0, 0.0),
+            (true, false) => (0.0, PAGER_CELL_HEIGHT + PAGER_CELL_GAP),
+            (true, true) => (cell_left(columns), 0.0),
+        };
+        document.position(&id, scaled(left), scaled(top))?;
     }
     Ok(())
 }
@@ -433,6 +449,24 @@ fn project_pager_layout(
 /// projection deliberately emits no cells in that case. Hide its entire node
 /// (including its separate-taskbar capsule) instead of leaving an empty border.
 /// Reused by the synchronous and asynchronous panel paths.
+/// The focused window title (`taskbarShowWindowTitle`); hidden when off, on a vertical bar or when
+/// no window is focused. The stylesheet ellipsizes it.
+pub(crate) fn project_window_title(
+    document: &mut impl UiDocumentAccess,
+    snapshot: &ShellSnapshot,
+    items: TaskbarItems,
+    vertical: bool,
+) -> Result<(), String> {
+    let title = snapshot
+        .windows
+        .iter()
+        .find(|window| window.focused)
+        .map_or("", |window| window.title.as_str());
+    let shown = items.window_title && !vertical && !title.is_empty();
+    document.text_ref("window-title-label", if shown { title } else { "" })?;
+    document.visible("window-title", shown)
+}
+
 pub(crate) fn workspace_pager_visible(
     items: TaskbarItems,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
@@ -463,8 +497,9 @@ fn pager_shown(
 pub(crate) fn project_pager_visibility(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
+    single_row: bool,
 ) -> Result<(), String> {
-    project_pager_layout(document, snapshot, &pager_shown(snapshot))
+    project_pager_layout(document, snapshot, &pager_shown(snapshot), single_row)
 }
 
 /// Pager pass: columns, box, cell visibility, labels and fills.
@@ -474,13 +509,14 @@ pub(crate) fn project_pager_visibility(
 pub(crate) fn project_pager(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
+    single_row: bool,
 ) -> Result<(), String> {
     // Cells derive directly from snapshot indices, as in
     // `project_pager_visibility`: building a `WorkspaceView` per workspace on
     // every pass allocated a label `String`, a name `String` (cloned, or a
     // fresh `vec![String::new(); count]`) and the views `Vec`, while this
     // pass only ever read the index-derived label (`index + 1`) and active state.
-    project_pager_layout(document, snapshot, &pager_shown(snapshot))?;
+    project_pager_layout(document, snapshot, &pager_shown(snapshot), single_row)?;
     let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) else {
         return Ok(());
     };
@@ -756,6 +792,10 @@ pub struct TaskbarItems {
     pub workspaces: bool,
     pub start_button: bool,
     pub pinned_apps: bool,
+    /// `taskbarShowWindowTitle`: the focused window title follows the task slots.
+    pub window_title: bool,
+    /// `taskbarSingleRowWorkspaces`: the pager draws one row instead of two.
+    pub single_row_workspaces: bool,
     /// `taskbarShowDesktopButton`: the show-desktop strip at the bar end.
     pub desktop_button: bool,
     /// `taskbarActivities`: the running-window area renders at all.
@@ -790,6 +830,8 @@ impl Default for TaskbarItems {
             workspaces: true,
             start_button: true,
             pinned_apps: true,
+            window_title: false,
+            single_row_workspaces: false,
             desktop_button: true,
             activities: true,
             separate: false,
@@ -982,7 +1024,12 @@ pub(crate) fn project_panel(
     project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;
 
-    project_pager(document, snapshot.workspaces.as_ref())?;
+    project_pager(
+        document,
+        snapshot.workspaces.as_ref(),
+        view.items.single_row_workspaces,
+    )?;
+    project_window_title(document, snapshot, view.items, vertical)?;
     document.visible(
         "workspace-pager",
         workspace_pager_visible(view.items, snapshot.workspaces.as_ref()),

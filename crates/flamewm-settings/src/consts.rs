@@ -70,6 +70,8 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "taskbar-workspaces-on",
     "taskbar-start-button-on",
     "taskbar-pinned-apps-on",
+    "taskbar-window-title-on",
+    "taskbar-single-row-workspaces-on",
     "taskbar-desktop-button-on",
     "custom-window-outline-on",
     "surface-custom-on",
@@ -322,6 +324,18 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "taskbar-pinned-apps-on",
         "taskbar-pinned-apps-off",
         true,
+    ),
+    (
+        "taskbarShowWindowTitle",
+        "taskbar-window-title-on",
+        "taskbar-window-title-off",
+        false,
+    ),
+    (
+        "taskbarSingleRowWorkspaces",
+        "taskbar-single-row-workspaces-on",
+        "taskbar-single-row-workspaces-off",
+        false,
     ),
     (
         "taskbarShowDesktopButton",

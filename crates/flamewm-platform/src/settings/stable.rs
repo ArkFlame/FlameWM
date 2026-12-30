@@ -158,6 +158,8 @@ stable_settings! {
     (false, taskbar, "taskbarShowWorkspaces", taskbar_show_workspaces),
     (false, taskbar, "taskbarShowStartButton", taskbar_show_start_button),
     (false, taskbar, "taskbarShowPinnedApps", taskbar_show_pinned_apps),
+    (false, taskbar, "taskbarShowWindowTitle", taskbar_show_window_title),
+    (false, taskbar, "taskbarSingleRowWorkspaces", taskbar_single_row_workspaces),
     (false, taskbar, "workspaceOsd", workspace_osd),
     (false, taskbar, "workspaceWrap", workspace_wrap),
     (false, windows, "switchWorkspaceOnEdgeDrag", switch_workspace_on_edge_drag),

@@ -173,6 +173,12 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         workspaces: bool_setting(snapshot, "taskbarShowWorkspaces", defaults.workspaces),
         start_button: bool_setting(snapshot, "taskbarShowStartButton", defaults.start_button),
         pinned_apps: bool_setting(snapshot, "taskbarShowPinnedApps", defaults.pinned_apps),
+        window_title: bool_setting(snapshot, "taskbarShowWindowTitle", defaults.window_title),
+        single_row_workspaces: bool_setting(
+            snapshot,
+            "taskbarSingleRowWorkspaces",
+            defaults.single_row_workspaces,
+        ),
         desktop_button: bool_setting(
             snapshot,
             "taskbarShowDesktopButton",
