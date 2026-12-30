@@ -26,6 +26,8 @@ mod region_gate;
 mod tile_strips;
 
 #[cfg(test)]
+mod bench_damage;
+#[cfg(test)]
 mod device_bounds_tests;
 #[cfg(test)]
 mod expose_plan_tests;
