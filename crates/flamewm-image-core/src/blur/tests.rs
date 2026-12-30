@@ -591,4 +591,90 @@ mod cases {
             println!("blur 1920x1080 radius {radius}: p50 {p50:?} p95 {p95:?}");
         }
     }
+
+    mod harness {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/lib/bench.rs"
+        ));
+    }
+
+    /// Full-resolution radius, where every variant is byte-exact, including the float oracle.
+    type Blur = fn(&mut BlurScratch, &mut [u8], u32, u32);
+
+    const BENCH_RADIUS: f32 = 4.0;
+
+    fn blur_current(scratch: &mut BlurScratch, px: &mut [u8], w: u32, h: u32) {
+        gaussian_blur_rgba_with(scratch, px, w, h, BENCH_RADIUS).unwrap();
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_blur_variants() {
+        let variants: [(&str, Blur); 11] = [
+            ("current", blur_current),
+            ("float_reference", |_, px, w, h| {
+                oracle::gaussian_blur_rgba(px, w, h, BENCH_RADIUS).unwrap();
+            }),
+            ("fresh_scratch", |_, px, w, h| {
+                blur_current(&mut BlurScratch::new(), px, w, h);
+            }),
+            ("allocating_wrapper", |_, px, w, h| {
+                gaussian_blur_rgba(px, w, h, BENCH_RADIUS).unwrap();
+            }),
+            ("release_every_call", |scratch, px, w, h| {
+                blur_current(scratch, px, w, h);
+                scratch.release();
+            }),
+            ("release_over_1m", |scratch, px, w, h| {
+                blur_current(scratch, px, w, h);
+                scratch.release_if_over_budget(1_048_576);
+            }),
+            ("thread_local_scratch", |_, px, w, h| {
+                thread_local! {
+                    static LOCAL: std::cell::RefCell<BlurScratch> =
+                        std::cell::RefCell::new(BlurScratch::new());
+                }
+                LOCAL.with_borrow_mut(|local| blur_current(local, px, w, h));
+            }),
+            ("mutex_scratch", |_, px, w, h| {
+                static SHARED: std::sync::LazyLock<std::sync::Mutex<BlurScratch>> =
+                    std::sync::LazyLock::new(|| std::sync::Mutex::new(BlurScratch::new()));
+                blur_current(&mut SHARED.lock().unwrap(), px, w, h);
+            }),
+            ("worker_thread", |scratch, px, w, h| {
+                std::thread::scope(|scope| {
+                    scope.spawn(move || blur_current(scratch, px, w, h));
+                });
+            }),
+            ("out_of_place", |scratch, px, w, h| {
+                let mut out = px.to_vec();
+                blur_current(scratch, &mut out, w, h);
+                px.copy_from_slice(&out);
+            }),
+            ("sized_by_double_frame", |_, px, w, h| {
+                let mut scratch = BlurScratch::new();
+                let mut primer = vec![0u8; px.len() * 2];
+                blur_current(&mut scratch, &mut primer, w, h * 2);
+                blur_current(&mut scratch, px, w, h);
+            }),
+        ];
+        for (w, h) in [(320u32, 240u32), (1920, 1080)] {
+            let source = noisy(w, h);
+            let mut scratch = BlurScratch::new();
+            let mut expected = source.clone();
+            blur_current(&mut scratch, &mut expected, w, h);
+            let mut work = source.clone();
+            for (name, blur) in variants {
+                work.copy_from_slice(&source);
+                blur(&mut scratch, &mut work, w, h);
+                assert!(work == expected, "{name} {w}x{h}");
+                harness::bench("blur", name, (w * h) as usize, || {
+                    work.copy_from_slice(&source);
+                    blur(&mut scratch, &mut work, w, h);
+                    std::hint::black_box(&mut work);
+                });
+            }
+        }
+    }
 }

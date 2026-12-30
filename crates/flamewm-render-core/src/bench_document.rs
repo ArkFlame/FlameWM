@@ -364,3 +364,162 @@ fn bench_image_scale() {
         black_box(&out);
     }
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_window_shadow_variants() {
+    use window_shadow::{nine_slice, outside_alpha, rounded_distance};
+
+    #[derive(Clone, Copy)]
+    struct Shadow {
+        w: u32,
+        h: u32,
+        spread: u32,
+        frame: (f32, f32, f32, f32),
+    }
+    type Draw = fn(Shadow, &mut [u8]);
+
+    fn shade(s: Shadow, x: u32, y: u32) -> u8 {
+        let d = rounded_distance(x as f32 + 0.5, y as f32 + 0.5, s.frame, 12.0);
+        (outside_alpha(d, s.spread) * 255.0) as u8
+    }
+    fn area(s: Shadow, mask: &mut [u8], (x0, y0, sw, sh): (u32, u32, u32, u32)) {
+        for y in y0..y0 + sh {
+            for x in x0..x0 + sw {
+                mask[(y * s.w + x) as usize] = shade(s, x, y);
+            }
+        }
+    }
+    fn current(s: Shadow, mask: &mut [u8]) {
+        area(s, mask, (0, 0, s.w, s.h));
+    }
+    fn row_chunks(s: Shadow, mask: &mut [u8]) {
+        for (y, row) in mask.chunks_exact_mut(s.w as usize).enumerate() {
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = shade(s, x as u32, y as u32);
+            }
+        }
+    }
+    fn mirror_x(s: Shadow, mask: &mut [u8]) {
+        for (y, row) in mask.chunks_exact_mut(s.w as usize).enumerate() {
+            for x in 0..s.w.div_ceil(2) {
+                let value = shade(s, x, y as u32);
+                row[x as usize] = value;
+                row[(s.w - 1 - x) as usize] = value;
+            }
+        }
+    }
+    fn mirror_y(s: Shadow, mask: &mut [u8]) {
+        let w = s.w as usize;
+        for y in 0..s.h.div_ceil(2) {
+            area(s, mask, (0, y, s.w, 1));
+            let from = y as usize * w;
+            mask.copy_within(from..from + w, (s.h - 1 - y) as usize * w);
+        }
+    }
+    fn mirror_quadrant(s: Shadow, mask: &mut [u8]) {
+        let w = s.w as usize;
+        for y in 0..s.h.div_ceil(2) {
+            let from = y as usize * w;
+            for x in 0..s.w.div_ceil(2) {
+                let value = shade(s, x, y);
+                mask[from + x as usize] = value;
+                mask[from + (s.w - 1 - x) as usize] = value;
+            }
+            mask.copy_within(from..from + w, (s.h - 1 - y) as usize * w);
+        }
+    }
+    fn skip_interior(s: Shadow, mask: &mut [u8]) {
+        let inset = s.spread + 12;
+        for y in 0..s.h {
+            if y >= inset && y + inset < s.h {
+                area(s, mask, (0, y, inset, 1));
+                area(s, mask, (s.w - inset, y, inset, 1));
+            } else {
+                area(s, mask, (0, y, s.w, 1));
+            }
+        }
+    }
+    fn nine(s: Shadow, mask: &mut [u8]) {
+        for slice in nine_slice(s.w - 2 * s.spread, s.h - 2 * s.spread, 12, s.spread) {
+            area(s, mask, slice);
+        }
+    }
+    fn replicate_edges(s: Shadow, mask: &mut [u8]) {
+        let corner = s.spread + 12;
+        let w = s.w as usize;
+        for y in 0..s.h {
+            let from = y as usize * w;
+            if y >= corner && y + corner < s.h {
+                if y == corner {
+                    area(s, mask, (0, y, s.w, 1));
+                } else {
+                    let first = corner as usize * w;
+                    mask.copy_within(first..first + w, from);
+                }
+            } else {
+                area(s, mask, (0, y, corner, 1));
+                area(s, mask, (s.w - corner, y, corner, 1));
+                let value = shade(s, corner, y);
+                mask[from + corner as usize..from + w - corner as usize].fill(value);
+            }
+        }
+    }
+    fn threads4(s: Shadow, mask: &mut [u8]) {
+        let rows = s.h.div_ceil(4);
+        std::thread::scope(|scope| {
+            for (index, part) in mask.chunks_mut((rows * s.w) as usize).enumerate() {
+                scope.spawn(move || {
+                    for (offset, row) in part.chunks_exact_mut(s.w as usize).enumerate() {
+                        let y = index as u32 * rows + offset as u32;
+                        for (x, out) in row.iter_mut().enumerate() {
+                            *out = shade(s, x as u32, y);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    fn column_major(s: Shadow, mask: &mut [u8]) {
+        for x in 0..s.w {
+            for y in 0..s.h {
+                mask[(y * s.w + x) as usize] = shade(s, x, y);
+            }
+        }
+    }
+
+    let variants: [(&str, Draw); 10] = [
+        ("current", current),
+        ("row_chunks", row_chunks),
+        ("mirror_x", mirror_x),
+        ("mirror_y", mirror_y),
+        ("mirror_quadrant", mirror_quadrant),
+        ("skip_interior", skip_interior),
+        ("nine_slices_all", nine),
+        ("replicate_edges", replicate_edges),
+        ("threads4_split", threads4),
+        ("column_major", column_major),
+    ];
+    let spread = 14_u32;
+    for (width, height) in [(200_u32, 150_u32), (800, 600), (1920, 1040)] {
+        let shadow = Shadow {
+            w: width + 2 * spread,
+            h: height + 2 * spread,
+            spread,
+            frame: (spread as f32, spread as f32, width as f32, height as f32),
+        };
+        let len = (shadow.w * shadow.h) as usize;
+        let scale = (width * height) as usize;
+        let mut expected = vec![0u8; len];
+        current(shadow, &mut expected);
+        for (name, draw) in variants {
+            let mut mask = vec![0u8; len];
+            draw(shadow, &mut mask);
+            assert!(mask == expected, "{name} {width}x{height}");
+            harness::bench("window_shadow", name, scale, || {
+                draw(black_box(shadow), &mut mask);
+                black_box(&mut mask);
+            });
+        }
+    }
+}
