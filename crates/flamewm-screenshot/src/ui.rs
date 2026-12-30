@@ -218,8 +218,10 @@ impl EventFd for x11rb::rust_connection::RustConnection {
     }
 }
 
-/// Overall bound on the Print-shortcut grab wait, and the cadence when the socket stays quiet.
-const GRAB_WAIT: Duration = Duration::from_millis(500);
+/// Overall bound on the shortcut grab wait, and the cadence when the socket stays quiet. The window
+/// manager holds the keyboard while the shortcut keys (Print, Super) stay down, so the bound has to
+/// outlast a slowly released chord.
+const GRAB_WAIT: Duration = Duration::from_secs(5);
 const GRAB_TICK: Duration = Duration::from_millis(25);
 
 /// How long the next socket wait may block: no further than the deadline or the next retry tick.
