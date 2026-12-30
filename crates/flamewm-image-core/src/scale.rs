@@ -48,7 +48,11 @@ pub fn scale_rgba(
     match filter {
         ScaleFilter::Nearest => scale_nearest(source, width, height, &mut pixels),
         ScaleFilter::Bilinear => scale_bilinear(source, width, height, &mut pixels),
-        ScaleFilter::Area => scale_area(source, width, height, &mut pixels),
+        ScaleFilter::Area => {
+            if !scale_area_exact(source, width, height, &mut pixels) {
+                scale_area(source, width, height, &mut pixels);
+            }
+        }
     }
     RgbaImage::from_rgba8(width, height, pixels)
 }
@@ -183,7 +187,51 @@ impl TapTable {
     }
 }
 
-fn scale_area(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) {
+/// Fast path of [`scale_area`] for an opaque source shrunk by the same power-of-two factor (2 to
+/// 16) on both axes: integer row sums give the same bytes as the float taps, which are exact there.
+/// A factor of 16 keeps the largest sum plus rounding (16 * 16 * 255 + 128) inside `u16`.
+fn scale_area_exact(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) -> bool {
+    let (sw, sh) = (source.width as usize, source.height as usize);
+    let (dw, dh) = (width as usize, height as usize);
+    let factor = sw.checked_div(dw).unwrap_or(0);
+    if !(2..=16).contains(&factor)
+        || !factor.is_power_of_two()
+        || sw != dw * factor
+        || sh != dh * factor
+        || !source.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+    {
+        return false;
+    }
+    let shift = (factor * factor).trailing_zeros();
+    let half = 1u16 << (shift - 1);
+    let mut acc = vec![0u16; sw * 4];
+    for (rows, line) in source
+        .pixels
+        .chunks_exact(sw * 4 * factor)
+        .zip(output.chunks_exact_mut(dw * 4))
+    {
+        acc.fill(0);
+        for row in rows.chunks_exact(sw * 4) {
+            for (sum, &byte) in acc.iter_mut().zip(row) {
+                *sum += u16::from(byte);
+            }
+        }
+        for (pixel, block) in line
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(acc.chunks_exact(factor * 4))
+        {
+            for (channel, out) in pixel.iter_mut().enumerate() {
+                let sum: u16 = block.iter().skip(channel).step_by(4).sum();
+                *out = ((sum + half) >> shift) as u8;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn scale_area(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) {
     let target_w = width as usize;
     let x_taps = TapTable::new(source.width as usize, target_w);
     let y_taps = TapTable::new(source.height as usize, height as usize);

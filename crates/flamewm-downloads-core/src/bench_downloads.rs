@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::hint::black_box;
 
 use crate::{
-    ARCHIVES, Category, DOCUMENTS, MULTIMEDIA, PACKAGES, TEXT, classify, is_candidate_name,
+    ARCHIVES, Category, DOCUMENTS, MULTIMEDIA, PACKAGES, TEXT, classify, classify_linear,
+    is_candidate_name,
 };
 
 mod harness {
@@ -40,6 +41,16 @@ fn bench_download_classify() {
         harness::bench("download_classify", "current", n, || {
             for name in &names {
                 black_box(classify(name));
+            }
+        });
+        assert!(
+            names
+                .iter()
+                .all(|name| classify(name) == classify_linear(name))
+        );
+        harness::bench("download_classify", "linear_scan", n, || {
+            for name in &names {
+                black_box(classify_linear(name));
             }
         });
         harness::bench("download_classify", "lowercase_hashmap", n, || {

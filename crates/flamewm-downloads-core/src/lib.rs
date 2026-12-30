@@ -2,10 +2,12 @@
 //! notice latch and the no-replace move into category folders. The desktop process owns the
 //! inotify watch and scheduling; nothing here touches X11 or the reactor.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use rustix::fs::{Mode, OFlags};
 
@@ -115,9 +117,33 @@ pub fn is_candidate_name(name: &str) -> bool {
     }
 }
 
+/// Every known extension, lowercase, to its category. The lists are disjoint.
+static CATEGORIES: LazyLock<HashMap<&str, Category>> = LazyLock::new(|| {
+    [
+        (DOCUMENTS, Category::Documents),
+        (TEXT, Category::Text),
+        (MULTIMEDIA, Category::Multimedia),
+        (ARCHIVES, Category::Archives),
+        (PACKAGES, Category::Packages),
+    ]
+    .into_iter()
+    .flat_map(|(list, category)| list.iter().map(move |&known| (known, category)))
+    .collect()
+});
+
 /// Category for a finished download name, or `None` when it stays in Downloads.
 #[must_use]
 pub fn classify(name: &str) -> Option<Category> {
+    if !is_candidate_name(name) {
+        return None;
+    }
+    let extension = extension(name)?.to_ascii_lowercase();
+    CATEGORIES.get(extension.as_str()).copied()
+}
+
+/// The list scan [`classify`] replaced, kept as a benchmark variant.
+#[cfg(test)]
+fn classify_linear(name: &str) -> Option<Category> {
     if !is_candidate_name(name) {
         return None;
     }

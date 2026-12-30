@@ -67,6 +67,11 @@ pub fn sort_entries(entries: &mut [Entry], sort: ColumnSort) {
             keyed_order(entries, sort.descending, type_order)
         };
         permute(entries, &order);
+    } else if sort.column == Column::Size {
+        // Sort row indexes, then move each row once: rows are wide.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by(|&a, &b| column_order(&entries[a], &entries[b], sort));
+        permute(entries, &order);
     } else {
         entries.sort_by(|a, b| column_order(a, b, sort));
     }

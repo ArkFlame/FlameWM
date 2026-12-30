@@ -687,6 +687,13 @@ fn down_current(source: &RgbaImage, factor: usize) -> Vec<u8> {
     .map_or_else(Vec::new, |image| image.pixels)
 }
 
+fn down_float_taps(source: &RgbaImage, factor: usize) -> Vec<u8> {
+    let (w, h) = (source.width / factor as u32, source.height / factor as u32);
+    let mut out = vec![0u8; down_len(source, factor)];
+    crate::scale::scale_area(source, w, h, &mut out);
+    out
+}
+
 /// Per output pixel, rows `first..` of the output.
 fn down_rows(source: &RgbaImage, factor: usize, first: usize, out: &mut [u8]) {
     let sw = source.width as usize;
@@ -876,8 +883,9 @@ fn down_float_box(source: &RgbaImage, factor: usize) -> Vec<u8> {
 #[test]
 #[ignore = "benchmark"]
 fn bench_area_downscale_variants() {
-    let variants: [(&str, Shrink); 10] = [
+    let variants: [(&str, Shrink); 11] = [
         ("current", down_current),
+        ("float_taps", down_float_taps),
         ("integer_box", box_integer),
         ("per_pixel_box", down_per_pixel),
         ("threads4_box", down_threads4),
