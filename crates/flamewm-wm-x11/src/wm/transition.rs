@@ -202,6 +202,29 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Lands flights and drops lingering snapshots owned by windows the current desktop does not
+    /// show. They are override-redirect, so unmapping the frame leaves them painted on top.
+    /// Call without a server grab: the overlays live on the renderer's own connection.
+    pub(super) fn settle_hidden_overlays(&mut self) -> Result<(), ReplyError> {
+        let current = self.current_workspace;
+        let stale = stale_overlay_clients(
+            self.overlays.keys().copied().chain(self.linger.clients()),
+            |client| {
+                self.clients
+                    .get(&client)
+                    .is_some_and(|state| state.sticky || state.workspace == current)
+            },
+        );
+        run_every_end(stale, |client| {
+            let landed = match self.animator.cancel(client) {
+                Some(effect) => self.finish_transition(client, effect),
+                None => Ok(()),
+            };
+            self.release_linger(client, "workspace");
+            landed
+        })
+    }
+
     /// Releases the overlay and applies `effect`'s end state exactly once.
     pub(super) fn finish_transition(
         &mut self,
