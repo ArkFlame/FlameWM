@@ -221,7 +221,7 @@ impl Graph {
              filter.graph = {{ nodes = [ {} ] links = [ {} ] inputs = [ \"{}\" ] outputs = [ \"{}\" ] }} \
              audio.channels = 2 audio.position = [ FL FR ] \
              capture.props = {{ node.name = \"{SINK_NODE_NAME}\" media.class = Audio/Sink }} \
-             playback.props = {{ node.name = \"{SINK_NODE_NAME}.output\" node.passive = true target.object = \"{target}\" }} }}",
+             playback.props = {{ node.name = \"{SINK_NODE_NAME}.output\" node.passive = true node.dont-fallback = true node.linger = true target.object = \"{target}\" }} }}",
             self.nodes.join(" "),
             self.links.join(" "),
             self.input,
