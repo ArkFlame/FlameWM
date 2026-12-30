@@ -176,6 +176,9 @@ pub fn pointer_over_foreign_window() -> bool {
             let root = XRootWindow(display, XDefaultScreen(display));
             let (mut r, mut top, mut rx, mut ry, mut wx, mut wy, mut mask) =
                 (0 as Window, 0 as Window, 0, 0, 0, 0, 0 as c_uint);
+            if native_hover(display, root) {
+                return true;
+            }
             if crate::xinput::XQueryPointer(
                 display, root, &mut r, &mut top, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
             ) == 0
@@ -186,6 +189,19 @@ pub fn pointer_over_foreign_window() -> bool {
             !is_desktop(display, top)
         }
     })
+}
+
+/// Set by the Wayland compositor while the held pointer is over a native window, where X sees
+/// only the desktop underneath.
+///
+/// # Safety
+///
+/// `display` must be live.
+unsafe fn native_hover(display: *mut Display, root: Window) -> bool {
+    let property = intern_atom(display, "_FLAMEWM_NATIVE_HOVER");
+    // SAFETY: forwarded from the caller.
+    unsafe { read_property(display, root, property, false) }
+        .is_some_and(|(_, format, bytes)| format == 32 && first_long(&bytes) == Some(1))
 }
 
 /// Whether `top` or one of its children (the client inside a WM frame) is a desktop window.

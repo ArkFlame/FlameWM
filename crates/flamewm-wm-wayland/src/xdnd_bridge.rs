@@ -21,9 +21,10 @@ use smithay::reexports::x11rb::connection::Connection;
 use smithay::reexports::x11rb::protocol::Event;
 use smithay::reexports::x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use smithay::reexports::x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
 };
 use smithay::reexports::x11rb::rust_connection::RustConnection;
+use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::selection::data_device::{ServerDndGrabHandler, SourceMetadata, start_dnd};
 
@@ -44,6 +45,10 @@ pub struct XdndBridge {
     property: u32,
     window_type: u32,
     type_dnd: u32,
+    root: u32,
+    hover_atom: u32,
+    /// Root property value: the held pointer is over a native surface, which X cannot see.
+    native_hover: bool,
     /// An X client owns `XdndSelection` for a drag that may still be running.
     dragging: bool,
     /// The compositor drag holds the pointer.
@@ -66,6 +71,7 @@ impl XdndBridge {
         let property = atom("_FLAMEWM_XDND_BRIDGE")?;
         let window_type = atom("_NET_WM_WINDOW_TYPE")?;
         let type_dnd = atom("_NET_WM_WINDOW_TYPE_DND")?;
+        let hover_atom = atom("_FLAMEWM_NATIVE_HOVER")?;
         let window = conn.generate_id()?;
         conn.create_window(
             0,
@@ -97,6 +103,9 @@ impl XdndBridge {
             property,
             window_type,
             type_dnd,
+            root,
+            hover_atom,
+            native_hover: false,
             dragging: false,
             grabbed: false,
             data: None,
@@ -112,7 +121,23 @@ impl XdndBridge {
 
     /// Whether pointer motion has to consult the bridge.
     pub const fn active(&self) -> bool {
-        self.dragging || self.grabbed
+        self.dragging || self.grabbed || self.native_hover
+    }
+
+    /// Tells the FlameWM desktop that its icon drag left for a native window.
+    fn set_native_hover(&mut self, native: bool) {
+        if native == self.native_hover {
+            return;
+        }
+        self.native_hover = native;
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.hover_atom,
+            AtomEnum::CARDINAL,
+            &[u32::from(native)],
+        );
+        let _ = self.conn.flush();
     }
 
     fn drain(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -239,6 +264,7 @@ impl State {
         let Some(bridge) = self.xdnd.as_mut() else {
             return false;
         };
+        bridge.set_native_hover(held && over_x == Some(false));
         if !held {
             // Release without a compositor drag: the X source handles it, and a source that keeps
             // the selection must not turn a later press into a drag.
