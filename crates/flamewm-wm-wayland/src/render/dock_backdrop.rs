@@ -1076,7 +1076,7 @@ pub(super) fn finish_pending_dock(state: &mut State) {
         install_dock(state, capture, pixels);
     }
     if settled {
-        state.request_redraw();
+        state.request_paint();
     }
 }
 
@@ -1340,7 +1340,7 @@ pub(crate) fn refresh_dock_backdrops(
         if reuse_decision(cached, &wanted, resizing) == Reuse::Transforming {
             // The window may stop now, and no event follows its last motion: the redraw guarantees the
             // frame that finds it settled, which recaptures at the final rect.
-            state.request_redraw();
+            state.request_paint();
             live.push(site.site);
             continue;
         }
