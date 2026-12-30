@@ -181,6 +181,8 @@ impl Image {
         let mut encoder = png::Encoder::new(&mut output, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // Save and copy wait on the encoder, so speed matters more than file size here.
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
         stream.write_all(&self.rgba).map_err(|e| e.to_string())?;
