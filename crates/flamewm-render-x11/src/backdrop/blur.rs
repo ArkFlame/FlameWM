@@ -82,13 +82,13 @@ fn snapshot_fits(width: u32, height: u32, len: usize) -> bool {
 }
 
 pub(super) fn opaque_argb_words(rgba: &[u8]) -> Vec<u32> {
-    // Pre-sized: this runs once per blurred backdrop per frame over a whole window-sized image.
-    let mut words = Vec::with_capacity(rgba.len() / 4);
-    for p in rgba.as_chunks::<4>().0 {
-        words
-            .push(0xff00_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]));
-    }
-    words
+    // This runs once per blurred backdrop per frame over a whole window-sized image. The exact-size
+    // iterator sizes the buffer once and needs no per-word capacity check.
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| 0xff00_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]))
+        .collect()
 }
 
 /// Gaussian blur through the shared scratch buffers. A failure keeps the input pixels.
@@ -120,8 +120,16 @@ pub(super) fn box_downscale(
                 }
             }
             let count = ((y1 - y0) * (x1 - x0)) as u32;
-            for (out_px, total) in dst.iter_mut().zip(sum) {
-                *out_px = (total / count) as u8;
+            if count.is_power_of_two() {
+                // Every full block of a power-of-two factor: a shift replaces four divisions.
+                let shift = count.trailing_zeros();
+                for (out_px, total) in dst.iter_mut().zip(sum) {
+                    *out_px = (total >> shift) as u8;
+                }
+            } else {
+                for (out_px, total) in dst.iter_mut().zip(sum) {
+                    *out_px = (total / count) as u8;
+                }
             }
         }
     }
@@ -208,6 +216,9 @@ pub(super) fn bilinear_argb_words(
     }
     words
 }
+
+#[cfg(test)]
+mod bench_blur;
 
 #[cfg(test)]
 mod tests {
