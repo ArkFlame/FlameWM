@@ -194,35 +194,56 @@ pub(super) fn cards_to_raise(stack: &[RootEntry]) -> Vec<Window> {
 const MAX_WINDOW_TYPE_ATOMS: u32 = 64;
 
 impl<C: Connection> Wm<'_, C> {
-    /// Reads a window's atom list for `name` (`_NET_WM_WINDOW_TYPE`, `_NET_WM_STATE`).
-    fn window_atom_list(&self, window: Window, property: Atom) -> Vec<Atom> {
-        self.conn
-            .get_property(
-                false,
-                window,
-                property,
-                AtomEnum::ANY,
-                0,
-                MAX_WINDOW_TYPE_ATOMS,
-            )
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map_or_else(Vec::new, |reply| {
-                reply.value32().map_or_else(Vec::new, Iterator::collect)
+    /// Marks the switcher cards among `windows` (`_NET_WM_WINDOW_TYPE`, `_NET_WM_STATE`).
+    /// Managed frames are never cards and are not asked. Every request is sent before the first
+    /// reply is read, so the whole root child list costs one round trip, not two per window.
+    fn root_entries(&self, windows: &[Window]) -> Vec<RootEntry> {
+        let request = |window: Window, property: Atom| {
+            self.conn
+                .get_property(
+                    false,
+                    window,
+                    property,
+                    AtomEnum::ANY,
+                    0,
+                    MAX_WINDOW_TYPE_ATOMS,
+                )
+                .ok()
+        };
+        let pending: Vec<_> = windows
+            .iter()
+            .map(|&window| {
+                let cookies = (!self.frame_to_client.contains_key(&window)).then(|| {
+                    (
+                        request(window, self.atoms.net_wm_window_type),
+                        request(window, self.atoms.net_wm_state),
+                    )
+                });
+                (window, cookies)
             })
-    }
-
-    /// True for an unmanaged root child that is a switcher card. Managed frames never are.
-    fn is_switcher_card_window(&self, window: Window) -> bool {
-        if self.frame_to_client.contains_key(&window) {
-            return false;
-        }
-        let types = self.window_atom_list(window, self.atoms.net_wm_window_type);
-        let state = self.window_atom_list(window, self.atoms.net_wm_state);
-        is_switcher_card(
-            types.contains(&self.atoms.net_wm_window_type_notification),
-            state.contains(&self.atoms.net_wm_state_above),
-        )
+            .collect();
+        pending
+            .into_iter()
+            .map(|(window, cookies)| {
+                let card = cookies.is_some_and(|(types, state)| {
+                    let types = types.and_then(|cookie| cookie.reply().ok());
+                    let state = state.and_then(|cookie| cookie.reply().ok());
+                    is_switcher_card(
+                        types.is_some_and(|reply| {
+                            reply.value32().is_some_and(|mut atoms| {
+                                atoms.any(|atom| atom == self.atoms.net_wm_window_type_notification)
+                            })
+                        }),
+                        state.is_some_and(|reply| {
+                            reply.value32().is_some_and(|mut atoms| {
+                                atoms.any(|atom| atom == self.atoms.net_wm_state_above)
+                            })
+                        }),
+                    )
+                });
+                RootEntry { window, card }
+            })
+            .collect()
     }
 
     /// Re-lifts the switcher card after any restack while a session is open. Reads a fresh root
@@ -246,15 +267,7 @@ impl<C: Connection> Wm<'_, C> {
         if !self.switcher.is_open() {
             return Ok(false);
         }
-        let stack: Vec<RootEntry> = tree
-            .children
-            .iter()
-            .map(|&window| RootEntry {
-                window,
-                card: self.is_switcher_card_window(window),
-            })
-            .collect();
-        let raise = cards_to_raise(&stack);
+        let raise = cards_to_raise(&self.root_entries(&tree.children));
         for card in &raise {
             self.conn.configure_window(
                 *card,

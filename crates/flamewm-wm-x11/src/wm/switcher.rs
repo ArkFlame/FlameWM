@@ -64,9 +64,14 @@ pub(crate) struct Mru(Vec<Window>);
 
 impl Mru {
     pub(crate) fn touch(&mut self, window: Window) {
-        self.0.retain(|&known| known != window);
-        self.0.insert(0, window);
-        self.0.truncate(MRU_LIMIT);
+        // The list never holds duplicates: a known window only rotates to the front.
+        match self.0.iter().position(|&known| known == window) {
+            Some(at) => self.0[..=at].rotate_right(1),
+            None => {
+                self.0.truncate(MRU_LIMIT - 1);
+                self.0.insert(0, window);
+            }
+        }
     }
 
     pub(crate) fn order(&self) -> &[Window] {
