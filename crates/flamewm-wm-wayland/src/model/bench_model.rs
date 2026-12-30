@@ -64,36 +64,6 @@ fn bench_lookup_by_id() {
 
 #[test]
 #[ignore = "benchmark"]
-fn bench_scene_walk() {
-    for n in SCALES {
-        let model = model(n);
-        harness::bench("scene_walk", "current_borrowing", n, || {
-            for window in model.visible_top_first_windows() {
-                black_box(window.rect);
-            }
-        });
-        harness::bench("scene_walk", "ids_then_get", n, || {
-            for id in model.visible_top_first_iter() {
-                black_box(model.get(id).map(|w| w.rect));
-            }
-        });
-        harness::bench("scene_walk", "ids_then_forward_get", n, || {
-            for id in model.visible_top_first_iter() {
-                black_box(model.windows.iter().find(|w| w.id == id).map(|w| w.rect));
-            }
-        });
-        harness::bench("scene_walk", "temporary_hash_index", n, || {
-            let map: HashMap<WindowId, &Managed> =
-                model.windows.iter().map(|w| (w.id, w)).collect();
-            for id in model.visible_top_first_iter() {
-                black_box(map.get(&id).map(|w| w.rect));
-            }
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
 fn bench_commit_limit_sync() {
     for n in SCALES {
         let top = n as WindowId;
@@ -116,10 +86,8 @@ fn bench_commit_limit_sync() {
 fn bench_pointer_motion() {
     for n in SCALES {
         let model = model(n);
-        for (area, x, y) in [
-            ("motion_over_window", 700.0, 400.0),
-            ("motion_over_empty", 9000.0, 9000.0),
-        ] {
+        {
+            let (area, x, y) = ("motion_over_window", 700.0, 400.0);
             let mut step = 0_u32;
             harness::bench(area, "current_index", n, || {
                 step = step.wrapping_add(1) % 64;
@@ -237,104 +205,6 @@ fn bench_raise() {
         harness::bench("raise_second", "swap", n, || {
             let len = ids.len();
             ids.swap(len - 2, len - 1);
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_occlusion() {
-    for n in SCALES {
-        for (area, cover) in [("occlusion_open", false), ("occlusion_maximized_top", true)] {
-            let mut stack: Vec<(WindowId, Rect)> = model(n)
-                .windows
-                .iter()
-                .rev()
-                .map(|w| (w.id, w.rect))
-                .collect();
-            if cover {
-                stack[0].1 = Rect::new(0, 0, 4000, 1400);
-            }
-            let (mut covers, mut out) = (Vec::new(), Vec::new());
-            harness::bench(area, "current_scratch", n, || {
-                occlusion::occluded_into(black_box(&stack), &mut covers, &mut out);
-                black_box(&out);
-            });
-            harness::bench(area, "thread_local_scratch", n, || {
-                occlusion::with_occluded(black_box(&stack), |covered| {
-                    black_box(covered);
-                });
-            });
-            harness::bench(area, "allocating", n, || {
-                black_box(occlusion::occluded(black_box(&stack)));
-            });
-            harness::bench(area, "newest_cover_first", n, || {
-                covers.clear();
-                out.clear();
-                for &(id, rect) in black_box(&stack) {
-                    if covers.iter().rev().any(|c: &Rect| c.covers(rect)) {
-                        out.push(id);
-                    } else if rect.w > 0 && rect.h > 0 {
-                        covers.push(rect);
-                    }
-                }
-                black_box(&out);
-            });
-            harness::bench(area, "largest_cover_first", n, || {
-                covers.clear();
-                out.clear();
-                for &(id, rect) in black_box(&stack) {
-                    if covers.iter().any(|c: &Rect| c.covers(rect)) {
-                        out.push(id);
-                    } else if rect.w > 0 && rect.h > 0 {
-                        let size = |r: &Rect| i64::from(r.w) * i64::from(r.h);
-                        let at = covers.partition_point(|c| size(c) >= size(&rect));
-                        covers.insert(at, rect);
-                    }
-                }
-                black_box(&out);
-            });
-        }
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_switcher_order() {
-    for n in SCALES {
-        let model = model(n);
-        harness::bench("switcher_order", "current", n, || {
-            black_box(model.switcher_order_in_scope(false));
-        });
-        harness::bench("switcher_order", "preallocated", n, || {
-            let mut order = Vec::with_capacity(model.windows.len());
-            order.extend(model.visible_top_first_iter());
-            black_box(order);
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_focus_direction() {
-    for n in SCALES {
-        let model = model(n);
-        harness::bench("focus_direction", "current", n, || {
-            black_box(model.focus_direction(black_box(1), GridDirection::Right));
-        });
-        harness::bench("focus_direction", "min_by_key", n, || {
-            let origin = model.get(black_box(1)).map(Managed::frame);
-            black_box(origin.and_then(|from| {
-                model
-                    .visible_top_first_windows()
-                    .filter_map(|w| {
-                        let to = w.frame();
-                        let dx = i64::from(to.x + to.w / 2) - i64::from(from.x + from.w / 2);
-                        let dy = i64::from(to.y + to.h / 2) - i64::from(from.y + from.h / 2);
-                        (dx > 0).then_some((dx * 4 + dy.abs(), w.id))
-                    })
-                    .min_by_key(|e| e.0)
-            }));
         });
     }
 }
@@ -639,6 +509,798 @@ fn bench_window_hit_variants() {
                 step = (step + 1) % points.len();
                 let (px, py) = black_box(points[step]);
                 black_box(hit(px, py));
+            });
+        }
+    }
+}
+type Fill<'a, T> = Box<dyn FnMut(&mut Vec<T>) + 'a>;
+type Pick<'a, T> = Box<dyn FnMut() -> T + 'a>;
+
+/// Asserts that every variant fills what the first (`current`) fills, then times each.
+fn race_fill<T: PartialEq + std::fmt::Debug>(
+    area: &str,
+    n: usize,
+    mut variants: Vec<(&str, Fill<'_, T>)>,
+) {
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    (variants[0].1)(&mut want);
+    for (name, fill) in &mut variants {
+        fill(&mut got);
+        assert_eq!(got, want, "{area} {name}");
+    }
+    for (name, fill) in &mut variants {
+        harness::bench(area, name, n, || {
+            fill(&mut got);
+            black_box(&got);
+        });
+    }
+}
+
+/// [`race_fill`] for variants that return a value.
+fn race<T: PartialEq + std::fmt::Debug>(
+    area: &str,
+    n: usize,
+    mut variants: Vec<(&str, Pick<'_, T>)>,
+) {
+    let want = (variants[0].1)();
+    for (name, pick) in &mut variants {
+        assert_eq!(pick(), want, "{area} {name}");
+    }
+    for (name, pick) in &mut variants {
+        harness::bench(area, name, n, || {
+            black_box(pick());
+        });
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_scene_walk() {
+    for n in SCALES {
+        let mut model = model(n);
+        for (at, window) in model.windows.iter_mut().enumerate() {
+            window.minimized = at % 5 == 4;
+            window.workspace = usize::from(at % 7 == 6);
+        }
+        let model = &model;
+        let shown = |w: &Managed| !w.minimized && w.workspace == model.current;
+        let indices: Vec<usize> = (0..model.windows.len())
+            .rev()
+            .filter(|&at| shown(&model.windows[at]))
+            .collect();
+        let rects: Vec<Rect> = indices.iter().map(|&at| model.windows[at].rect).collect();
+        let sorted: Vec<(WindowId, usize)> = model
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(at, w)| (w.id, at))
+            .collect();
+        let variants: Vec<(&str, Fill<'_, Rect>)> = vec![
+            (
+                "current",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(model.visible_top_first_windows().map(|w| w.rect));
+                }),
+            ),
+            (
+                "ids_then_get",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(
+                        model
+                            .visible_top_first_iter()
+                            .filter_map(|id| model.get(id).map(|w| w.rect)),
+                    );
+                }),
+            ),
+            (
+                "ids_then_forward_get",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(model.visible_top_first_iter().filter_map(|id| {
+                        model.windows.iter().find(|w| w.id == id).map(|w| w.rect)
+                    }));
+                }),
+            ),
+            (
+                "temporary_hash_index",
+                Box::new(|out: &mut Vec<Rect>| {
+                    let map: HashMap<WindowId, &Managed> =
+                        model.windows.iter().map(|w| (w.id, w)).collect();
+                    out.clear();
+                    out.extend(
+                        model
+                            .visible_top_first_iter()
+                            .filter_map(|id| map.get(&id).map(|w| w.rect)),
+                    );
+                }),
+            ),
+            (
+                "sorted_side_index",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(model.visible_top_first_iter().filter_map(|id| {
+                        sorted
+                            .binary_search_by_key(&id, |e| e.0)
+                            .ok()
+                            .map(|at| model.windows[sorted[at].1].rect)
+                    }));
+                }),
+            ),
+            (
+                "indexed_reverse_loop",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    for at in (0..model.windows.len()).rev() {
+                        if shown(&model.windows[at]) {
+                            out.push(model.windows[at].rect);
+                        }
+                    }
+                }),
+            ),
+            (
+                "forward_then_reverse",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(model.windows.iter().filter(|w| shown(w)).map(|w| w.rect));
+                    out.reverse();
+                }),
+            ),
+            (
+                "rchunks16",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    for chunk in model.windows.rchunks(16) {
+                        for window in chunk.iter().rev() {
+                            if shown(window) {
+                                out.push(window.rect);
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "cached_index_list",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend(indices.iter().map(|&at| model.windows[at].rect));
+                }),
+            ),
+            (
+                "cached_rect_list",
+                Box::new(|out: &mut Vec<Rect>| {
+                    out.clear();
+                    out.extend_from_slice(&rects);
+                }),
+            ),
+        ];
+        race_fill("scene_walk", n, variants);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_occlusion() {
+    let empty = |r: Rect| r.w <= 0 || r.h <= 0;
+    let edges = |r: Rect| [r.x, r.y, r.x + r.w, r.y + r.h];
+    for n in SCALES {
+        for (area, cover) in [("occlusion_open", false), ("occlusion_maximized_top", true)] {
+            let mut stack: Vec<(WindowId, Rect)> = model(n)
+                .windows
+                .iter()
+                .rev()
+                .map(|w| (w.id, w.rect))
+                .collect();
+            if cover {
+                stack[0].1 = Rect::new(0, 0, 4000, 1400);
+            }
+            let stack = &stack;
+            let mut scratch = (Vec::new(), Vec::new());
+            let (mut newest, mut largest, mut oldest, mut every) = (
+                Vec::<Rect>::new(),
+                Vec::<Rect>::new(),
+                Vec::<Rect>::new(),
+                Vec::<Rect>::new(),
+            );
+            let (mut boxes, mut unions, mut sizes) = (
+                Vec::<[i32; 4]>::new(),
+                Vec::<Rect>::new(),
+                Vec::<Rect>::new(),
+            );
+            let variants: Vec<(&str, Fill<'_, WindowId>)> = vec![
+                (
+                    "current",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        occlusion::occluded_into(black_box(stack), &mut scratch.0, &mut scratch.1);
+                        out.clone_from(&scratch.1);
+                    }),
+                ),
+                (
+                    "thread_local_scratch",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        occlusion::with_occluded(black_box(stack), |covered| {
+                            out.clear();
+                            out.extend_from_slice(covered);
+                        });
+                    }),
+                ),
+                (
+                    "allocating",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        *out = occlusion::occluded(black_box(stack))
+                    }),
+                ),
+                (
+                    "newest_cover_first",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        newest.clear();
+                        out.clear();
+                        for &(id, rect) in black_box(stack) {
+                            if newest.iter().rev().any(|c: &Rect| c.covers(rect)) {
+                                out.push(id);
+                            } else if !empty(rect) {
+                                newest.push(rect);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "largest_cover_first",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        largest.clear();
+                        out.clear();
+                        let size = |r: &Rect| i64::from(r.w) * i64::from(r.h);
+                        for &(id, rect) in black_box(stack) {
+                            if largest.iter().any(|c: &Rect| c.covers(rect)) {
+                                out.push(id);
+                            } else if !empty(rect) {
+                                let at = largest.partition_point(|c| size(c) >= size(&rect));
+                                largest.insert(at, rect);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "oldest_cover_first",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        oldest.clear();
+                        out.clear();
+                        for &(id, rect) in black_box(stack) {
+                            if oldest.iter().any(|c: &Rect| c.covers(rect)) {
+                                out.push(id);
+                            } else if !empty(rect) {
+                                oldest.push(rect);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "all_pairs_above",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        out.clear();
+                        let stack = black_box(stack);
+                        for (at, &(id, rect)) in stack.iter().enumerate() {
+                            if stack[..at].iter().any(|&(_, c)| c.covers(rect)) {
+                                out.push(id);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "keep_covered_as_covers",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        every.clear();
+                        out.clear();
+                        for &(id, rect) in black_box(stack) {
+                            if every.iter().rev().any(|c: &Rect| c.covers(rect)) {
+                                out.push(id);
+                            }
+                            every.push(rect);
+                        }
+                    }),
+                ),
+                (
+                    "cached_edge_boxes",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        boxes.clear();
+                        out.clear();
+                        for &(id, rect) in black_box(stack) {
+                            if empty(rect) {
+                                continue;
+                            }
+                            let [x0, y0, x1, y1] = edges(rect);
+                            if boxes.iter().rev().any(|b: &[i32; 4]| {
+                                (x0 >= b[0]) & (y0 >= b[1]) & (x1 <= b[2]) & (y1 <= b[3])
+                            }) {
+                                out.push(id);
+                            } else {
+                                boxes.push([x0, y0, x1, y1]);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "union_box_reject",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        unions.clear();
+                        out.clear();
+                        let mut all = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                        for &(id, rect) in black_box(stack) {
+                            let [x0, y0, x1, y1] = edges(rect);
+                            if x0 >= all[0]
+                                && y0 >= all[1]
+                                && x1 <= all[2]
+                                && y1 <= all[3]
+                                && unions.iter().rev().any(|c: &Rect| c.covers(rect))
+                            {
+                                out.push(id);
+                            } else if !empty(rect) {
+                                all = [
+                                    all[0].min(x0),
+                                    all[1].min(y0),
+                                    all[2].max(x1),
+                                    all[3].max(y1),
+                                ];
+                                unions.push(rect);
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "max_size_reject",
+                    Box::new(move |out: &mut Vec<WindowId>| {
+                        sizes.clear();
+                        out.clear();
+                        let (mut widest, mut tallest) = (0, 0);
+                        for &(id, rect) in black_box(stack) {
+                            if rect.w <= widest
+                                && rect.h <= tallest
+                                && sizes.iter().rev().any(|c: &Rect| c.covers(rect))
+                            {
+                                out.push(id);
+                            } else if !empty(rect) {
+                                widest = widest.max(rect.w);
+                                tallest = tallest.max(rect.h);
+                                sizes.push(rect);
+                            }
+                        }
+                    }),
+                ),
+            ];
+            race_fill(area, n, variants);
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_switcher_order() {
+    for n in SCALES {
+        let mut model = model(n);
+        for (at, window) in model.windows.iter_mut().enumerate() {
+            window.workspace = usize::from(at % 3 == 2);
+            window.minimized = at % 5 == 4;
+        }
+        let model = &model;
+        let listed = |w: &Managed| w.workspace == model.current;
+        let cached = model.switcher_order_in_scope(false);
+        let variants: Vec<(&str, Fill<'_, WindowId>)> = vec![
+            (
+                "current",
+                Box::new(|out: &mut Vec<WindowId>| *out = model.switcher_order_in_scope(false)),
+            ),
+            (
+                "collect",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    *out = model
+                        .windows
+                        .iter()
+                        .rev()
+                        .filter(|w| listed(w))
+                        .map(|w| w.id)
+                        .collect();
+                }),
+            ),
+            (
+                "count_then_exact",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    let count = model.windows.iter().filter(|w| listed(w)).count();
+                    let mut order = Vec::with_capacity(count);
+                    order.extend(
+                        model
+                            .windows
+                            .iter()
+                            .rev()
+                            .filter(|w| listed(w))
+                            .map(|w| w.id),
+                    );
+                    *out = order;
+                }),
+            ),
+            (
+                "reused_buffer",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    out.clear();
+                    out.extend(
+                        model
+                            .windows
+                            .iter()
+                            .rev()
+                            .filter(|w| listed(w))
+                            .map(|w| w.id),
+                    );
+                }),
+            ),
+            (
+                "push_loop",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    let mut order = Vec::new();
+                    for window in model.windows.iter().rev() {
+                        if listed(window) {
+                            order.push(window.id);
+                        }
+                    }
+                    *out = order;
+                }),
+            ),
+            (
+                "forward_then_reverse",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    out.clear();
+                    out.extend(model.windows.iter().filter(|w| listed(w)).map(|w| w.id));
+                    out.reverse();
+                }),
+            ),
+            (
+                "all_ids_then_retain",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    out.clear();
+                    out.extend(model.windows.iter().rev().map(|w| w.id));
+                    let mut windows = model.windows.iter().rev();
+                    out.retain(|_| windows.next().is_some_and(listed));
+                }),
+            ),
+            (
+                "branchless_compact",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    out.clear();
+                    out.resize(model.windows.len(), 0);
+                    let mut len = 0;
+                    for window in model.windows.iter().rev() {
+                        out[len] = window.id;
+                        len += usize::from(listed(window));
+                    }
+                    out.truncate(len);
+                }),
+            ),
+            (
+                "deque_push_front",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    let mut order = std::collections::VecDeque::with_capacity(model.windows.len());
+                    for window in model.windows.iter().filter(|w| listed(w)) {
+                        order.push_front(window.id);
+                    }
+                    *out = order.into();
+                }),
+            ),
+            (
+                "rchunks16",
+                Box::new(|out: &mut Vec<WindowId>| {
+                    out.clear();
+                    for chunk in model.windows.rchunks(16) {
+                        out.extend(chunk.iter().rev().filter(|w| listed(w)).map(|w| w.id));
+                    }
+                }),
+            ),
+            (
+                "cached_list",
+                Box::new(move |out: &mut Vec<WindowId>| out.clone_from(&cached)),
+            ),
+        ];
+        race_fill("switcher_order", n, variants);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_focus_direction() {
+    for n in SCALES {
+        let model = model(n);
+        let model = &model;
+        let middle = |r: Rect| (i64::from(r.x + r.w / 2), i64::from(r.y + r.h / 2));
+        // Score of `w` seen from the middle of window 1, rightwards; `None` when not a target.
+        let score = move |from: (i64, i64), w: &Managed| {
+            if w.id == 1 || w.workspace != model.current || w.minimized {
+                return None;
+            }
+            let (x, y) = middle(w.frame());
+            (x > from.0).then(|| (x - from.0) * 4 + (y - from.1).abs())
+        };
+        let origin = move || model.get(black_box(1)).map(|w| middle(w.frame()));
+        let centres: Vec<(i64, i64)> = model.windows.iter().map(|w| middle(w.frame())).collect();
+        let mut by_x: Vec<usize> = (0..model.windows.len()).collect();
+        by_x.sort_by_key(|&at| centres[at].0);
+        let scored = move |from: (i64, i64)| {
+            model
+                .windows
+                .iter()
+                .enumerate()
+                .filter_map(move |(at, w)| score(from, w).map(|s| (s, at, w.id)))
+        };
+        let variants: Vec<(&str, Pick<'_, Option<WindowId>>)> = vec![
+            (
+                "current",
+                Box::new(move || model.focus_direction(black_box(1), GridDirection::Right)),
+            ),
+            (
+                "min_by_key",
+                Box::new(move || scored(origin()?).min_by_key(|e| e.0).map(|e| e.2)),
+            ),
+            (
+                "fold",
+                Box::new(move || {
+                    scored(origin()?)
+                        .fold(None, |best: Option<(i64, usize, WindowId)>, e| match best {
+                            Some(b) if b.0 <= e.0 => Some(b),
+                            _ => Some(e),
+                        })
+                        .map(|e| e.2)
+                }),
+            ),
+            (
+                "collect_then_min",
+                Box::new(move || {
+                    let all: Vec<_> = scored(origin()?).collect();
+                    all.iter().min().map(|e| e.2)
+                }),
+            ),
+            (
+                "sort_then_first",
+                Box::new(move || {
+                    let mut all: Vec<_> = scored(origin()?).collect();
+                    all.sort_unstable();
+                    all.first().map(|e| e.2)
+                }),
+            ),
+            (
+                "binary_heap",
+                Box::new(move || {
+                    let heap: std::collections::BinaryHeap<_> =
+                        scored(origin()?).map(std::cmp::Reverse).collect();
+                    heap.peek().map(|e| e.0.2)
+                }),
+            ),
+            (
+                "reverse_walk_keep_ties",
+                Box::new(move || {
+                    let from = origin()?;
+                    let mut best: Option<(i64, WindowId)> = None;
+                    for window in model.windows.iter().rev() {
+                        if let Some(s) = score(from, window)
+                            && best.is_none_or(|b| s <= b.0)
+                        {
+                            best = Some((s, window.id));
+                        }
+                    }
+                    best.map(|e| e.1)
+                }),
+            ),
+            (
+                "cached_centres",
+                Box::new(move || {
+                    let from = origin()?;
+                    model
+                        .windows
+                        .iter()
+                        .zip(&centres)
+                        .filter(|(w, c)| {
+                            c.0 > from.0 && w.workspace == model.current && !w.minimized
+                        })
+                        .min_by_key(|(_, c)| (c.0 - from.0) * 4 + (c.1 - from.1).abs())
+                        .map(|(w, _)| w.id)
+                }),
+            ),
+            (
+                "packed_u64_key",
+                Box::new(move || {
+                    scored(origin()?)
+                        .map(|(s, at, _)| ((s as u64) << 20) | at as u64)
+                        .min()
+                        .map(|key| model.windows[(key & 0xF_FFFF) as usize].id)
+                }),
+            ),
+            (
+                "x_sorted_with_cutoff",
+                Box::new({
+                    let centres: Vec<(i64, i64)> =
+                        model.windows.iter().map(|w| middle(w.frame())).collect();
+                    move || {
+                        let from = origin()?;
+                        let start = by_x.partition_point(|&at| centres[at].0 <= from.0);
+                        let mut best: Option<(i64, usize)> = None;
+                        for &at in &by_x[start..] {
+                            if best.is_some_and(|b| (centres[at].0 - from.0) * 4 > b.0) {
+                                break;
+                            }
+                            if let Some(s) = score(from, &model.windows[at])
+                                && best.is_none_or(|b| (s, at) < b)
+                            {
+                                best = Some((s, at));
+                            }
+                        }
+                        best.map(|(_, at)| model.windows[at].id)
+                    }
+                }),
+            ),
+            (
+                "chunked_min",
+                Box::new(move || {
+                    let from = origin()?;
+                    model
+                        .windows
+                        .chunks(16)
+                        .filter_map(|chunk| {
+                            chunk
+                                .iter()
+                                .filter_map(|w| score(from, w).map(|s| (s, w.id)))
+                                .min_by_key(|e| e.0)
+                        })
+                        .min_by_key(|e| e.0)
+                        .map(|e| e.1)
+                }),
+            ),
+        ];
+        race("focus_direction", n, variants);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_motion_over_empty() {
+    for n in SCALES {
+        let model = model(n);
+        let model = &model;
+        let boxes = reach_boxes(model);
+        let union = boxes
+            .iter()
+            .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |u, (_, b)| {
+                [
+                    u[0].min(b[0]),
+                    u[1].min(b[1]),
+                    u[2].max(b[2]),
+                    u[3].max(b[3]),
+                ]
+            });
+        let groups: Vec<[i64; 4]> = boxes
+            .chunks(16)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |u, (_, b)| {
+                        [
+                            u[0].min(b[0]),
+                            u[1].min(b[1]),
+                            u[2].max(b[2]),
+                            u[3].max(b[3]),
+                        ]
+                    })
+            })
+            .collect();
+        let (x_edges, x_lists) = slabs(&boxes, 0);
+        let (y_edges, y_lists) = slabs(&boxes, 1);
+        let at = move |i: usize, px: f64, py: f64| model.hit_window(&model.windows[i], px, py);
+        let scan = |ranks: &[usize], px: f64, py: f64| {
+            let (x, y) = floored(px, py);
+            ranks
+                .iter()
+                .filter(|&&rank| in_box(&boxes[rank].1, x, y))
+                .find_map(|&rank| at(boxes[rank].0, px, py))
+        };
+        let walk_boxes = |px: f64, py: f64| {
+            let (x, y) = floored(px, py);
+            boxes
+                .iter()
+                .filter(|(_, b)| in_box(b, x, y))
+                .find_map(|&(i, _)| at(i, px, py))
+        };
+        let variants: Vec<(&str, HitFn<'_>)> = vec![
+            ("current", Box::new(|px: f64, py: f64| -> Option<Hit> model.hit(px, py))),
+            ("linear_walk", Box::new(|px: f64, py: f64| -> Option<Hit> model.hit_linear(px, py))),
+            (
+                "walk_box_prefilter",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    model
+                        .windows
+                        .iter()
+                        .rev()
+                        .filter(|w| w.workspace == model.current && !w.minimized)
+                        .filter(|w| in_box(&reach_box(model, w), x, y))
+                        .find_map(|w| model.hit_window(w, px, py))
+                }),
+            ),
+            ("cached_boxes", Box::new(&walk_boxes)),
+            (
+                "union_box_reject",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    if !in_box(&union, x, y) {
+                        return None;
+                    }
+                    walk_boxes(px, py)
+                }),
+            ),
+            (
+                "grouped_boxes16",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    boxes
+                        .chunks(16)
+                        .zip(&groups)
+                        .filter(|(_, group)| in_box(group, x, y))
+                        .flat_map(|(chunk, _)| chunk)
+                        .filter(|(_, b)| in_box(b, x, y))
+                        .find_map(|&(i, _)| at(i, px, py))
+                }),
+            ),
+            (
+                "branchless_any_first",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let any = boxes.iter().fold(false, |any, (_, b)| {
+                        any | ((x >= b[0]) & (x <= b[2]) & (y >= b[1]) & (y <= b[3]))
+                    });
+                    if !any {
+                        return None;
+                    }
+                    walk_boxes(px, py)
+                }),
+            ),
+            (
+                "x_slabs",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let slab = slab_at(&x_edges, floored(px, py).0)?;
+                    scan(&x_lists[slab], px, py)
+                }),
+            ),
+            (
+                "y_bands",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let slab = slab_at(&y_edges, floored(px, py).1)?;
+                    scan(&y_lists[slab], px, py)
+                }),
+            ),
+            (
+                "shorter_of_both_slabs",
+                Box::new(|px: f64, py: f64| -> Option<Hit> {
+                    let (x, y) = floored(px, py);
+                    let column = &x_lists[slab_at(&x_edges, x)?];
+                    let row = &y_lists[slab_at(&y_edges, y)?];
+                    let shorter = if column.len() < row.len() {
+                        column
+                    } else {
+                        row
+                    };
+                    scan(shorter, px, py)
+                }),
+            ),
+        ];
+        // Every variant answers like the current path over hits and misses alike.
+        for i in 0..4000_i32 {
+            let px = f64::from(i * 37 % 4200 - 100) + 0.5;
+            let py = f64::from(i * 53 % 1300 - 50) - 0.25;
+            let want = model.hit(px, py);
+            for (name, hit) in &variants {
+                assert_eq!(hit(px, py), want, "{name} at ({px}, {py})");
+            }
+        }
+        for (name, hit) in &variants {
+            let mut step = 0_u32;
+            harness::bench("motion_over_empty", name, n, || {
+                step = step.wrapping_add(1) % 64;
+                let point = black_box((9000.0 + f64::from(step), 9000.0));
+                assert!(hit(point.0, point.1).is_none());
             });
         }
     }
