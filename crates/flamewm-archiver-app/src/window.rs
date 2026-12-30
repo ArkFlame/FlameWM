@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ use flamewm_ui_core::glass;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     UiActionEvent, UiActionPhase, UiColor, UiControllerEvent, UiDocumentAccess, UiKeyEvent,
-    UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity, decode_document,
+    UiKeyPhase, UiWindowConfig, UiWindowRole, X11WindowIdentity, decode_document, drain_wake_pipe,
     run_with_controller_events_role_and_two_readable_fds,
 };
 
@@ -639,19 +639,7 @@ pub fn run(start: Start) -> Result<(), String> {
         },
         UiWindowRole::Normal,
         fd,
-        move || {
-            let mut buffer = [0_u8; 128];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => return UiWakeDrain::Retire,
-                    Ok(_) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        return UiWakeDrain::Keep;
-                    }
-                    Err(_) => return UiWakeDrain::Retire,
-                }
-            }
-        },
+        move || drain_wake_pipe(&mut reader),
         None,
         move |event, doc| {
             let mut app = event_window.borrow_mut();
@@ -1541,6 +1529,7 @@ fn name_taken(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     #[test]
     fn row_ids_are_built_once_and_stay_stable() {

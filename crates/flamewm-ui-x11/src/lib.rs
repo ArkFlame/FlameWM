@@ -675,6 +675,22 @@ mod motion_batch_tests {
     }
 }
 
+/// Empties a non-blocking wake pipe. Its bytes only say "something changed", so they are discarded.
+/// End of file or a real error retires the source.
+pub fn drain_wake_pipe(reader: &mut impl std::io::Read) -> UiWakeDrain {
+    let mut buffer = [0_u8; 64];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return UiWakeDrain::Retire,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return UiWakeDrain::Keep;
+            }
+            Err(_) => return UiWakeDrain::Retire,
+        }
+    }
+}
+
 fn wake_action(drain: UiWakeDrain) -> FdAction {
     match drain {
         UiWakeDrain::Keep => FdAction::Continue,
@@ -1015,5 +1031,23 @@ mod tests {
             !production.contains("register_timer"),
             "external wake delivery must not use timers"
         );
+    }
+}
+
+#[cfg(test)]
+mod wake_pipe_tests {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    use super::{UiWakeDrain, drain_wake_pipe};
+
+    #[test]
+    fn keeps_an_emptied_pipe_and_retires_a_closed_one() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("socket pair");
+        reader.set_nonblocking(true).expect("nonblocking");
+        writer.write_all(&[1; 200]).expect("write");
+        assert!(matches!(drain_wake_pipe(&mut reader), UiWakeDrain::Keep));
+        drop(writer);
+        assert!(matches!(drain_wake_pipe(&mut reader), UiWakeDrain::Retire));
     }
 }

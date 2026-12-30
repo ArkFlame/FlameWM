@@ -77,12 +77,7 @@ pub const DEFAULT_ACCENT: &str = flamewm_api::settings::DEFAULT_ACCENT;
 /// Parses a `#RRGGBB` colour; `None` for any other form.
 #[must_use]
 pub fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
-    let hex = value.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let packed = u32::from_str_radix(hex, 16).ok()?;
-    Some([(packed >> 16) as u8, (packed >> 8) as u8, packed as u8])
+    flamewm_api::color::parse_hex_rgb(value).map(<[u8; 3]>::from)
 }
 
 /// The accent as RGB: the `accent` setting, or the shared default when it is not `#RRGGBB`.
@@ -424,6 +419,8 @@ mod tests {
 
     #[test]
     fn hex_color_requires_hash_and_six_digits() {
+        assert_eq!(super::parse_hex_rgb("#00ff7F"), Some([0, 0xff, 0x7f]));
+        assert_eq!(super::parse_hex_rgb("#+12345"), None);
         assert_eq!(
             flamewm_api::color::parse_hex_rgb("#00ff7F"),
             Some((0, 255, 127))

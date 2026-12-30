@@ -472,6 +472,17 @@ impl BusPump {
 
     /// [`Self::request_name`] with a caller-chosen bound on the blocking round trip.
     pub fn request_name_within(&self, name: &str, timeout: Duration) -> FlameResult<NameRequest> {
+        // 0x4 = DO_NOT_QUEUE.
+        self.request_name_with_flags(name, 0x4, timeout)
+    }
+
+    /// [`Self::request_name_within`] with caller-chosen `RequestName` flags.
+    pub fn request_name_with_flags(
+        &self,
+        name: &str,
+        flags: u32,
+        timeout: Duration,
+    ) -> FlameResult<NameRequest> {
         let call = Message::new_method_call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -479,7 +490,7 @@ impl BusPump {
             "RequestName",
         )
         .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-        .append2(name.to_owned(), 0x4_u32);
+        .append2(name.to_owned(), flags);
         let reply = self.call(call, timeout).map_err(|error| {
             FlameError::unavailable(format!("D-Bus name request failed: {error}"))
         })?;

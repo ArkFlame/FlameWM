@@ -10,9 +10,9 @@ use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
 use flamewm_api::panels::{PanelsSnapshot, TaskProgress, TaskProgressEntry};
 use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition, NameRequest};
 
-use crate::name_policy::{request_name_owned, session_name_request_policy};
+use crate::name_policy::session_name_request_policy;
 
 pub const JOB_VIEW_SERVICE: &str = "org.kde.JobViewServer";
 pub const KUISERVER_SERVICE: &str = "org.kde.kuiserver";
@@ -25,6 +25,7 @@ pub const JOB_VIEW_V3_INTERFACE: &str = "org.kde.JobViewV3";
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+const NAME_TIMEOUT: Duration = Duration::from_secs(2);
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const MAX_JOBS: usize = 256;
 const MAX_DESKTOP_ENTRY_BYTES: usize = 255;
@@ -86,11 +87,19 @@ impl KioJobViewProvider {
             self.owner_match_added = true;
         }
         let flags = session_name_request_policy().flags();
-        if !request_name(&self.pump, JOB_VIEW_SERVICE, flags)? {
+        if self
+            .pump
+            .request_name_with_flags(JOB_VIEW_SERVICE, flags, NAME_TIMEOUT)?
+            != NameRequest::Owned
+        {
             self.state = JobViewProviderState::Unavailable;
             return Ok(false);
         }
-        if !request_name(&self.pump, KUISERVER_SERVICE, flags)? {
+        if self
+            .pump
+            .request_name_with_flags(KUISERVER_SERVICE, flags, NAME_TIMEOUT)?
+            != NameRequest::Owned
+        {
             release_name(&self.pump, JOB_VIEW_SERVICE)?;
             self.state = JobViewProviderState::Unavailable;
             return Ok(false);
@@ -798,22 +807,6 @@ fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition 
         return MessageDisposition::Handled;
     };
     MessageDisposition::Reply(message.error(&name, &text))
-}
-
-fn request_name(pump: &BusPump, name: &str, flags: u32) -> FlameResult<bool> {
-    let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
-        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-        .append2(name.to_owned(), flags);
-    let reply = pump.send_with_reply(call, Duration::from_secs(2))?;
-    if reply.msg_type() == MessageType::Error {
-        return Err(FlameError::unavailable("D-Bus name request failed"));
-    }
-    match reply.read1::<u32>() {
-        Ok(reply) => Ok(request_name_owned(reply)),
-        Err(error) => Err(FlameError::invalid(format!(
-            "D-Bus name request reply is invalid: {error}"
-        ))),
-    }
 }
 
 fn release_name(pump: &BusPump, name: &str) -> FlameResult<()> {
