@@ -215,6 +215,16 @@ pub(super) fn sync_clock(
     Ok(())
 }
 
+/// Text beside the ring needs a wide card and at least one text option; with all of them off
+/// the column would be empty, so the ring takes the whole card.
+fn gauge_side_by_side(widget: &Widget) -> bool {
+    widget.flag("sideBySide")
+        && widget.rect.width >= COMPACT_CARD_WIDTH
+        && ["showTitle", "showPercent", "showDetails"]
+            .into_iter()
+            .any(|key| widget.flag(key))
+}
+
 /// Writes a ring or CPU/RAM gauge. `samples` is read-only; `ring` is the slot's cache entry.
 pub(super) fn sync_gauge(
     document: &mut impl UiDocumentAccess,
@@ -265,10 +275,9 @@ pub(super) fn sync_gauge(
         ),
     };
     let percent_text = percent.map_or_else(|| "--%".to_owned(), |value| format!("{value}%"));
-    // One-cell gauges stack the title above the ring; side-by-side needs room for both.
-    let side_by_side = widget.flag("sideBySide") && widget.rect.width >= COMPACT_CARD_WIDTH;
     let show_title = widget.flag("showTitle");
     let show_percent = widget.flag("showPercent");
+    let side_by_side = gauge_side_by_side(widget);
     let text_color = color(widget.color("textColor"), 255);
     let caption_height = if !side_by_side && show_title {
         22.0
@@ -785,4 +794,19 @@ pub(super) fn sync_custom(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gauge_with_every_text_option_off_centres_the_ring() {
+        let mut widget = Widget::new(1, WidgetKind::Cpu, Point::new(0, 0));
+        assert!(gauge_side_by_side(&widget));
+        for key in ["showTitle", "showPercent", "showDetails"] {
+            assert!(widget.set_value(key, 0));
+        }
+        assert!(!gauge_side_by_side(&widget));
+    }
 }
