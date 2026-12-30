@@ -68,6 +68,16 @@ pub struct Parser {
 const SPARE_GROUPS: usize = MAX_CSI_GROUPS - 1;
 const SPARE_OSC_SEGMENTS: usize = 8;
 
+/// Printable ASCII (`0x20..=0x7e`).
+const PRINTABLE_ASCII: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0x20;
+    while byte <= 0x7e {
+        table[byte] = true;
+        byte += 1;
+    }
+    table
+};
 /// Bytes tested one at a time before the block scan, so the short runs between control sequences do not pay for a
 /// whole block.
 const SCALAR_HEAD: usize = 16;
@@ -80,14 +90,26 @@ fn unprintable(byte: u8) -> bool {
     byte.wrapping_sub(0x20) > 0x5e
 }
 
-/// Length of the leading run of printable ASCII in `bytes`.
+/// Length of the printable ASCII run at the start of `bytes`. The first bytes use one table load each, so
+/// the short runs between control sequences pay nothing for the block scan; only long runs reach it.
 #[inline]
 pub(crate) fn printable_prefix(bytes: &[u8]) -> usize {
-    let head = bytes.len().min(SCALAR_HEAD);
-    if let Some(end) = bytes[..head].iter().position(|&byte| unprintable(byte)) {
-        return end;
+    let mut length = 0;
+    for &byte in bytes.iter().take(SCALAR_HEAD) {
+        if !PRINTABLE_ASCII[byte as usize] {
+            return length;
+        }
+        length += 1;
     }
-    let tail = &bytes[head..];
+    if length == bytes.len() {
+        return length;
+    }
+    length + printable_blocks(&bytes[length..])
+}
+
+/// Kept out of line so the short-run path above stays small.
+#[inline(never)]
+fn printable_blocks(tail: &[u8]) -> usize {
     let clean = tail
         .as_chunks::<SCAN_BLOCK>()
         .0
@@ -100,7 +122,7 @@ pub(crate) fn printable_prefix(bytes: &[u8]) -> usize {
         .count()
         * SCAN_BLOCK;
     let rest = &tail[clean..];
-    head + clean
+    clean
         + rest
             .iter()
             .position(|&byte| unprintable(byte))
