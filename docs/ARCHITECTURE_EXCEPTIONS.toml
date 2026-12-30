@@ -656,3 +656,10 @@ capability = "j11-g01-move-resize-commits-geometry"
 reason = "The XDND drag icon is an override-redirect window that follows the pointer on its own display connection and is not a presenter surface, so it has no presenter geometry to commit."
 canonical_target = "crates/flamewm-render-x11/src/surface_controller.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-x11-desktop/src/atoms.rs"
+capability = "x11rb-symbol"
+reason = "`atoms.rs` is the one owner of pipelined X11 atom interning, replacing a copy in each client crate."
+canonical_target = "crates/flamewm-x11-desktop/src/shared.rs"
+remove_by = "0.3.0"
