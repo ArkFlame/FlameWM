@@ -342,6 +342,12 @@ fn fill_rounded_rect_aa(
     let x1 = (i64::from(outer.x) + i64::from(outer.width)).clamp(x0, i64::from(width));
     let y0 = i64::from(outer.y).clamp(0, i64::from(height));
     let y1 = (i64::from(outer.y) + i64::from(outer.height)).clamp(y0, i64::from(height));
+    // Interior spans carry the full colour alpha, so a large translucent panel blends them through
+    // the same tables as the hard-edged fill (bit-identical to the per-pixel expression). A ring has
+    // no large interior and does not pay the table setup.
+    let covered = ((x1 - x0) as usize).saturating_mul((y1 - y0) as usize);
+    let luts = (color[3] != 255 && hole.is_none() && covered >= BLEND_LUT_MIN_PIXELS)
+        .then(|| blend_luts(color, f32::from(color[3]) / 255.0));
     for y in y0..y1 {
         let Some(outer_row) = aa_intervals(outer, y, edges) else {
             continue;
@@ -390,6 +396,8 @@ fn fill_rounded_rect_aa(
             covered_color[3] = alpha;
             if alpha == 255 {
                 fill_span_solid(span, covered_color);
+            } else if let Some(luts) = luts.as_ref().filter(|_| alpha == color[3]) {
+                blend_span(span, luts);
             } else {
                 blend_span_direct(span, covered_color, f32::from(alpha) / 255.0);
             }
@@ -935,3 +943,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bench_soft;

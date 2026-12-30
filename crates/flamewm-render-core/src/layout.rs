@@ -187,14 +187,13 @@ impl LayoutResult {
             .get(current as usize)
             .and_then(|node| node.parent)
         {
-            let style = document.runtime_style_cow(parent, InteractionState::default());
+            let (overflow_x, overflow_y) = document.effective_overflow(parent);
             let parent_box = self
                 .boxes
                 .get(parent as usize)
                 .map(|entry| entry.rect)
                 .unwrap_or_default();
-            if crate::paint::scroll_clip(&style, parent_box).is_some() && !parent_box.contains(x, y)
-            {
+            if crate::paint::clips_overflow(overflow_x, overflow_y) && !parent_box.contains(x, y) {
                 return false;
             }
             current = parent;

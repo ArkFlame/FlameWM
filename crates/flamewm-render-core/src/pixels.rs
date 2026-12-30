@@ -1064,3 +1064,6 @@ mod node_row_span_golden;
 
 #[cfg(test)]
 mod node_row_span_ab;
+
+#[cfg(test)]
+mod bench_pixels;
