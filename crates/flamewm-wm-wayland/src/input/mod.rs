@@ -39,6 +39,7 @@ use flamewm_window_core::{SnapTarget, keep_visible};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
 
 /// One media-key action the compositor routes through the platform system service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -105,10 +105,17 @@ impl ShellLoop {
             matches!(state.kind, flamewm_shell::ContextMenuKind::Task(_))
                 && state.revision != self.shell.snapshot().panels.revision
         });
-        if (changed.workspaces && self.context_menu.is_some()) || task_menu_inert {
+        // An open Start menu holds keyboard focus; left open across a switch it keeps the
+        // destination window from receiving keys.
+        if workspace_change_dismisses(
+            changed.workspaces,
+            self.context_menu.is_some(),
+            self.surfaces.is_start_group_open(),
+        ) || task_menu_inert
+        {
             if let Err(error) = self.close_transients(runtime) {
                 flamewm_api::diag_eprintln!(
-                    "flamewm-shell: workspace context-menu dismissal failed: {error:?}"
+                    "flamewm-shell: workspace popup dismissal failed: {error:?}"
                 );
             }
         }
@@ -876,6 +883,11 @@ impl ShellLoop {
     }
 }
 
+/// Whether a workspace change must close the open popups.
+fn workspace_change_dismisses(changed: bool, context_menu: bool, start_open: bool) -> bool {
+    changed && (context_menu || start_open)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -926,5 +938,13 @@ mod tests {
             super::pager_cell_window_rect((5.0, 990.0, 10.0, 10.0), origin),
             [5, 0, 10, 10]
         );
+    }
+
+    #[test]
+    fn workspace_change_closes_an_open_start_or_context_menu() {
+        assert!(super::workspace_change_dismisses(true, false, true));
+        assert!(super::workspace_change_dismisses(true, true, false));
+        assert!(!super::workspace_change_dismisses(true, false, false));
+        assert!(!super::workspace_change_dismisses(false, true, true));
     }
 }

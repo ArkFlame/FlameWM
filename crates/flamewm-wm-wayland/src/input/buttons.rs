@@ -463,6 +463,16 @@ impl State {
             }
         }
 
+        // Right and middle presses on client content activate and raise too (X11 grabs 1-3).
+        // They are not consumed, so the client still receives them.
+        if pressed
+            && !consumed
+            && matches!(button, BTN_RIGHT | BTN_MIDDLE)
+            && let Some(Hit::Client(id)) = managed_hit
+        {
+            self.set_focus(Some(id));
+        }
+
         // Clicks on decorations are consumed by the compositor; only client areas see them.
         if !consumed && pointer.current_focus().is_some() {
             if pressed {

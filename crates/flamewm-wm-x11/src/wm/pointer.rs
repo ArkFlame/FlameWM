@@ -230,7 +230,10 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(session) = self.sessions.get_mut(&client) {
             session.last_title_click = None;
         }
-        let focus = match press_focus_action(self.active, client, event.detail) {
+        let under_fullscreen = self.clients.iter().any(|(id, state)| {
+            *id != client && state.is_fullscreen() && state.visible_on(self.current_workspace)
+        });
+        let focus = match press_focus_action(self.active, client, event.detail, under_fullscreen) {
             PressFocus::Focus => self.focus(client),
             PressFocus::Reassert => self.reassert_input_focus(client),
             PressFocus::Skip => Ok(()),
