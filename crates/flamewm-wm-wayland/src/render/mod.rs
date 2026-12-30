@@ -2481,6 +2481,7 @@ fn render_into(
     }
     if scene_dirty || cached.is_none() {
         refresh_desktop_backdrop(state, backend.renderer(), size)?;
+        lap.mark(stage_timers::Stage::DesktopBackdrop);
         if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
             static DOCK_BACKDROP_FAILED: std::sync::Mutex<flamewm_api::repeat_log::RepeatLog> =
                 std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
@@ -2494,7 +2495,6 @@ fn render_into(
             }
         }
     }
-    lap.mark(stage_timers::Stage::DesktopBackdrop);
     lap.mark(stage_timers::Stage::DockBackdrops);
     // While locked, the lock client owns the screen: painting the desktop behind it would put
     // other clients' content back on the output the lock exists to cover. A dead locker leaves an

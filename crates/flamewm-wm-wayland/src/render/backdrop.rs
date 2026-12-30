@@ -2006,6 +2006,13 @@ pub(super) fn take_scratch<T>(
     }
 }
 
+/// Buffer age of a desktop capture. 1 (repaint only what changed, pixel-identical to a full repaint)
+/// needs both the texture holding the previous capture and the tracker that drew it; anything else
+/// repaints the whole output.
+fn capture_buffer_age(texture_kept: bool, tracker_kept: bool) -> usize {
+    usize::from(texture_kept && tracker_kept)
+}
+
 /// One stamp entry per mapped surface under the desktop layers and below-unmanaged windows,
 /// in scene order, read straight from surface state. A render element reports the same rect
 /// and commit, so this checks the desktop cache without importing textures or building
@@ -2136,9 +2143,10 @@ thread_local! {
     /// nothing. Only the rect and commit of each entry outlive the frame in `DesktopBackdrop`.
     static DESKTOP_STAMP: std::cell::RefCell<Vec<DesktopStampEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The desktop captures' damage trackers, one per output, kept across captures. With age 0 each always
-    /// damages the whole output, so no damage state carries between captures; only its buffers are
-    /// reused. Keyed by output and size so a hotplug or resize starts clean.
+    /// The desktop captures' damage trackers, one per output, kept across captures. Paired with the kept
+    /// capture texture, each redraws only what changed since the previous capture (see
+    /// `capture_buffer_age`).
+    /// Keyed by output and size so a hotplug or resize starts clean.
     static DESKTOP_TRACKER: std::cell::RefCell<HashMap<String, DesktopTracker>> =
         std::cell::RefCell::new(HashMap::new());
 }
@@ -2541,6 +2549,7 @@ fn start_capture(
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let mut scratch = state.decorations.borrow_mut().scratch.remove(name);
     let reused = take_scratch(&mut scratch, dims);
+    let texture_kept = reused.is_some();
     let mut texture: GlesTexture = match reused {
         Some(texture) => texture,
         None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
@@ -2551,25 +2560,29 @@ fn start_capture(
         target.output.current_scale().fractional_scale(),
         target.output.current_transform(),
     );
-    let mut tracker = DESKTOP_TRACKER.with(|slots| {
+    let (mut tracker, tracker_kept) = DESKTOP_TRACKER.with(|slots| {
         let mut slots = slots.borrow_mut();
         match slots.remove(name) {
             Some((tracked, output, tracker))
                 if tracked == tracker_key && output == target.output =>
             {
-                tracker
+                (tracker, true)
             }
             // Sized to the bound texture (`size`), not the output mode, so the whole target repaints.
-            _ => OutputDamageTracker::new(
-                size,
-                target.output.current_scale().fractional_scale(),
-                target.output.current_transform(),
+            _ => (
+                OutputDamageTracker::new(
+                    size,
+                    target.output.current_scale().fractional_scale(),
+                    target.output.current_transform(),
+                ),
+                false,
             ),
         }
     });
     {
         let mut bound = renderer.bind(&mut texture)?;
-        let rendered = tracker.render_output(renderer, &mut bound, 0, &elements, CLEAR)?;
+        let age = capture_buffer_age(texture_kept, tracker_kept);
+        let rendered = tracker.render_output(renderer, &mut bound, age, &elements, CLEAR)?;
         clock.gpu_wait(&rendered.sync);
     }
     clock.split("render");
@@ -2827,7 +2840,7 @@ mod pending_damage_tests {
 
 #[cfg(test)]
 mod scratch_tests {
-    use super::take_scratch;
+    use super::{capture_buffer_age, take_scratch};
 
     #[test]
     fn scratch_is_reused_only_for_the_same_output_size() {
@@ -2847,6 +2860,14 @@ mod scratch_tests {
 
         let mut slot: Option<((usize, usize), u32)> = None;
         assert_eq!(take_scratch(&mut slot, (4, 3)), None);
+    }
+
+    #[test]
+    fn partial_capture_needs_both_the_old_texture_and_its_tracker() {
+        assert_eq!(capture_buffer_age(true, true), 1);
+        assert_eq!(capture_buffer_age(true, false), 0);
+        assert_eq!(capture_buffer_age(false, true), 0);
+        assert_eq!(capture_buffer_age(false, false), 0);
     }
 }
 
