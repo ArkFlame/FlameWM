@@ -538,11 +538,9 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
         emit!(item);
     }
     // 3. Managed windows, each preceded by its popup tree.
-    for id in state.model.visible_top_first_iter() {
+    for managed in state.model.visible_top_first_windows() {
+        let id = managed.id;
         let Some(surface) = state.window_wl_surface(id) else {
-            continue;
-        };
-        let Some(managed) = state.model.get(id) else {
             continue;
         };
         // The popup offset is in client units. Under a stretched fullscreen parent the client is drawn

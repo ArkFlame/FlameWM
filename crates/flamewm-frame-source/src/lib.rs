@@ -5,6 +5,8 @@
 
 use std::os::fd::OwnedFd;
 
+#[cfg(test)]
+mod bench_book;
 pub mod book;
 
 pub use book::{DamageRect, LeaseError, LeaseToken, PublishError, SlotBook};
