@@ -456,9 +456,16 @@ impl GpuBlur {
         // per frame, so four slots may miss on most blurs. Eight keep that working set resident.
         // Each slot is a full RGBA8 texture plus framebuffer: at 1920x1080 that is 8.3 MB per slot.
         const TARGET_CACHE_SLOTS: usize = 8;
+        // Bounds large outputs (8 slots at 3840x2160 would be 265 MB); eight 1080p targets fit.
+        const TARGET_CACHE_BYTES: usize = 64 * 1024 * 1024;
+        let bytes = |t: &RenderTarget| t.width as usize * t.height as usize * 4;
         if !self.context_lost.get() {
             let mut targets = self.targets.borrow_mut();
-            if targets.len() == TARGET_CACHE_SLOTS {
+            while !targets.is_empty()
+                && (targets.len() >= TARGET_CACHE_SLOTS
+                    || targets.iter().map(bytes).sum::<usize>() + bytes(target)
+                        > TARGET_CACHE_BYTES)
+            {
                 let evicted = targets.remove(0);
                 // SAFETY: the evicted target is no longer in use and belongs to this context.
                 unsafe { self.delete_target(&evicted) };
