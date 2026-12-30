@@ -16,9 +16,9 @@ pub(super) const TILE_EXACT_MAX_STRIPS: usize = 64;
 #[allow(dead_code)]
 pub(crate) const TILE_DAMAGE_MAX_PERCENT: u64 = 50;
 
-/// Cap on `rows * cols` for the LCS over the non-trimmed middle of two command lists. Above it the
-/// planner gives up and the caller repaints Full.
-const TILE_LCS_CELL_CAP: usize = 1 << 20;
+/// Cap on inserted plus removed commands the diff searches for. Above it the planner gives up and
+/// the caller repaints Full.
+const TILE_DIFF_MAX_EDITS: usize = 1024;
 
 /// Result of the Desktop tile-state plan.
 #[allow(dead_code)]
@@ -41,8 +41,9 @@ pub(crate) fn tile_damage_enabled(region_enabled: bool, override_value: Option<&
 
 /// Marks, for each list, the commands that are not matched by a longest common subsequence of equal
 /// commands. Matched commands appear in the same relative order in both lists, so any pixel outside
-/// the unmatched commands' bounds sees the same covering sequence in both. `None` when the middle
-/// product exceeds [`TILE_LCS_CELL_CAP`].
+/// the unmatched commands' bounds sees the same covering sequence in both. Myers' O((N+M)D) diff
+/// over the middle left after trimming the common prefix and suffix; `None` when it needs more
+/// than [`TILE_DIFF_MAX_EDITS`] edits.
 #[allow(dead_code)]
 pub(super) fn unmatched_command_flags(
     old: &[PaintCommand],
@@ -60,38 +61,62 @@ pub(super) fn unmatched_command_flags(
     let a = &old[pre..old_end];
     let b = &new[pre..new_end];
     let (rows, cols) = (a.len(), b.len());
-    if rows.saturating_mul(cols) > TILE_LCS_CELL_CAP {
+    if rows.abs_diff(cols) > TILE_DIFF_MAX_EDITS {
         return None;
     }
-    let width = cols + 1;
-    // lcs[i * width + j]: longest common subsequence of a[i..] and b[j..].
-    let mut lcs = vec![0u32; (rows + 1) * width];
-    for i in (0..rows).rev() {
-        for j in (0..cols).rev() {
-            lcs[i * width + j] = if a[i] == b[j] {
-                lcs[(i + 1) * width + j + 1] + 1
-            } else {
-                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
-            };
+    // Row `d` of `trace` holds the furthest x reached with `d` edits on diagonals
+    // k = x - y = 2i - d, for i in 0..=d; it starts at d(d+1)/2.
+    let row_start = |d: usize| d * (d + 1) / 2;
+    // Whether diagonal `i` of row `d` comes from an insertion (else a removal), and the x there.
+    let step = |trace: &[usize], d: usize, i: usize| {
+        if d == 0 {
+            return (true, 0);
         }
-    }
+        let prev = &trace[row_start(d - 1)..row_start(d)];
+        if i == 0 || (i != d && prev[i - 1] < prev[i]) {
+            (true, prev[i])
+        } else {
+            (false, prev[i - 1] + 1)
+        }
+    };
+    let mut trace = Vec::new();
+    let (mut edits, mut diagonal) = 'search: {
+        for d in 0..=(rows + cols).min(TILE_DIFF_MAX_EDITS) {
+            for i in 0..=d {
+                let (_, mut x) = step(&trace, d, i);
+                // y = x - k, written to stay unsigned.
+                let mut y = x + d - 2 * i;
+                while x < rows && y < cols && a[x] == b[y] {
+                    x += 1;
+                    y += 1;
+                }
+                trace.push(x);
+                if x >= rows && y >= cols {
+                    break 'search (d, i);
+                }
+            }
+        }
+        return None;
+    };
     let mut old_changed = vec![true; old.len()];
     let mut new_changed = vec![true; new.len()];
     old_changed[..pre].fill(false);
     new_changed[..pre].fill(false);
     old_changed[old_end..].fill(false);
     new_changed[new_end..].fill(false);
-    let (mut i, mut j) = (0, 0);
-    while i < rows && j < cols {
-        if a[i] == b[j] {
-            old_changed[pre + i] = false;
-            new_changed[pre + j] = false;
-            i += 1;
-            j += 1;
-        } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
-            i += 1;
-        } else {
-            j += 1;
+    // Walk the path back; the snake that ends each step is a run of matched commands.
+    loop {
+        let (inserted, start) = step(&trace, edits, diagonal);
+        for x in start..trace[row_start(edits) + diagonal] {
+            old_changed[pre + x] = false;
+            new_changed[pre + x + edits - 2 * diagonal] = false;
+        }
+        if edits == 0 {
+            break;
+        }
+        edits -= 1;
+        if !inserted {
+            diagonal -= 1;
         }
     }
     Some((old_changed, new_changed))
@@ -119,17 +144,19 @@ fn grow_region(region: PixelRegion, margin: i32, viewport: (u32, u32)) -> Option
     )
 }
 
-/// `a` minus `b` as at most four disjoint rects: the bands above and below the overlap, then the
-/// left and right pieces beside it. Returns `a` unchanged when the two do not intersect.
+/// Appends `a` minus `b` to `out` as at most four disjoint rects: the bands above and below the
+/// overlap, then the left and right pieces beside it. Appends `a` unchanged when the two do not
+/// intersect.
 #[allow(dead_code)]
-fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
+fn subtract_region(a: PixelRegion, b: PixelRegion, out: &mut Vec<PixelRegion>) {
     if a.area() == 0 {
-        return Vec::new();
+        return;
     }
     // An empty `b` strictly inside `a` satisfies `intersects` (its ends are its
     // origin) yet removes nothing; without this guard the bands below overlap.
     if b.area() == 0 || !a.intersects(b) {
-        return vec![a];
+        out.push(a);
+        return;
     }
     // i64 ends: `a.x + a.width as i32` overflows for width > i32::MAX (panic in
     // debug, wrapped bands/widths in release), unlike `intersects` above.
@@ -144,7 +171,6 @@ fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
     let (ax0, ay0) = (i64::from(a.x), i64::from(a.y));
     let (ix0, iy0) = (ax0.max(i64::from(b.x)), ay0.max(i64::from(b.y)));
     let (ix1, iy1) = (ax1.min(bx1), ay1.min(by1));
-    let mut out = Vec::with_capacity(4);
     for (x0, y0, x1, y1) in [
         (ax0, ay0, ax1, iy0),
         (ax0, iy1, ax1, ay1),
@@ -170,7 +196,6 @@ fn subtract_region(a: PixelRegion, b: PixelRegion) -> Vec<PixelRegion> {
             });
         }
     }
-    out
 }
 
 /// Exact disjoint decomposition of the union of `rects`. Each new rect contributes only the part no
@@ -195,18 +220,29 @@ pub(crate) fn disjoint_union(rects: Vec<PixelRegion>) -> Vec<PixelRegion> {
         return rects;
     }
     let mut out: Vec<PixelRegion> = Vec::with_capacity(rects.len());
+    // Reused across rects so subtraction does not allocate per covering piece.
+    let (mut pieces, mut next) = (Vec::new(), Vec::new());
     for rect in rects {
         if rect.area() == 0 {
             continue;
         }
-        let mut pieces = vec![rect];
+        pieces.clear();
+        pieces.push(rect);
         for existing in &out {
-            pieces = pieces
-                .iter()
-                .flat_map(|piece| subtract_region(*piece, *existing))
-                .collect();
+            // Pieces lie inside `rect`: a region that misses it cuts none of them.
+            if !rect.intersects(*existing) {
+                continue;
+            }
+            next.clear();
+            for piece in &pieces {
+                subtract_region(*piece, *existing, &mut next);
+            }
+            std::mem::swap(&mut pieces, &mut next);
+            if pieces.is_empty() {
+                break;
+            }
         }
-        out.extend(pieces);
+        out.extend_from_slice(&pieces);
     }
     out
 }

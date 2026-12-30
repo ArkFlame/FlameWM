@@ -197,3 +197,56 @@ fn tile_damage_flag_needs_region_and_explicit_one() {
     assert!(!tile_damage_enabled(true, Some("0")));
     assert!(!tile_damage_enabled(false, Some("1")));
 }
+
+#[test]
+fn large_list_with_few_changes_marks_only_those() {
+    let old: Vec<_> = (0..1800).map(|i| tile(i as f32, 0.0, 255)).collect();
+    let mut new = old.clone();
+    for i in [3, 600, 1200, 1796] {
+        new[i] = tile(i as f32, 0.0, 128);
+    }
+    let (old_flags, new_flags) = unmatched_command_flags(&old, &new).expect("few edits");
+    for flags in [old_flags, new_flags] {
+        let changed: Vec<_> = (0..flags.len()).filter(|&i| flags[i]).collect();
+        assert_eq!(changed, [3, 600, 1200, 1796]);
+    }
+}
+
+#[test]
+fn diff_matches_a_longest_common_subsequence() {
+    // All lists over two commands up to length 5, compared with a quadratic LCS.
+    let lists: Vec<Vec<PaintCommand>> = (0..=5u32)
+        .flat_map(|len| {
+            (0..1u32 << len).map(move |bits| {
+                (0..len)
+                    .map(|i| tile(0.0, 0.0, (bits >> i & 1) as u8))
+                    .collect()
+            })
+        })
+        .collect();
+    for old in &lists {
+        for new in &lists {
+            let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+            for (i, a) in old.iter().enumerate() {
+                for (j, b) in new.iter().enumerate() {
+                    lcs[i + 1][j + 1] = if a == b {
+                        lcs[i][j] + 1
+                    } else {
+                        lcs[i][j + 1].max(lcs[i + 1][j])
+                    };
+                }
+            }
+            let (old_flags, new_flags) = unmatched_command_flags(old, new).expect("small");
+            let kept = |list: &[PaintCommand], flags: &[bool]| {
+                list.iter()
+                    .zip(flags)
+                    .filter(|(_, changed)| !**changed)
+                    .map(|(command, _)| command.clone())
+                    .collect::<Vec<_>>()
+            };
+            let common = kept(old, &old_flags);
+            assert_eq!(common, kept(new, &new_flags));
+            assert_eq!(common.len(), lcs[old.len()][new.len()]);
+        }
+    }
+}
