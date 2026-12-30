@@ -35,3 +35,6 @@ extern crate self as flamewm_terminal;
 #[doc(hidden)]
 #[path = "main.rs"]
 pub mod entry;
+
+#[cfg(test)]
+mod bench_hot;

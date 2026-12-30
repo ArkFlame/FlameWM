@@ -304,12 +304,7 @@ impl Screen {
         let all = std::mem::take(&mut self.dirty_all);
         // Collect the per-row list even behind `All`: a scroll reuses the shifted rows, and the rows edited in the
         // same batch must still be rebuilt at their new positions. One pass both collects and clears the bitmap.
-        for (row, dirty) in self.dirty_rows.iter_mut().enumerate() {
-            if *dirty {
-                *dirty = false;
-                out.push(row);
-            }
-        }
+        drain_dirty(&mut self.dirty_rows, out);
         all
     }
 
@@ -861,7 +856,7 @@ impl Screen {
             &mut self.primary
         };
         for _ in 0..moved {
-            grid[top..=bottom].rotate_left(1);
+            let row = lift_top_line(&mut grid[top..=bottom]);
             if capture {
                 // The damage bitmap follows the content: a row written before the scroll must be rebuilt where it
                 // moved to. The row the scroll blanked is not marked here: `RunCache` rebuilds the rows a reused
@@ -869,7 +864,6 @@ impl Screen {
                 // batch that also edited rows (which rebuilds instead of rotating).
                 self.dirty_rows[top..=bottom].rotate_left(1);
             }
-            let row = &mut grid[bottom];
             let packed =
                 capture.then(|| History::pack_in(&row[..history_len(row)], &mut self.history_free));
             row.fill(blank);
@@ -1449,6 +1443,48 @@ fn repair_wide_at(line: &mut Line, boundary: usize) {
     }
 }
 
+/// Moves the live rows flagged in `bits` into `out`, ascending, and clears the flags.
+#[inline]
+pub(crate) fn drain_dirty(bits: &mut [bool], out: &mut Vec<usize>) {
+    for (row, dirty) in bits.iter_mut().enumerate() {
+        if *dirty {
+            *dirty = false;
+            out.push(row);
+        }
+    }
+}
+
+/// Rotates a non-empty scroll region up one line and returns the departing line, now at the bottom.
+#[inline]
+pub(crate) fn lift_top_line(region: &mut [Line]) -> &mut Line {
+    region.rotate_left(1);
+    let last = region.len() - 1;
+    &mut region[last]
+}
+
+/// Whether writing `bytes` with `template`'s style would change any of `cells`.
+#[inline]
+pub(crate) fn run_differs(cells: &[Cell], bytes: &[u8], template: Cell) -> bool {
+    cells.iter().zip(bytes).any(|(cell, &byte)| {
+        *cell
+            != Cell {
+                ch: char::from(byte),
+                ..template
+            }
+    })
+}
+
+/// Writes one ASCII byte per cell. Zipped slices: the range is checked once, not per cell.
+#[inline]
+pub(crate) fn fill_ascii(cells: &mut [Cell], bytes: &[u8], template: Cell) {
+    for (cell, &byte) in cells.iter_mut().zip(bytes) {
+        *cell = Cell {
+            ch: char::from(byte),
+            ..template
+        };
+    }
+}
+
 impl Perform for Screen {
     fn print(&mut self, c: char) {
         let c = if (self.use_g1 && self.g1_graphics) || (!self.use_g1 && self.g0_graphics) {
@@ -1503,17 +1539,7 @@ impl Perform for Screen {
                     &self.primary
                 };
                 let line = &grid[row];
-                let changed =
-                    line[col..col + take]
-                        .iter()
-                        .zip(&rest[..take])
-                        .any(|(cell, &byte)| {
-                            *cell
-                                != Cell {
-                                    ch: char::from(byte),
-                                    ..template
-                                }
-                        });
+                let changed = run_differs(&line[col..col + take], &rest[..take], template);
                 if changed {
                     // Overwriting the spacer (or the lead) of a wide glyph at either edge of the run leaves its
                     // partner behind, so blank it the way `put_char` does.
@@ -1532,13 +1558,7 @@ impl Perform for Screen {
                 if left_spacer {
                     line[col - 1] = Cell::blank(line[col - 1].bg);
                 }
-                // Zipped slices: the range is checked once, not per cell.
-                for (cell, &byte) in line[col..col + take].iter_mut().zip(&rest[..take]) {
-                    *cell = Cell {
-                        ch: char::from(byte),
-                        ..template
-                    };
-                }
+                fill_ascii(&mut line[col..col + take], &rest[..take], template);
                 if right_wide {
                     line[col + take] = Cell::blank(line[col + take].bg);
                 }

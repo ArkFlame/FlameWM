@@ -2828,3 +2828,5 @@ mod preferred_family_tests {
 
 #[cfg(test)]
 mod bench_glyphs;
+#[cfg(test)]
+mod bench_lookup;

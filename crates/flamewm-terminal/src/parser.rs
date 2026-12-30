@@ -80,6 +80,17 @@ const PRINTABLE_ASCII: [bool; 256] = {
     table
 };
 
+/// Length of the leading run of printable ASCII in `bytes`.
+#[inline]
+pub(crate) fn printable_prefix(bytes: &[u8]) -> usize {
+    // The iterator knows the slice length, so the scan has no per-byte bounds check; the table index is a `u8`
+    // widened to `usize`, so its own bounds check is elided too.
+    bytes
+        .iter()
+        .position(|&byte| !PRINTABLE_ASCII[byte as usize])
+        .unwrap_or(bytes.len())
+}
+
 /// Byte length of the UTF-8 sequence that starts `bytes`, when `bytes` holds all of it. `None` for a continuation
 /// byte, an overlong or out-of-range lead, or a sequence cut off by the end of the read.
 fn whole_utf8_len(bytes: &[u8]) -> Option<usize> {
@@ -124,12 +135,7 @@ impl Parser {
             // the bulk of ordinary output. Hand the whole run over in one call instead of running the state machine
             // per byte and dispatching per character.
             if self.state == State::Ground && self.utf8_need == 0 {
-                // The iterator knows the slice length, so the scan has no per-byte bounds check; the table index
-                // is a `u8` widened to `usize`, so its own bounds check is elided too.
-                let end = rest
-                    .iter()
-                    .position(|&byte| !PRINTABLE_ASCII[byte as usize])
-                    .unwrap_or(rest.len());
+                let end = printable_prefix(rest);
                 if end > 0 {
                     performer.print_ascii(&rest[..end]);
                     rest = &rest[end..];
