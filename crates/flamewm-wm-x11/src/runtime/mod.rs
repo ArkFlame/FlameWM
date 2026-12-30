@@ -1186,15 +1186,15 @@ where
     E: flamewm_api::ports::EnginePorts,
 {
     let mut signals = Vec::new();
-    // Post-refresh reads from the windows branch, reused by the workspaces branch below so the
-    // root and the panels are not queried twice in one turn. Nothing between the two reads
-    // mutates the desktop (workspace_snapshot and panels_snapshot are read-only), so the reuse
-    // is exact.
-    let mut refreshed_workspaces = None;
-    let mut refreshed_panels = None;
     if changes.windows {
-        let panels_before = host.panels_snapshot();
-        let occupancy_before = host.workspace_snapshot()?.occupancy;
+        // A workspaces change publishes both snapshots below, so the before/after reads that
+        // detect a moved occupancy count or panel would only repeat its reads and signals.
+        let before = if changes.workspaces {
+            None
+        } else {
+            let panels = host.panels_snapshot();
+            Some((panels, host.workspace_snapshot()?.occupancy))
+        };
         // `refresh_windows` caches the port snapshot, and nothing in this turn mutates X state before
         // the signal is built, so the cached windows are exactly this turn's snapshot: no second sweep.
         let refreshed = host.refresh_windows()?;
@@ -1202,32 +1202,20 @@ where
             pacing.note_windows_changed();
         }
         push_due_windows(host, pacing, now, &mut signals);
-        if refreshed {
-            // Occupancy is window state, so the pager only hears about it when a count moves.
-            let workspaces = host.workspace_snapshot()?;
-            if workspaces.occupancy != occupancy_before {
-                signals.push(ControlSignal::WorkspacesSnapshotChanged {
-                    snapshot: workspaces.clone(),
-                });
+        if let Some((panels_before, occupancy_before)) = before {
+            if refreshed {
+                // Occupancy is window state, so the pager only hears about it when a count moves.
+                let workspaces = host.workspace_snapshot()?;
+                if workspaces.occupancy != occupancy_before {
+                    signals.push(ControlSignal::WorkspacesSnapshotChanged {
+                        snapshot: workspaces,
+                    });
+                }
             }
-            refreshed_workspaces = Some(workspaces);
-        }
-        let panels = host.panels_snapshot();
-        if panels != panels_before {
-            if changes.workspaces {
-                // Both branches consume the snapshot, so clone once for the signal and keep the
-                // original for the workspaces branch below rather than recomputing it.
-                signals.push(ControlSignal::PanelsSnapshotChanged {
-                    snapshot: panels.clone(),
-                });
-                refreshed_panels = Some(panels);
-            } else {
+            let panels = host.panels_snapshot();
+            if panels != panels_before {
                 signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
             }
-        } else if changes.workspaces {
-            // Unchanged still hands the current value to the workspaces branch, which always
-            // publishes the panels snapshot, so it is read at most twice per turn.
-            refreshed_panels = Some(panels);
         }
     }
     // A window list held by the interval is sent by a turn that carries no window change of its own.
@@ -1235,18 +1223,12 @@ where
         push_due_windows(host, pacing, now, &mut signals);
     }
     if changes.workspaces {
-        let snapshot = match refreshed_workspaces {
-            Some(snapshot) => snapshot,
-            None => host.workspace_snapshot()?,
-        };
+        let snapshot = host.workspace_snapshot()?;
         let revision = snapshot.revision;
         signals.push(ControlSignal::WorkspacesSnapshotChanged { snapshot });
         signals.push(ControlSignal::WorkspacesChanged { revision });
         signals.push(ControlSignal::PanelsSnapshotChanged {
-            snapshot: match refreshed_panels {
-                Some(panels) => panels,
-                None => host.panels_snapshot(),
-            },
+            snapshot: host.panels_snapshot(),
         });
     }
     if changes.panels && !changes.windows && !changes.workspaces {

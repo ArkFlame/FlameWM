@@ -383,3 +383,26 @@ fn work_area_only_emits_nothing() {
     .expect("collect");
     assert_eq!(signals.len(), 0);
 }
+
+// A switch or a move marks windows and workspaces in one turn: each snapshot goes out once.
+#[test]
+fn windows_and_workspaces_change_announces_each_snapshot_once() {
+    let mut host = FakeEngine::new().host();
+    let pacing = SnapshotPacing::default();
+    let t0 = Instant::now();
+    let _ = collect_wm_signals(&mut host, &pacing, change(true, false, false), t0).expect("seed");
+    host.engine_mut().windows.push(fake_window(2, 2));
+    let later = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
+    let signals =
+        collect_wm_signals(&mut host, &pacing, change(true, true, false), later).expect("collect");
+    assert_eq!(
+        members(&signals),
+        vec![
+            "WindowsSnapshotChanged",
+            "WindowsChanged",
+            "WorkspacesSnapshotChanged",
+            "WorkspacesChanged",
+            "PanelsSnapshotChanged"
+        ]
+    );
+}
