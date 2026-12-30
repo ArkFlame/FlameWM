@@ -6,7 +6,6 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{Mode, OFlags};
 
@@ -286,35 +285,12 @@ pub fn persist_notice(path: &Path, latch: NoticeLatch) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
-    // A planted symlink at the fixed temp name must not be followed: drop whatever sits there
-    // (remove_file unlinks a link itself) and create the file exclusively, 0600.
-    match fs::remove_file(&temp) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    let written = (|| {
-        io::Write::write_all(&mut file, latch.serialize().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    // A disk-full write or failed rename leaves a half-written latch; never keep that partial.
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written?;
-    if let Some(parent) = path.parent()
-        && let Ok(directory) = File::open(parent)
-    {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        latch.serialize().as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::FileAndDir,
+    )
 }
 
 #[derive(Debug)]

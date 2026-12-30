@@ -921,12 +921,16 @@ dependencies = [
 name = "flamewm-downloads-core"
 version = "0.2.104"
 dependencies = [
+ "flamewm-api",
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "flamewm-equalizer"
 version = "0.2.104"
+dependencies = [
+ "flamewm-api",
+]
 
 [[package]]
 name = "flamewm-explorer"

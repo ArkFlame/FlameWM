@@ -9,8 +9,10 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
+
+use flamewm_api::safe_config::{Durability, FileMode, replace_file_bytes};
 
 use crate::dsp::{BAND_COUNT, GAIN_LIMIT_DB};
 use crate::presets::{self, DEFAULT_PRESET};
@@ -311,34 +313,13 @@ impl Settings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("conf.tmp");
-        let result = write_then_rename(&tmp, path, text.as_bytes(), sync);
-        if result.is_err() {
-            // A failed write or rename must not leave the temp file behind.
-            let _ = fs::remove_file(&tmp);
-        }
-        result
-    }
-}
-
-/// Writes `bytes` to `tmp`, optionally fsyncs it, then renames it over `path`.
-fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
-    let mut file = fs::File::create(tmp)?;
-    file.write_all(bytes)?;
-    if sync {
-        file.sync_all()?;
-    }
-    drop(file);
-    fs::rename(tmp, path)?;
-    if sync {
-        // The rename is only durable once the directory entry is flushed too.
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+        let durability = if sync {
+            Durability::FileAndDirStrict
+        } else {
+            Durability::None
         };
-        fs::File::open(parent)?.sync_all()?;
+        replace_file_bytes(path, text.as_bytes(), FileMode::Create(0o666), durability)
     }
-    Ok(())
 }
 
 fn parse_db(text: &str) -> Option<i8> {

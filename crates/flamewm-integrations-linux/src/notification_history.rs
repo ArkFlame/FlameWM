@@ -6,9 +6,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -779,57 +778,16 @@ pub fn write_snapshot_file(path: &Path, encoded: &str) -> std::io::Result<()> {
     write_private_replace(path, encoded)
 }
 
-/// Writes `text` to a new owner-only sibling file, fsyncs it, and renames it over `path`. The
-/// history is always private, so no existing mode is kept, and nothing is read back to compare: a
-/// caller only gets here after a change, and the rename is the single step that changes `path`, so
-/// a crash leaves either the old snapshot or the new one. The directory fsync is best effort.
+/// Atomically replaces `path` with an owner-only file holding `text`. The history is always
+/// private, so no existing mode is kept, and nothing is read back to compare: a caller only gets
+/// here after a change.
 fn write_private_replace(path: &Path, text: &str) -> std::io::Result<()> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let Some(file_name) = path.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "history path must name a file",
-        ));
-    };
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for _ in 0..16 {
-        let mut temp_name = file_name.to_os_string();
-        temp_name.push(format!(
-            ".{}.{}.tmp",
-            std::process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temp = parent.join(temp_name);
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let written = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
-        }
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not reserve a unique history temporary file",
-    ))
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        text.as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::FileAndDir,
+    )
 }
 
 /// Most changes queued for the writer thread before the queue collapses into one snapshot. Each

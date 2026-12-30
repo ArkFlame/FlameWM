@@ -7,9 +7,7 @@
 use crate::capture::Rect;
 use crate::outputs::Grid;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const HEADER: &str = "flamewm-last-region 1";
@@ -133,27 +131,13 @@ pub fn load(path: &Path) -> Option<Stored> {
 pub fn save(path: &Path, stored: Stored) -> Result<(), String> {
     let dir = path.parent().ok_or("state path has no directory")?;
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(encode(stored).as_bytes())?;
-        file.sync_all()
-    })();
-    if let Err(error) = written.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {error}", path.display()));
-    }
-    // The rename lives in the directory: sync it too, or a crash can roll the directory back to the
-    // previous region. The new file is already in place, so a failed sync is not reported as a loss.
-    if let Ok(directory) = fs::File::open(dir) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        encode(stored).as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::FileAndDir,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

@@ -79,73 +79,18 @@ fn read_capped(path: &std::path::Path, limit: u64) -> Option<String> {
 }
 
 /// Atomically replaces `dest` with `text`: a unique temporary in the same directory, a flush
-/// before the rename and a directory flush after it. `preference` names the file in the
-/// cleanup diagnostics. An existing destination symlink is never followed.
-pub(crate) fn write_preference_atomic(
-    preference: &str,
-    dest: &std::path::Path,
-    text: &str,
-) -> Result<(), String> {
-    // Unique per call: a counter alone restarts at 0 in a new process that reuses a pid, so a
-    // stale temp from a crashed run could still collide. Nanoseconds make the name fresh.
-    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// before the rename and a directory flush after it.
+/// An existing destination symlink is never followed.
+pub(crate) fn write_preference_atomic(dest: &std::path::Path, text: &str) -> Result<(), String> {
     let parent = dest.parent().ok_or("invalid config directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let id = TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let temp = dest.with_extension(format!("tmp-{}-{nanos}-{id}", std::process::id()));
-    // Atomic file replacement; do not follow an existing destination symlink.
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(text.as_bytes()) {
-        if let Err(cleanup) = std::fs::remove_file(&temp)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            let _ = writeln!(
-                std::io::stderr(),
-                "flamewm: {preference} stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-            );
-        }
-        return Err(e.to_string());
-    }
-    // Flush the data before the rename so a crash cannot leave the new name pointing at empty data.
-    if let Err(e) = file.sync_all() {
-        drop(file);
-        if let Err(cleanup) = std::fs::remove_file(&temp)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            let _ = writeln!(
-                std::io::stderr(),
-                "flamewm: {preference} stage=sync-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-            );
-        }
-        return Err(e.to_string());
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&temp, dest) {
-        if let Err(cleanup) = std::fs::remove_file(&temp)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            let _ = writeln!(
-                std::io::stderr(),
-                "flamewm: {preference} stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
-            );
-        }
-        return Err(e.to_string());
-    }
-    // Best-effort: persist the rename itself. Failure leaves the new file in place.
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    flamewm_api::safe_config::replace_file_bytes(
+        dest,
+        text.as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::FileAndDir,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

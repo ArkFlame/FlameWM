@@ -868,9 +868,11 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("tsv.tmp");
-    let result = (|| -> io::Result<()> {
-        let mut out = io::BufWriter::new(fs::File::create(&temp)?);
+    // Synced before the rename: a crash must not leave a renamed but empty cache.
+    let mode = flamewm_api::safe_config::FileMode::Create(0o666);
+    let durability = flamewm_api::safe_config::Durability::File;
+    flamewm_api::safe_config::replace_file(path, mode, durability, |file| {
+        let mut out = io::BufWriter::new(file);
         let header = if index.truncated {
             CACHE_HEADER_TRUNCATED
         } else {
@@ -887,14 +889,8 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
                 entry.path
             )?;
         }
-        // Durable before the rename: a crash must not leave a renamed but empty cache.
-        out.into_inner().map_err(io::Error::from)?.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+        out.flush()
+    })
 }
 
 #[cfg(test)]

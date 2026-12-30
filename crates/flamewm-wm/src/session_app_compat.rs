@@ -7,8 +7,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -45,21 +44,13 @@ fn atomic_owned_file(path: &Path, contents: &str) -> Result<(), String> {
     }
     let parent = path.parent().ok_or("invalid compatibility destination")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    let outcome = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temp, path));
-    if outcome.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    outcome.map_err(|e| e.to_string())
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        contents.as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::File,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn defaults_from_kde(text: &str) -> BTreeMap<String, String> {

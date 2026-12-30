@@ -3,7 +3,6 @@
 //! Text values are hex-encoded, so keys and values never need escaping. Writes go to a temp file and rename into
 //! place, so a reader sees either the old or the new snapshot. Every failure is non-fatal: the cache is a hint.
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::format::hex;
@@ -90,17 +89,12 @@ pub fn load(path: &Path) -> Option<SettingsSnapshot> {
 pub fn store(path: &Path, snapshot: &SettingsSnapshot) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".settings.snapshot.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(encode(snapshot).as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        encode(snapshot).as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o666),
+        flamewm_api::safe_config::Durability::File,
+    )
 }
 
 #[cfg(test)]

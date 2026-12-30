@@ -8,8 +8,11 @@ repository.workspace = true
 description = "Global desktop equalizer: qmmp-compatible presets, filter maths, PipeWire filter-chain graph"
 publish = false
 
-# Dependency-free on purpose. The filter maths is a port of the qmmp/XMMS IIR design; the PipeWire
+# Only flamewm-api (shared atomic writer) on purpose. The filter maths is a port of the qmmp/XMMS IIR design; the PipeWire
 # graph is emitted as SPA JSON for `pw-cli load-module`, so no libpipewire is linked.
+
+[dependencies]
+flamewm-api = { path = "../flamewm-api" }
 
 [lints]
 workspace = true

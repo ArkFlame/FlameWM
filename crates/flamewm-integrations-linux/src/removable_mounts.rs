@@ -7,13 +7,14 @@
 //! boot and login session, so a later login starts clean.
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use flamewm_api::safe_config::{Durability, FileMode, replace_file_bytes};
 
 use crate::background;
 use crate::device_watch::DeviceWatch;
@@ -81,9 +82,6 @@ pub fn read_known(path: &Path) -> io::Result<Vec<String>> {
     }
 }
 
-/// Per-save sequence number, so two saves in one process never share a temporary file.
-static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// Writes the list through a temporary file, so a crash never leaves a truncated state file.
 pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
     let mut text = String::new();
@@ -99,21 +97,13 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    // The explorer and the session worker both save this file. A shared temporary name lets one
-    // writer truncate or rename the other's file mid-write, so each save gets `<pid>.<n>.tmp`
-    // (the same scheme as `session_env`).
-    let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("{}.{sequence}.tmp", std::process::id()));
-    let written = fs::File::create(&temp).and_then(|mut file| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    });
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        // A failed write or rename must not leave a stray temporary in the state directory.
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    // The explorer and the session worker both save this file; each writer gets its own temporary.
+    replace_file_bytes(
+        path,
+        text.as_bytes(),
+        FileMode::Create(0o666),
+        Durability::File,
+    )
 }
 
 /// Exclusive `flock` on `<state>.lock`, held until the handle drops. None when the lock file cannot be

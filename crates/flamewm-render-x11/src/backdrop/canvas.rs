@@ -420,9 +420,9 @@ pub(super) fn store_canvas(file: &std::path::Path, root: (u32, u32), small: &[u8
     bytes.extend_from_slice(&root.0.to_le_bytes());
     bytes.extend_from_slice(&root.1.to_le_bytes());
     bytes.extend_from_slice(small);
-    let temporary = file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&temporary, &bytes).is_err() || std::fs::rename(&temporary, file).is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mode = flamewm_api::safe_config::FileMode::Create(0o666);
+    let durability = flamewm_api::safe_config::Durability::None;
+    if flamewm_api::safe_config::replace_file_bytes(file, &bytes, mode, durability).is_err() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {

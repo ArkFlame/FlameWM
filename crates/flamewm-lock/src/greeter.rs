@@ -4,8 +4,8 @@
 //! (from `flamewm-dm-sessions`), and the selection state. No PAM, no greetd I/O, no `$HOME`.
 
 use std::fs::{self, Metadata};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::session::SessionAction;
@@ -453,22 +453,12 @@ pub fn save_last(path: &Path, last: &LastChoice) -> io::Result<()> {
     if let Some(session) = last.session.as_deref().filter(|id| valid_session_id(id)) {
         text.push_str(&format!("last_session = \"{session}\"\n"));
     }
-    let tmp = path.with_extension("toml.tmp");
-    let _ = fs::remove_file(&tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    fs::rename(&tmp, path)
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        text.as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o600),
+        flamewm_api::safe_config::Durability::File,
+    )
 }
 
 /// Session ids are desktop file stems: letters, digits, `_`, `-` and `.`.

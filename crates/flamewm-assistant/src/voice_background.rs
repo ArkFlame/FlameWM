@@ -3,9 +3,8 @@
 //! retries. Progress and the final state go to `voice/status` beside the voice files, one line each.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -102,24 +101,14 @@ pub fn run_with(
 }
 
 fn write_status(dir: &Path, line: &str) {
-    // Status is informative only; a failed write must not change the setup outcome. The line goes to a
-    // unique sibling and is renamed over the status name: rename replaces a symlink planted there
+    // Status is informative only; a failed write must not change the setup outcome. The rename replaces a symlink planted there
     // instead of writing through it.
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let tmp = dir.join(format!(
-        "{STATUS_FILE}.{}.{}.tmp",
-        std::process::id(),
-        TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
-        .and_then(|()| fs::rename(&tmp, dir.join(STATUS_FILE)));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = flamewm_api::safe_config::replace_file_bytes(
+        &dir.join(STATUS_FILE),
+        format!("{line}\n").as_bytes(),
+        flamewm_api::safe_config::FileMode::Create(0o666),
+        flamewm_api::safe_config::Durability::None,
+    );
 }
 
 /// The last status line the background setup wrote, trimmed. Empty when none exists.

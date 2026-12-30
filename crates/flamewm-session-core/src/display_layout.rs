@@ -905,7 +905,7 @@ pub fn load_store() -> LayoutStore {
 
 pub fn save_store(store: &LayoutStore) -> Result<(), String> {
     let dest = preference_path().ok_or("XDG config directory unavailable")?;
-    super::display_order::write_preference_atomic("display-layout", &dest, &store.serialized())
+    super::display_order::write_preference_atomic(&dest, &store.serialized())
 }
 
 #[cfg(test)]

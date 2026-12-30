@@ -4,11 +4,12 @@
 //! full brightness. The file is written only when a level changes, never on a timer.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::num::IntErrorKind;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::output_brightness::clamp_percent;
+use flamewm_api::safe_config::{Durability, FileMode};
 
 /// Level of an output that has never been adjusted.
 pub const DEFAULT_PERCENT: u8 = 100;
@@ -109,9 +110,12 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::File::create(&tmp)?.write_all(text.as_bytes())?;
-    std::fs::rename(&tmp, path)
+    flamewm_api::safe_config::replace_file_bytes(
+        path,
+        text.as_bytes(),
+        FileMode::Create(0o666),
+        Durability::None,
+    )
 }
 
 /// `$XDG_STATE_HOME/flamewm/output-brightness`, falling back to `~/.local/state`.

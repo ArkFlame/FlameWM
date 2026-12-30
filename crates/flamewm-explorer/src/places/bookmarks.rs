@@ -175,19 +175,15 @@ pub fn save_bookmarks(file: &Path, items: &[Bookmark]) -> io::Result<()> {
             )));
         }
     };
-    // Per-process name: two Explorer windows must not truncate each other's temp file.
-    let temp = parent.join(format!(".bookmarks.flamewm-tmp{}", std::process::id()));
-    let written = (|| -> io::Result<()> {
-        let mut out = fs::File::create(&temp)?;
-        out.write_all(render_bookmarks(items).as_bytes())?;
-        out.write_all(foreign.as_bytes())?;
-        out.sync_all()?;
-        fs::rename(&temp, file)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
+    flamewm_api::safe_config::replace_file(
+        file,
+        flamewm_api::safe_config::FileMode::Create(0o666),
+        flamewm_api::safe_config::Durability::File,
+        |out| {
+            out.write_all(render_bookmarks(items).as_bytes())?;
+            out.write_all(foreign.as_bytes())
+        },
+    )
 }
 
 #[cfg(test)]

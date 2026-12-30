@@ -361,12 +361,12 @@ pub fn atomic_write_private(path: &Path, text: &str) -> io::Result<()> {
 fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
     let (target, existing_mode) = write_destination(path)?;
     let mode = if private { Some(0o600) } else { existing_mode };
-    let Some(file_name) = target.file_name() else {
+    if target.file_name().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "atomic write path must name a file",
         ));
-    };
+    }
     // One bounded read serves both checks below. Bytes that cannot be read because of an I/O error
     // are unknown, so they are never replaced.
     let existing = read_text(&target);
@@ -384,11 +384,63 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
     if owner_only && matches!(&existing, Ok(current) if current == text) {
         return Ok(());
     }
-    let parent = target
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mode = mode.map_or(FileMode::Create(0o600), FileMode::Exact);
+    replace_file_bytes(&target, text.as_bytes(), mode, Durability::FileAndDir)
+}
+
+/// Permission bits of a file written by [`replace_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMode {
+    /// Passed to `open(2)`, so the umask applies. `Create(0o666)` behaves like `File::create`.
+    Create(u32),
+    /// Set on the temp after writing, whatever the umask says. The temp starts as `0600`.
+    Exact(u32),
+}
+
+/// How much [`replace_file`] flushes to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// No fsync, for caches and state that may be lost on a power cut. Readers still never see a
+    /// half-written file.
+    None,
+    /// The file is synced before the rename.
+    File,
+    /// [`Durability::File`], then a best-effort sync of the parent directory.
+    FileAndDir,
+    /// [`Durability::File`], then a sync of the parent directory whose failure is returned, although
+    /// the new file is already in place.
+    FileAndDirStrict,
+}
+
+/// Atomically replaces `path` with what `fill` writes: a unique `<file>.<pid>.<seq>.tmp` sibling is
+/// created exclusively, filled, then renamed over `path`. A failure removes the temp.
+///
+/// Symlinks are never followed: a link at `path` is replaced by the new file and its target is left
+/// alone. The parent directory must exist. No existing content or mode is consulted; use
+/// [`atomic_write_text`] for config files that need that.
+pub fn replace_file(
+    path: &Path,
+    mode: FileMode,
+    durability: Durability,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write path must name a file",
+        ));
+    };
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    let open_mode = match mode {
+        FileMode::Create(mode) => mode,
+        FileMode::Exact(_) => 0o600,
+    };
     for _ in 0..16 {
         let mut temp_name = file_name.to_os_string();
         temp_name.push(format!(
@@ -400,7 +452,7 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
         let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(open_mode)
             .open(&temp)
         {
             Ok(file) => file,
@@ -408,21 +460,35 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
             Err(error) => return Err(error),
         };
         let result = (|| {
-            file.write_all(text.as_bytes())?;
-            if let Some(mode) = mode {
-                // Copies the existing bits exactly; umask does not apply to set_permissions.
+            fill(&mut file)?;
+            if let FileMode::Exact(mode) = mode {
                 file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
-            file.sync_all()?;
+            if durability != Durability::None {
+                file.sync_all()?;
+            }
             drop(file);
-            fs::rename(&temp, &target)
+            fs::rename(&temp, path)
         })();
         if let Err(error) = result {
-            let _ = fs::remove_file(&temp);
+            if let Err(cleanup) = fs::remove_file(&temp)
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                crate::diag_eprintln!(
+                    "flamewm: {} temporary file not removed: {cleanup}",
+                    temp.display()
+                );
+            }
             return Err(error);
         }
-        if let Ok(directory) = fs::File::open(parent) {
-            let _ = directory.sync_all();
+        match durability {
+            Durability::FileAndDir => {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+            Durability::FileAndDirStrict => fs::File::open(parent)?.sync_all()?,
+            Durability::None | Durability::File => {}
         }
         return Ok(());
     }
@@ -430,6 +496,16 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
         io::ErrorKind::AlreadyExists,
         "could not reserve a unique atomic-write temporary file",
     ))
+}
+
+/// [`replace_file`] for content already in memory.
+pub fn replace_file_bytes(
+    path: &Path,
+    bytes: &[u8],
+    mode: FileMode,
+    durability: Durability,
+) -> io::Result<()> {
+    replace_file(path, mode, durability, |file| file.write_all(bytes))
 }
 
 /// Where an atomic write lands, and the permission bits an existing file keeps (`None` for a new
@@ -538,6 +614,71 @@ pub fn sweep_orphaned_temps(path: &Path, self_pid: u32, now: SystemTime) -> usiz
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod replace_file_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-replace-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entries(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn replaces_bytes_with_exact_mode_and_no_leftover() {
+        let dir = dir("bytes");
+        let path = dir.join("state");
+        fs::write(&path, b"old").unwrap();
+        for durability in [
+            Durability::None,
+            Durability::File,
+            Durability::FileAndDir,
+            Durability::FileAndDirStrict,
+        ] {
+            replace_file_bytes(&path, b"\xffnew", FileMode::Exact(0o640), durability).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"\xffnew");
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+            assert_eq!(entries(&dir), 1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_destination_symlink_is_replaced_not_followed() {
+        let dir = dir("symlink");
+        let victim = dir.join("victim");
+        let link = dir.join("link");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        replace_file_bytes(&link, b"new", FileMode::Create(0o600), Durability::None).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&link).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_fill_keeps_the_old_file_and_removes_the_temp() {
+        let dir = dir("fail");
+        let path = dir.join("state");
+        fs::write(&path, b"old").unwrap();
+        let result = replace_file(&path, FileMode::Create(0o600), Durability::File, |file| {
+            file.write_all(b"half")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(entries(&dir), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

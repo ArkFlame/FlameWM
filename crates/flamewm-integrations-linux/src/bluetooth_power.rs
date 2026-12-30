@@ -6,15 +6,13 @@
 //! forces the radio on: the system default stands.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use flamewm_api::paths::XdgDirs;
+use flamewm_api::safe_config::{Durability, FileMode, replace_file_bytes};
 
 const FILE_NAME: &str = "bluetooth-power";
-static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerIntent {
     On,
@@ -61,25 +59,19 @@ pub fn load(path: &Path) -> Option<PowerIntent> {
         .and_then(|text| PowerIntent::parse(&text))
 }
 
-/// Writes through a sibling temp file, syncs it to disk, then renames it into place, so a crash
-/// mid-write never leaves a truncated file that `load` would read back as unset. Each save gets its
-/// own `<pid>.<n>.tmp` name (the same scheme as `removable_mounts`), so concurrent writers cannot
-/// truncate each other's temp file. A failed write or rename removes its temp file.
+/// Writes atomically and synced, so a crash mid-write never leaves a truncated file that `load`
+/// would read back as unset.
 pub fn save(path: &Path, intent: PowerIntent) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("{}.{sequence}.tmp", std::process::id()));
-    let written = fs::File::create(&temp).and_then(|mut file| {
-        file.write_all(format!("{}\n", intent.as_str()).as_bytes())?;
-        file.sync_all()
-    });
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    let text = format!("{}\n", intent.as_str());
+    replace_file_bytes(
+        path,
+        text.as_bytes(),
+        FileMode::Create(0o666),
+        Durability::File,
+    )
 }
 
 /// Startup decision, settled by the first adapter observation. Returns `true` at most once, and
@@ -109,6 +101,9 @@ impl StartupPowerRestore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn persisted_off_and_powered_requests_power_off_exactly_once() {

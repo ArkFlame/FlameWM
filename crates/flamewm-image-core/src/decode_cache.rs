@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +31,6 @@ pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 /// A temp file older than this is an orphan from a crashed writer, never an active write.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Decodes `path` to natural-size straight RGBA8, reusing a cached raster when its key matches.
 pub fn decode_file_cached(path: &Path) -> Result<RgbaImage, String> {
@@ -423,27 +421,15 @@ fn write_entry(entry: &Path, image: &RgbaImage) {
     header[..8].copy_from_slice(&MAGIC[..]);
     header[8..12].copy_from_slice(&image.width.to_le_bytes());
     header[12..16].copy_from_slice(&image.height.to_le_bytes());
-    let temp = entry.with_extension(format!(
-        "rgba.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let Ok(mut file) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-    else {
-        return;
-    };
-    let written = file
-        .write_all(&header)
-        .and_then(|()| file.write_all(&image.pixels))
-        // Data durable before the rename publishes it: after a power loss the entry is whole or
-        // absent, never a valid-length zero raster served as a cache hit.
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if written.is_err() || fs::rename(&temp, entry).is_err() {
-        let _ = fs::remove_file(&temp);
+    // Data durable before the rename publishes it: after a power loss the entry is whole or
+    // absent, never a valid-length zero raster served as a cache hit.
+    let mode = flamewm_api::safe_config::FileMode::Create(0o666);
+    let durability = flamewm_api::safe_config::Durability::File;
+    let written = flamewm_api::safe_config::replace_file(entry, mode, durability, |file| {
+        file.write_all(&header)?;
+        file.write_all(&image.pixels)
+    });
+    if written.is_err() {
         return;
     }
     prune(dir, entry, MAX_CACHE_BYTES);
