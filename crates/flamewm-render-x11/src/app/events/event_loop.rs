@@ -876,12 +876,10 @@ impl X11App {
                 LEAVE_NOTIFY => {
                     // SAFETY: The discriminator identifies XCrossingEvent in this match arm.
                     let crossing = unsafe { event.xcrossing };
-                    // Grab crossings are not pointer movement over an item: the pointer can rest
-                    // exactly where it was when a grab activates (menu popup, file drag), and the
-                    // paired EnterNotify(NotifyUngrab) is ignored by the ENTER_NOTIFY arm above.
-                    // Treating the grab leave as a real one would clear hover, cursor and the last
-                    // pointer position with nothing to restore them until the next motion.
-                    if crossing_tracks_hover(crossing.mode) {
+                    // A grab activating (menu popup, file drag) can leave the pointer resting where it
+                    // was, and the paired EnterNotify(NotifyUngrab) is ignored above, so that leave is
+                    // skipped. A NotifyUngrab leave is real: the pointer is elsewhere when the grab ends.
+                    if crossing_tracks_leave(crossing.mode) {
                         // A queued hover enter must reach its owner before the leave, or it would
                         // fire after the pointer left and leave a stuck highlight. Deliver it
                         // while the last inside position is still known, not at (0, 0).
@@ -1387,11 +1385,17 @@ impl X11App {
     }
 }
 
-/// Whether an EnterNotify/LeaveNotify `mode` should drive hover. Grab and ungrab crossings
-/// come from an implicit pointer grab (a press in progress), not from the pointer moving over
-/// an item, so they must not re-target hover.
+/// Whether an EnterNotify `mode` should drive hover. Grab and ungrab crossings come from a
+/// pointer grab starting or ending, not from the pointer moving over an item.
 pub(crate) fn crossing_tracks_hover(mode: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_UNGRAB
+}
+
+/// Whether a LeaveNotify `mode` ends hover. `NotifyUngrab` must: after a drag from this window is
+/// released over another one, it is the last event saying the pointer is gone; dropping it leaves
+/// `pointer_pos` at the release point, and every later paint re-highlights the item under it.
+pub(crate) fn crossing_tracks_leave(mode: c_int) -> bool {
+    mode != NOTIFY_GRAB
 }
 
 /// Whether a pointer motion owes the renderer an input repaint. Only a move of the hovered node
@@ -1481,6 +1485,9 @@ mod crossing_hover_tests {
         assert!(crossing_tracks_hover(3)); // NotifyWhileGrabbed: pointer is still over the window
         assert!(!crossing_tracks_hover(NOTIFY_GRAB));
         assert!(!crossing_tracks_hover(NOTIFY_UNGRAB));
+        assert!(crossing_tracks_leave(0));
+        assert!(crossing_tracks_leave(NOTIFY_UNGRAB));
+        assert!(!crossing_tracks_leave(NOTIFY_GRAB));
     }
 
     #[test]
