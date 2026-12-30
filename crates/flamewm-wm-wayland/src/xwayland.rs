@@ -862,22 +862,22 @@ impl Props {
             .collect()
     }
 
-    /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD). With the
-    /// property source live the verdict is cached until its `PropertyNotify` drains; otherwise every
-    /// call reads, as before.
-    pub fn gtk_frame_extents_nonzero(&self, window: X11Window) -> bool {
+    /// `_GTK_FRAME_EXTENTS` property is present: a GTK client draws its own frame (CSD), including
+    /// while maximized when GTK zeros the extents. With the property source live the verdict is
+    /// cached until its `PropertyNotify` drains; otherwise every call reads, as before.
+    pub fn gtk_frame_extents_present(&self, window: X11Window) -> bool {
         let live = self.event_driven.get();
         if live && let Some(cached) = self.gtk_extents.borrow().get(&window).copied() {
             return cached;
         }
         PROPERTY_READS.hit();
-        let nonzero = self
+        let present = self
             .property_reply(window, self.gtk_frame_extents, AtomEnum::CARDINAL, 64)
-            .is_some_and(|reply| reply_u32_iter(Some(&reply)).take(4).any(|edge| edge != 0));
+            .is_some_and(|reply| reply_u32_iter(Some(&reply)).take(4).count() == 4);
         if live {
-            self.gtk_extents.borrow_mut().insert(window, nonzero);
+            self.gtk_extents.borrow_mut().insert(window, present);
         }
-        nonzero
+        present
     }
 
     /// Dock kind from a window's `_NET_WM_WINDOW_TYPE` values.
@@ -925,7 +925,7 @@ impl Props {
         // `state` and `gtk` are only tested, so they are scanned in the reply instead of being
         // collected into a `Vec` first.
         let fullscreen = reply_u32_iter(state.as_ref()).any(|value| value == self.fullscreen);
-        let gtk_nonzero = reply_u32_iter(gtk.as_ref()).take(4).any(|edge| edge != 0);
+        let gtk_present = reply_u32_iter(gtk.as_ref()).take(4).count() == 4;
         let material = parse_window_material(&reply_u32s(material.as_ref()));
         let types = reply_u32s(types.as_ref());
         let kind = self.kind_of_types(&types);
@@ -936,7 +936,7 @@ impl Props {
             kind,
             fullscreen,
             menu_like,
-            gtk_frame_extents_nonzero: gtk_nonzero,
+            gtk_frame_extents_present: gtk_present,
             material,
             title: title_from_values(&raw_titles),
         }
@@ -1031,7 +1031,7 @@ pub struct MapProperties {
     pub fullscreen: bool,
     /// The window type is menu-like; never a fullscreen candidate.
     pub menu_like: bool,
-    pub gtk_frame_extents_nonzero: bool,
+    pub gtk_frame_extents_present: bool,
     pub material: (u8, u8),
     pub title: Option<String>,
 }
@@ -2738,7 +2738,7 @@ impl State {
             window.is_decorated(),
             properties
                 .as_ref()
-                .is_some_and(|properties| properties.gtk_frame_extents_nonzero),
+                .is_some_and(|properties| properties.gtk_frame_extents_present),
         );
         self.model.set_client_side(id, client_side);
         let watch_result = self
@@ -3508,14 +3508,14 @@ delegate_xwayland_shell!(State);
 
 impl State {
     /// Whether an X11 window draws its own frame. Motif `decorations == 0` comes from smithay's
-    /// `is_decorated()` (true means the client owns the frame); a non-zero `_GTK_FRAME_EXTENTS` is
+    /// `is_decorated()` (true means the client owns the frame); `_GTK_FRAME_EXTENTS` presence is
     /// read through the properties connection. Same rule as `flamewm-wm-x11` `decoration_policy`.
     fn x11_frame_is_client_side(&self, window: &X11Surface) -> bool {
-        let gtk_nonzero = self
+        let gtk_present = self
             .props
             .as_ref()
-            .is_some_and(|props| props.gtk_frame_extents_nonzero(window.window_id()));
-        crate::model::x11_client_side(window.is_decorated(), gtk_nonzero)
+            .is_some_and(|props| props.gtk_frame_extents_present(window.window_id()));
+        crate::model::x11_client_side(window.is_decorated(), gtk_present)
     }
 
     /// Re-reads the X11 decoration hints for a mapped window and re-applies geometry on a change.

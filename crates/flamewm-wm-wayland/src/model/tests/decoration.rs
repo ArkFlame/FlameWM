@@ -101,7 +101,7 @@ fn toplevel_without_decoration_object_gets_no_band() {
     assert_eq!(window.frame(), window.rect);
 }
 
-/// X11 client-side table: Motif `decorations == 0` or non-zero GTK extents are client-owned.
+/// X11 client-side table: Motif `decorations == 0` or GTK extents presence is client-owned.
 #[test]
 fn x11_client_side_table() {
     use crate::model::x11_client_side;
@@ -112,7 +112,7 @@ fn x11_client_side_table() {
             false,
             true,
             true,
-            "gtk extents nonzero: client frame (Firefox CSD)",
+            "gtk extents present, including zeroes when maximized: client frame (Firefox CSD)",
         ),
         (true, true, true, "both: client frame"),
     ];

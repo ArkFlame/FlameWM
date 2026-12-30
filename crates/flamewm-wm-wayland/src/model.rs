@@ -342,11 +342,11 @@ pub(crate) const fn xdg_client_side(decoration_object_bound: bool) -> bool {
 /// Client-side decision for an X11 (`XWayland`) window from its Motif and GTK hints.
 ///
 /// Mirrors `flamewm-wm-x11` `decoration_policy` and `KWin` `X11Window::isClientSideDecorated`:
-/// `_MOTIF_WM_HINTS` with `decorations == 0`, or non-zero `_GTK_FRAME_EXTENTS`, means the client
-/// owns the frame.
+/// `_MOTIF_WM_HINTS` with `decorations == 0`, or the presence of `_GTK_FRAME_EXTENTS`, means the
+/// client owns the frame. GTK keeps the property while zeroing its extents when maximized.
 #[must_use]
-pub(crate) const fn x11_client_side(motif_no_frame: bool, gtk_frame_extents_nonzero: bool) -> bool {
-    motif_no_frame || gtk_frame_extents_nonzero
+pub(crate) const fn x11_client_side(motif_no_frame: bool, gtk_frame_extents_present: bool) -> bool {
+    motif_no_frame || gtk_frame_extents_present
 }
 
 /// Stacking order is `windows` bottom to top; `current` is the visible workspace.
