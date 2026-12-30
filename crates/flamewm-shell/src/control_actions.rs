@@ -117,12 +117,8 @@ fn notify_workspace_removal_failure(message: &str) {
 }
 
 fn notify_user_failure(summary: &str, message: &str) {
-    let mut command = std::process::Command::new("notify-send");
+    let mut command = flamewm_api::notify_send::command("FlameWM", None, &["--", summary, message]);
     command
-        .arg("--app-name=FlameWM")
-        .arg("--")
-        .arg(summary)
-        .arg(message)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

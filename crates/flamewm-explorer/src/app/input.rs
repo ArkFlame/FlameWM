@@ -2389,14 +2389,15 @@ impl ExplorerApp {
                     } else {
                         "File operation completed"
                     };
-                    let mut command = Command::new("notify-send");
-                    command
-                        .arg("--app-name=FlameWM Explorer")
-                        .arg(title)
-                        .arg(format!(
-                            "{} succeeded, {} failed",
-                            report.completed, report.failed
-                        ));
+                    let counts = format!(
+                        "{} succeeded, {} failed",
+                        report.completed, report.failed
+                    );
+                    let mut command = flamewm_api::notify_send::command(
+                        "FlameWM Explorer",
+                        None,
+                        &[title, &counts],
+                    );
                     let _ = flamewm_applications::spawn_reaped(&mut command);
                 }
             }
@@ -2489,10 +2490,11 @@ impl ExplorerApp {
         self.model.status.clone_from(&message);
         self.progress = None;
         if good {
-            let mut command = Command::new("notify-send");
-            command
-                .arg("--app-name=FlameWM Explorer")
-                .arg("File operation completed");
+            let mut command = flamewm_api::notify_send::command(
+                "FlameWM Explorer",
+                None,
+                &["File operation completed"],
+            );
             if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
                 eprintln!("flamewm-explorer: notification unavailable: {e}");
             }

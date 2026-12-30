@@ -63,6 +63,15 @@ impl NotifyRequest<'_> {
     }
 }
 
+/// Escapes the three characters a notification daemon reads as markup in a body. `&` goes first so
+/// the entities added for `<` and `>` are not escaped a second time.
+#[must_use]
+pub fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

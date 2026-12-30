@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_dbus_reactor::{
     BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageType, NotifyRequest,
+    escape_markup,
 };
 
 use crate::progress::Snapshot;
@@ -248,14 +249,6 @@ fn body_text(snapshot: &Snapshot) -> String {
         body.push_str(&escape_markup(&bytes));
     }
     body
-}
-
-/// Escapes the characters a notification daemon reads as markup. `&` goes first so the entities
-/// added for `<` and `>` are not escaped a second time.
-fn escape_markup(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// `Notify` with the Cancel action and the percent in the `value` hint. `replaces` is 0 for a new
