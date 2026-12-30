@@ -1,11 +1,15 @@
 //! Filesystem and navigation model for the native `FlameWM` explorer.
 //! Filesystem work must be performed by the worker; the UI thread only projects snapshots.
 #![cfg_attr(rustfmt, rustfmt::skip)]
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -248,10 +252,55 @@ pub fn fill_entry_facts_cancellable(entries: &mut [Entry], visible: impl FnMut()
     })
 }
 
+/// Pending rows from which the eager fill stats on several threads.
+const PARALLEL_FILL_MIN: usize = 4096;
+
+/// Threads for a large stat walk, the calling thread included.
+pub(crate) fn scan_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
 /// [`fill_entry_facts_cancellable`] for callers that keep the filled rows in `entries` and need no
 /// copies: the eager listing fill and `list_directory` discarded every cloned row before this split.
+/// A large fill runs on scoped threads; no row order is observable there, so `visible` is not read.
 pub fn fill_entry_facts_in_place(entries: &mut [Entry], visible: impl FnMut() -> Range<usize>, cancelled: impl FnMut() -> bool) -> bool {
+    let threads = scan_threads();
+    if threads > 1 && entries.len() >= PARALLEL_FILL_MIN && entries.iter().filter(|e| e.facts_pending).count() >= PARALLEL_FILL_MIN {
+        return fill_parallel(entries, threads, cancelled);
+    }
     fill_pending_batches(entries, visible, cancelled, |_, _| true)
+}
+
+/// Threads take small chunks from a shared queue. `cancelled` runs on the calling thread before each
+/// of its rows and stops the others, which are all joined before this returns.
+fn fill_parallel(entries: &mut [Entry], threads: usize, mut cancelled: impl FnMut() -> bool) -> bool {
+    let my_uid = access::current_ids().0;
+    let stop = AtomicBool::new(false);
+    let queue = Mutex::new(entries.chunks_mut(64));
+    let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // A failed spawn only means fewer helpers: the calling thread drains the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                while let Some(chunk) = next() {
+                    for entry in chunk.iter_mut().filter(|e| e.facts_pending) {
+                        if stop.load(Ordering::Relaxed) { return; }
+                        fill_entry_facts(entry, my_uid);
+                    }
+                }
+            });
+        }
+        while let Some(chunk) = next() {
+            for entry in chunk.iter_mut().filter(|e| e.facts_pending) {
+                if cancelled() {
+                    stop.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                fill_entry_facts(entry, my_uid);
+            }
+        }
+        true
+    })
 }
 
 /// Shared visible-first loop. `batch` sees the rows just filled (by index) and returns false to stop.
@@ -317,10 +366,45 @@ fn entry_matches(entry: &Entry, query: &str) -> bool {
 #[derive(Clone, Debug)]
 struct FilterIndex { epoch: u64, query: String, scanned: usize, rows: Vec<usize> }
 
+/// Byte key of a path, equal exactly when the paths compare equal. Hashing bytes is far cheaper than
+/// `Path`'s per-component hash; only a path spelled with redundant separators or `.` is rebuilt.
+fn path_key(path: &Path) -> Cow<'_, [u8]> {
+    let bytes = path.as_os_str().as_bytes();
+    let redundant = bytes.ends_with(b"/")
+        || bytes.ends_with(b"/.")
+        || bytes.windows(2).any(|pair| pair == b"//")
+        || bytes.windows(3).any(|three| three == b"/./");
+    if redundant {
+        Cow::Owned(path.components().collect::<PathBuf>().into_os_string().into_vec())
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
+
+/// Sorted like `paths.sort()`. Children of one folder (the usual selection) share their parent
+/// bytes, so only the file names need comparing; anything else takes the component-wise order.
+fn sort_paths(paths: &mut [PathBuf]) {
+    let Some(first) = paths.first() else { return };
+    let bytes = first.as_os_str().as_bytes();
+    let cut = bytes.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+    let parent = bytes[..cut].to_vec();
+    let siblings = paths.iter().all(|path| {
+        path.as_os_str()
+            .as_bytes()
+            .strip_prefix(parent.as_slice())
+            .is_some_and(|name| !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/'))
+    });
+    if siblings {
+        paths.sort_unstable_by(|a, b| a.as_os_str().as_bytes()[cut..].cmp(&b.as_os_str().as_bytes()[cut..]));
+    } else {
+        paths.sort_unstable();
+    }
+}
+
 /// Row index of each path for one structure epoch. `scanned` is the entries prefix already mapped,
 /// so appends only insert the new rows. Built on first lookup after a non-append mutation.
 #[derive(Clone, Debug)]
-struct PathIndex { epoch: u64, scanned: usize, rows: HashMap<PathBuf, usize> }
+struct PathIndex { epoch: u64, scanned: usize, rows: HashMap<Vec<u8>, usize> }
 
 /// Filtered listing in list order. With a query it walks the cached match rows, so no entry is
 /// re-tested; without one every entry is a row.
@@ -497,12 +581,14 @@ impl Tab {
     pub fn apply_refresh(&mut self, items: Vec<Entry>, sort: view::ColumnSort) -> bool {
         // `self.sorted` is only a conservative flag (set_entries/extend_entries clear it even when the
         // rows are already ordered), so a cleared flag still checks the actual order before replacing.
-        let changed=if (!self.sorted && !view::is_sorted_by(&self.entries,sort))
+        let equal=items==self.entries;
+        let changed=if (!equal && !self.sorted && !view::is_sorted_by(&self.entries,sort))
             || !view::is_sorted_by(&items,sort) {
             self.set_entries(items);
             true
         } else {
-            let changed=merge_refresh(&mut self.entries,items,sort);
+            // Identical rows need no merge: it would keep every one of them.
+            let changed=!equal && merge_refresh(&mut self.entries,items,sort);
             if changed { self.revision+=1; self.structure_epoch+=1; }
             changed
         };
@@ -716,7 +802,7 @@ impl Tab {
         // Never depend on HashSet iteration order for transfer job ordering.
         let mut paths=self.selected_paths.iter().cloned().collect::<Vec<_>>();
         // The set holds no duplicates, so an unstable sort gives the same order with no merge buffer.
-        paths.sort_unstable();paths
+        sort_paths(&mut paths);paths
     }
     pub fn clear_selection(&mut self) { self.selected_paths.clear();self.selected=None;self.anchor=None; }
     /// Select the window rows `from_row..=to_row` (slots relative to the scroll offset).
@@ -922,16 +1008,16 @@ impl Tab {
         if !reusable {
             let mut rows=HashMap::with_capacity(self.entries.len());
             for (row,entry) in self.entries.iter().enumerate() {
-                rows.entry(entry.path.clone()).or_insert(row);
+                rows.entry(path_key(&entry.path).into_owned()).or_insert(row);
             }
             *slot=Some(PathIndex{epoch:self.structure_epoch,scanned:self.entries.len(),rows});
         } else if let Some(index)=slot.as_mut() {
             for (row,entry) in self.entries.iter().enumerate().skip(index.scanned) {
-                index.rows.entry(entry.path.clone()).or_insert(row);
+                index.rows.entry(path_key(&entry.path).into_owned()).or_insert(row);
             }
             index.scanned=self.entries.len();
         }
-        slot.as_ref().and_then(|index|index.rows.get(path).copied())
+        slot.as_ref().and_then(|index|index.rows.get(&*path_key(path)).copied())
     }
     pub fn filtered_count(&self) -> usize {
         if let Some(rows)=&self.search_rows { return rows.len(); }
@@ -1983,5 +2069,44 @@ mod history_bound_tests {
         tab.partial = true;
         tab.visit(PathBuf::from("/next"));
         assert!(!tab.partial);
+    }
+}
+
+#[cfg(test)]
+mod path_order_tests {
+    use super::*;
+
+    #[test]
+    fn sort_paths_equals_path_sort() {
+        let lists: [&[&str]; 4] = [
+            &["/d/b", "/d/a.txt", "/d/a", "/d/-x", "/d/..a", "/d/A"],
+            &["/d/a.txt", "/d/a/b", "/d/a-", "/e", "/d"],
+            &["/d/x", "/d/..", "/d/-"],
+            &["b", ".", "a"],
+        ];
+        for list in lists {
+            let mut actual: Vec<PathBuf> = list.iter().map(PathBuf::from).collect();
+            let mut expected = actual.clone();
+            expected.sort();
+            sort_paths(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn path_key_equality_matches_path_equality() {
+        let paths = [
+            "/", "//", "/a/b", "/a//b", "/a/./b", "/a/b/", "/a/b/.", "/a/b/..", "a/b", "./a/b",
+            ".//a/b", "a", "./a", "", ".",
+        ];
+        for a in paths {
+            for b in paths {
+                assert_eq!(
+                    path_key(Path::new(a)) == path_key(Path::new(b)),
+                    Path::new(a) == Path::new(b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 }

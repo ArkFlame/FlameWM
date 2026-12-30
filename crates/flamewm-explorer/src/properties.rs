@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use crate::scan_gate::ScanGate;
@@ -143,39 +144,87 @@ pub fn read(path: &Path) -> io::Result<Properties> {
     })
 }
 
+/// Entries walked on the calling thread before helpers are worth their spawn cost.
+const SERIAL_SIZE_ENTRIES: usize = 1024;
+
 /// Total bytes under `path` without following symlinks. Unreadable children are skipped.
-/// Parks between entries while the gate is paused (window covered); `total` is kept across the
-/// park, so a resumed walk finishes with the same sum. Directory iterators stay open on a stack,
+/// Parks between entries while the gate is paused (window covered); the sum is kept across the
+/// park, so a resumed walk finishes with the same result. Directory iterators stay open on a stack,
 /// so a huge directory is walked lazily instead of materialising every child path first.
+/// A large tree is finished by scoped threads sharing that stack; all are joined before returning.
 /// Returns `ErrorKind::Interrupted` when the gate is cancelled.
 pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
     // A closed dialog cancels the gate: never start reading directories in that case.
     if gate.park() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        return Err(cancelled());
     }
-    let mut total = 0u64;
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(total);
+        return Ok(0);
     };
-    total = total.saturating_add(meta.len());
+    let total = meta.len();
     if !meta.is_dir() {
         return Ok(total);
     }
     let Ok(children) = fs::read_dir(path) else {
         return Ok(total);
     };
-    let mut stack = vec![children];
-    while let Some(iter) = stack.last_mut() {
-        // `iter` borrows `stack` only for this `next()`, so a sub-directory iterator can be pushed
-        // below while the parent stays open.
-        let next = iter.next();
+    let open = Mutex::new(vec![children]);
+    let serial = walk_sizes(&open, gate, SERIAL_SIZE_ENTRIES).ok_or_else(cancelled)?;
+    let total = total.saturating_add(serial);
+    if open
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+    {
+        return Ok(total);
+    }
+    std::thread::scope(|scope| {
+        // A failed spawn only means fewer helpers: the calling thread walks what is left.
+        let helpers: Vec<_> = (1..crate::scan_threads())
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || walk_sizes(&open, gate, usize::MAX))
+                    .ok()
+            })
+            .collect();
+        let mut total = walk_sizes(&open, gate, usize::MAX).map(|own| total.saturating_add(own));
+        for helper in helpers {
+            let part = helper.join().ok().flatten();
+            total = total.zip(part).map(|(sum, part)| sum.saturating_add(part));
+        }
+        total.ok_or_else(cancelled)
+    })
+}
+
+/// Sums up to `limit` entries taken from the shared stack of open directories. `None` means the
+/// gate was cancelled. The lock covers only the directory read, never a stat or a parked wait.
+fn walk_sizes(open: &Mutex<Vec<fs::ReadDir>>, gate: &ScanGate, limit: usize) -> Option<u64> {
+    let lock = || open.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut total = 0u64;
+    let mut seen = 0;
+    while seen < limit {
+        let next = {
+            let mut stack = lock();
+            loop {
+                let Some(iter) = stack.last_mut() else {
+                    break None;
+                };
+                match iter.next() {
+                    Some(child) => break Some(child),
+                    None => {
+                        stack.pop();
+                    }
+                }
+            }
+        };
         let Some(child) = next else {
-            stack.pop();
-            continue;
+            break;
         };
         if gate.park() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return None;
         }
+        seen += 1;
         let Ok(child) = child else {
             continue;
         };
@@ -191,9 +240,9 @@ pub fn recursive_size(path: &Path, gate: &ScanGate) -> io::Result<u64> {
         let Ok(grandchildren) = fs::read_dir(child.path()) else {
             continue;
         };
-        stack.push(grandchildren);
+        lock().push(grandchildren);
     }
-    Ok(total)
+    Some(total)
 }
 
 /// `rwxr-xr-x` style string for the nine permission bits.

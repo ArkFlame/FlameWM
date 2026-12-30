@@ -48,9 +48,90 @@ impl ColumnSort {
     }
 }
 
+/// Below this many rows the plain comparison sort is kept: nothing to win by building keys.
+const KEYED_SORT_MIN: usize = 128;
+
 /// Folders always group first; the chosen column orders the rest; name breaks ties.
+///
+/// Name and Type compare a key derived once per row instead of re-parsing both names (or both
+/// extensions) on every comparison. The resulting order is exactly that of [`column_order`].
 pub fn sort_entries(entries: &mut [Entry], sort: ColumnSort) {
-    entries.sort_by(|a, b| column_order(a, b, sort));
+    if entries.len() >= KEYED_SORT_MIN && matches!(sort.column, Column::Name | Column::Type) {
+        // An already ordered listing needs no keys.
+        if is_sorted_by(entries, sort) {
+            return;
+        }
+        let order = if sort.column == Column::Name {
+            keyed_order(entries, sort.descending, |e| natural_key(&e.name))
+        } else {
+            keyed_order(entries, sort.descending, type_order)
+        };
+        permute(entries, &order);
+    } else {
+        entries.sort_by(|a, b| column_order(a, b, sort));
+    }
+}
+
+/// Source row of each sorted position. The row index is the last tie-break, as in a stable sort.
+fn keyed_order<'a, K: Ord>(
+    entries: &'a [Entry],
+    descending: bool,
+    key: impl Fn(&'a Entry) -> K,
+) -> Vec<usize> {
+    let keys: Vec<K> = entries.iter().map(key).collect();
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (x, y) = (&entries[a], &entries[b]);
+        y.directory.cmp(&x.directory).then_with(|| {
+            let by_key = keys[a].cmp(&keys[b]);
+            if descending { by_key.reverse() } else { by_key }
+                .then_with(|| x.name.cmp(&y.name))
+                .then(a.cmp(&b))
+        })
+    });
+    order
+}
+
+/// Moves `entries[order[i]]` to position `i` with swaps only.
+fn permute(entries: &mut [Entry], order: &[usize]) {
+    for at in 0..order.len() {
+        let mut from = order[at];
+        // A source below `at` was already swapped away; follow it to where it went.
+        while from < at {
+            from = order[from];
+        }
+        entries.swap(at, from);
+    }
+}
+
+/// Bytes whose plain order equals [`natural_name_order`]: characters are case folded, and a digit
+/// run becomes `0`, its length without leading zeros, then those digits.
+fn natural_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 8);
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        if first.is_ascii_digit() {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let digits = rest[..end].trim_start_matches('0');
+            key.push(b'0');
+            key.extend_from_slice(&(digits.len() as u64).to_be_bytes());
+            key.extend_from_slice(digits.as_bytes());
+            rest = &rest[end..];
+        } else {
+            if first.is_ascii() {
+                key.push(rest.as_bytes()[0].to_ascii_lowercase());
+            } else {
+                for folded in first.to_lowercase() {
+                    let folded = folded.to_ascii_lowercase();
+                    key.extend_from_slice(folded.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    key
 }
 
 /// True when `sort_entries` would not move any row. The UI thread uses it to skip a full re-sort
@@ -788,5 +869,66 @@ mod tests {
             date_label(at(Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()), now),
             "2026-10-01"
         );
+    }
+}
+
+#[cfg(test)]
+mod keyed_sort_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// The keyed sort must order rows exactly as a stable sort by `column_order`.
+    #[test]
+    fn keyed_sort_equals_comparison_sort() {
+        let stems = [
+            "a",
+            "A",
+            "a1",
+            "a01",
+            "a001b",
+            "a2",
+            "a10",
+            "a-",
+            "a.",
+            "a:",
+            "ä",
+            "Ä2",
+            "\u{212a}1",
+            "k1",
+            "İ",
+            "i",
+            "0",
+            "00",
+            "9z",
+            "",
+            ".h",
+            "7",
+        ];
+        let endings = ["", ".", ".7z", ".PNG", ".png", ".zip", ".Éx"];
+        let mut rows = Vec::new();
+        for (at, stem) in stems.iter().enumerate() {
+            for (end, ending) in endings.iter().enumerate() {
+                let name = format!("{stem}{ending}");
+                let mixed = (at * 31 + end * 17) % 11;
+                rows.push(Entry::new(
+                    PathBuf::from("/d").join(&name),
+                    name,
+                    mixed == 0,
+                    mixed == 1,
+                    mixed as u64,
+                    None,
+                ));
+            }
+        }
+        for column in [Column::Name, Column::Type] {
+            for descending in [false, true] {
+                let sort = ColumnSort { column, descending };
+                let mut expected = rows.clone();
+                expected.sort_by(|a, b| column_order(a, b, sort));
+                let mut actual = rows.clone();
+                sort_entries(&mut actual, sort);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
