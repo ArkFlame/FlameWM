@@ -428,6 +428,7 @@ impl<C: Connection> Wm<'_, C> {
                 && let Some(client) = self.active
             {
                 self.move_to_workspace(client, index)?;
+                self.switch_workspace_focusing(index, Some(client))?;
             }
             return Ok(true);
         }
