@@ -1838,7 +1838,7 @@ fn bench_path_index_build() {
     for n in SCALES {
         let entries = listing(n);
         let entries = &entries;
-        let mut probes = variants![
+        let mut probes = vec![
             entries[0].clone(),
             entries[n / 2].clone(),
             entries[n - 1].clone(),
