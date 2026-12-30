@@ -19,3 +19,6 @@
 pub mod frame;
 pub mod param;
 pub mod pod;
+
+#[cfg(test)]
+mod bench_frame;

@@ -17,16 +17,22 @@ pub struct SseParser {
 
 impl SseParser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<String>) {
-        for &b in bytes {
-            if b == b'\n' {
-                let line = std::mem::take(&mut self.line);
+        // Copy each run between newlines whole and keep the line buffer's capacity across lines.
+        for piece in bytes.split_inclusive(|&b| b == b'\n') {
+            let (run, ends) = match piece.split_last() {
+                Some((b'\n', run)) => (run, true),
+                _ => (piece, false),
+            };
+            let room = MAX_SSE_LINE - self.line.len();
+            self.line.extend_from_slice(&run[..run.len().min(room)]);
+            self.line_overflow |= run.len() > room;
+            if ends {
+                let mut line = std::mem::take(&mut self.line);
                 if !std::mem::take(&mut self.line_overflow) {
                     self.line_done(&String::from_utf8_lossy(&line), out);
                 }
-            } else if self.line.len() < MAX_SSE_LINE {
-                self.line.push(b);
-            } else {
-                self.line_overflow = true;
+                line.clear();
+                self.line = line;
             }
         }
     }
@@ -83,6 +89,9 @@ impl SseParser {
         }
     }
 }
+
+#[cfg(test)]
+mod bench_sse;
 
 #[cfg(test)]
 mod tests {
