@@ -149,9 +149,10 @@ use smithay::reexports::drm::control::{
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{DeviceFd, Physical, Point, Size, Transform};
 use smithay::wayland::compositor::{
-    BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes, with_states,
+    RectangleKind, RegionAttributes, SurfaceAttributes, with_states,
 };
 
 use crate::Stage;
@@ -662,21 +663,22 @@ fn surface_opaque(state: &State, id: crate::model::WindowId) -> bool {
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
     };
+    // The committed buffer lives in the renderer state: `on_commit_buffer_handler` takes it out of
+    // `SurfaceAttributes`, so reading it there at paint time always found none.
     // Read before `with_states`: both lock the surface's data, so they must not nest.
-    let surface_size =
-        with_renderer_surface_state(&surface, |renderer| renderer.surface_size()).flatten();
-    let (buffer_alpha, covers) = with_states(&surface, |states| {
+    let (surface_size, buffer_alpha) = with_renderer_surface_state(&surface, |renderer| {
+        let alpha = renderer
+            .buffer()
+            .and_then(|buffer| buffer_has_alpha(buffer));
+        (renderer.surface_size(), alpha)
+    })
+    .unwrap_or((None, None));
+    let covers = with_states(&surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        let current = guard.current();
-        let buffer_alpha = match &current.buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => buffer_has_alpha(buffer),
-            _ => None,
-        };
-        let covers = match (current.opaque_region.as_ref(), surface_size) {
+        match (guard.current().opaque_region.as_ref(), surface_size) {
             (Some(region), Some(size)) => region_covers(region, size.w, size.h),
             _ => false,
-        };
-        (buffer_alpha, covers)
+        }
     });
     state.model.get(id).is_some_and(|window| {
         opaque_candidate(buffer_alpha, covers, window.material.0, window.material.1)
@@ -1102,15 +1104,13 @@ fn scanout_key(
 ) -> Option<failed_scanout::ScanoutKey> {
     let top = top?;
     let surface = state.window_wl_surface(top.id)?;
-    let buffer = with_states(&surface, |states| {
-        let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        match &guard.current().buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => Some(u64::from(
-                smithay::reexports::wayland_server::Resource::id(buffer).protocol_id(),
-            )),
-            _ => None,
-        }
-    })?;
+    let buffer = with_renderer_surface_state(&surface, |renderer| {
+        let buffer: &WlBuffer = renderer.buffer()?;
+        Some(u64::from(
+            smithay::reexports::wayland_server::Resource::id(buffer).protocol_id(),
+        ))
+    })
+    .flatten()?;
     Some(failed_scanout::ScanoutKey {
         surface: u64::from(
             smithay::reexports::wayland_server::Resource::id(&surface).protocol_id(),
