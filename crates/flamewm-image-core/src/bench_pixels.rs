@@ -2,7 +2,9 @@
 
 use std::hint::black_box;
 
-use crate::blur::{BlurScratch, Rect, frosted_backdrop_with, gaussian_blur_rgba_with};
+use crate::blur::{
+    BlurScratch, Rect, frosted_backdrop_append, frosted_backdrop_with, gaussian_blur_rgba_with,
+};
 use crate::scale::{ScaleFilter, scale_rgba};
 use crate::wallpaper::{WallpaperFit, compose_region};
 use crate::{RgbaImage, rgba8_fully_opaque, unpremultiply_swapped_in_place};
@@ -352,6 +354,32 @@ fn bench_blur() {
                 24.0,
                 Some([0, 0, 0, 96]),
             ));
+        });
+        // The compositor's desktop tile: opaque source, full-resolution radius.
+        let mut opaque = source.clone();
+        for pixel in opaque.pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = u8::MAX;
+        }
+        let tile = Rect {
+            x: 16,
+            y: 16,
+            width: 64,
+            height: 64,
+        };
+        let mut out = Vec::new();
+        harness::bench("backdrop_tile", "float", scale, || {
+            black_box(frosted_backdrop_with(
+                &mut scratch,
+                black_box(&opaque),
+                tile,
+                4.8,
+                None,
+            ));
+        });
+        harness::bench("backdrop_tile", "integer_opaque", scale, || {
+            out.clear();
+            frosted_backdrop_append(&mut scratch, black_box(&opaque), tile, 4.8, &mut out);
+            black_box(&out);
         });
     }
 }

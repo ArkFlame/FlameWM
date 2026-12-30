@@ -82,7 +82,7 @@ use crate::model::{Button, Hit, Managed, Mode, Rect, TITLEBAR_HEIGHT, WindowId};
 use crate::session_lock::Screen;
 use crate::state::State;
 use crate::state::transition;
-use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_with};
+use flamewm_image_core::blur::{BlurScratch, frosted_backdrop_append};
 use flamewm_image_core::{Rect as ImageRect, RgbaImage};
 use flamewm_render_core::outline;
 use flamewm_skin::recipes::decoration::DecorationStyle;

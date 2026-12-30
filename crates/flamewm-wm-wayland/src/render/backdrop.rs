@@ -1703,7 +1703,7 @@ fn blur_tiles(
     radius: f32,
     tiles: &[TileRect],
 ) -> Result<(Vec<u8>, BlurHistory), Box<dyn Error>> {
-    // The padding `frosted_backdrop_with` reads around its crop.
+    // The padding `frosted_backdrop_append` reads around its crop.
     let pad = if radius < 0.5 {
         0
     } else {
@@ -1737,7 +1737,7 @@ fn blur_tiles(
                     out.extend_from_slice(&source.pixels[start..start + tile.w * 4]);
                 }
             } else {
-                let blurred = frosted_backdrop_with(
+                frosted_backdrop_append(
                     scratch,
                     &source,
                     ImageRect {
@@ -1747,9 +1747,8 @@ fn blur_tiles(
                         height: tile.h as u32,
                     },
                     radius,
-                    None,
+                    &mut out,
                 );
-                out.extend_from_slice(&blurred.pixels);
             }
         }
         // After the tiles are done, so a one-off large capture does not stay resident.
@@ -1760,19 +1759,26 @@ fn blur_tiles(
     }
     // Keep the older tiles this job did not ask for while they still match the new image.
     let mut kept: Vec<(TileRect, Vec<u8>)> = Vec::new();
+    // Buffers of dropped tiles, refilled below instead of allocating one per blurred tile.
+    let mut spare: Vec<Vec<u8>> = Vec::new();
     if let Some(old) = history {
         for (rect, pixels) in old.tiles {
             if !tiles.contains(&rect)
                 && window_unchanged(&old.stored, &source.pixels, (sw, sh), rect, pad)
             {
                 kept.push((rect, pixels));
+            } else {
+                spare.push(pixels);
             }
         }
     }
     let mut rest = out.as_slice();
     for tile in tiles {
         let (pixels, tail) = rest.split_at(tile.w * tile.h * 4);
-        kept.push((*tile, pixels.to_vec()));
+        let mut buffer = spare.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.extend_from_slice(pixels);
+        kept.push((*tile, buffer));
         rest = tail;
     }
     let history = BlurHistory {
@@ -1821,25 +1827,24 @@ pub(super) fn blur_reduced(
         height: sh as u32,
         pixels: stored,
     };
-    BLUR_SCRATCH
-        .with_borrow_mut(|scratch| {
-            let blurred = frosted_backdrop_with(
-                scratch,
-                &source,
-                ImageRect {
-                    x: 0,
-                    y: 0,
-                    width: sw as u32,
-                    height: sh as u32,
-                },
-                radius,
-                None,
-            );
-            // After the output is complete, so a one-off large capture does not stay resident.
-            scratch.release_if_over_budget(BLUR_SCRATCH_RETAIN_BUDGET_BYTES);
-            blurred
-        })
-        .pixels
+    let mut out = Vec::with_capacity(source.pixels.len());
+    BLUR_SCRATCH.with_borrow_mut(|scratch| {
+        frosted_backdrop_append(
+            scratch,
+            &source,
+            ImageRect {
+                x: 0,
+                y: 0,
+                width: sw as u32,
+                height: sh as u32,
+            },
+            radius,
+            &mut out,
+        );
+        // After the output is complete, so a one-off large capture does not stay resident.
+        scratch.release_if_over_budget(BLUR_SCRATCH_RETAIN_BUDGET_BYTES);
+    });
+    out
 }
 
 thread_local! {
@@ -3647,6 +3652,7 @@ mod sampler_reach_tests {
 #[cfg(test)]
 mod tiled_blur_tests {
     use super::*;
+    use flamewm_image_core::blur::frosted_backdrop_with;
 
     fn noise_image(width: u32, height: u32) -> RgbaImage {
         let mut state = 0x9e37_79b9_u32;

@@ -58,6 +58,7 @@ pub struct BlurScratch {
     /// Column-band copy plus accumulator for vertical passes.
     band: Vec<f32>,
     taps: Vec<(usize, usize, f32)>,
+    opaque: opaque::OpaqueScratch,
 }
 
 impl BlurScratch {
@@ -84,6 +85,7 @@ impl BlurScratch {
             self.line.capacity().saturating_mul(float_bytes),
             self.band.capacity().saturating_mul(float_bytes),
             self.taps.capacity().saturating_mul(tap_bytes),
+            self.opaque.retained_bytes(),
         ];
         let mut retained = sizes
             .iter()
@@ -105,6 +107,7 @@ impl BlurScratch {
                 2 => self.line = Vec::new(),
                 3 => self.band = Vec::new(),
                 4 => self.taps = Vec::new(),
+                5 => self.opaque = opaque::OpaqueScratch::default(),
                 _ => unreachable!(),
             }
             sizes[index] = 0;
@@ -256,6 +259,8 @@ pub fn frosted_backdrop_with(
 }
 
 mod kernel;
+mod opaque;
+pub use opaque::frosted_backdrop_append;
 
 use kernel::*;
 
