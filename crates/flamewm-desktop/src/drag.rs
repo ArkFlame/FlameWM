@@ -260,11 +260,14 @@ pub(super) fn commit_item_drag(
             );
         }
     }
-    if let Err(error) = rescan_desktop(state) {
-        restore_original_positions(state, drag)?;
-        sync_document(document, state)?;
-        return Err(format!("{error:?}"));
-    }
+    // A drop only moves stored positions, so place the held listing again instead of rereading the
+    // directory; the watcher owns filesystem changes.
+    state.model.reposition(
+        &state.directory,
+        &state.default_output,
+        &state.output_grids,
+        state.grid,
+    );
     refresh_launchers(state);
     if let Err(error) = LayoutStore::persist(&state.layout_path, state.model.positions()) {
         let restore_error = restore_original_positions(state, drag).err();

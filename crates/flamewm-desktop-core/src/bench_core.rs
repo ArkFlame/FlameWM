@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use flamewm_api::{OutputId, Rect};
 
 use crate::layout::{Cell, DragItem, GridConfig, group_drag_transaction};
-use crate::model::{FreeCursor, StoredPosition, first_free, first_free_from};
+use crate::model::{
+    DesktopItemKind, DesktopModel, FreeCursor, StoredPosition, first_free, first_free_from,
+};
 use crate::persistence::LayoutStore;
 use crate::presentation::desktop_label_lines;
 use crate::selection::SelectionModel;
@@ -258,5 +260,30 @@ fn bench_layout_serialize() {
                 black_box(text);
             },
         );
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_drop_reposition() {
+    let output = OutputId::new("eDP-1");
+    let grid = GridConfig::compute(Rect::new(0, 0, 1920, 1080), 100);
+    let grids = BTreeMap::from([(output.clone(), grid)]);
+    let directory = PathBuf::from("/home/user/Desktop");
+    for count in [64_usize, 512, 4096] {
+        let listing = (0..count)
+            .map(|index| {
+                let name = format!("report-final-{index:05}.pdf");
+                (directory.join(&name), name)
+            })
+            .collect::<Vec<_>>();
+        let mut model = DesktopModel::default();
+        model.place_listing(&directory, &output, &grids, grid, listing, |name| {
+            Some((name, DesktopItemKind::File))
+        });
+        // The pure part of a drop; the replaced path also reread and classified the directory.
+        harness::bench("drop-reposition", "current", count, || {
+            black_box(model.reposition(&directory, &output, &grids, grid));
+        });
     }
 }

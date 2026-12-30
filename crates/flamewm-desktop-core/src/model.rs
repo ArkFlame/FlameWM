@@ -137,6 +137,61 @@ impl DesktopModel {
             entries.sort_by_cached_key(std::fs::DirEntry::file_name);
         }
 
+        let listing = entries
+            .into_iter()
+            .map(|entry| (entry.path(), entry))
+            .collect();
+        Ok(self.place_listing(
+            desktop_dir,
+            default_output,
+            grids,
+            fallback_grid,
+            listing,
+            // An entry that vanished between readdir and lstat must not abort the whole rescan.
+            |entry| {
+                let kind = classify(&entry).ok()?;
+                Some((entry.file_name().to_string_lossy().into_owned(), kind))
+            },
+        ))
+    }
+
+    /// [`Self::rescan_with_grids`] over the listing already held, without touching the disk: for
+    /// changes to stored positions only, such as an icon drop.
+    pub fn reposition(
+        &mut self,
+        desktop_dir: &Path,
+        default_output: &OutputId,
+        grids: &BTreeMap<OutputId, GridConfig>,
+        fallback_grid: GridConfig,
+    ) -> bool {
+        let mut listing = self
+            .items
+            .values()
+            .map(|item| (item.path.clone(), (item.display_name.clone(), item.kind)))
+            .collect::<Vec<_>>();
+        // Items are keyed by id, which orders non-UTF-8 names differently from a scan.
+        listing.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+        self.place_listing(
+            desktop_dir,
+            default_output,
+            grids,
+            fallback_grid,
+            listing,
+            Some,
+        )
+    }
+
+    /// Places `listing` (sorted by file name) from the stored positions. `describe` yields the
+    /// display name and kind, or `None` to skip the entry. Returns whether anything changed.
+    pub(crate) fn place_listing<E>(
+        &mut self,
+        desktop_dir: &Path,
+        default_output: &OutputId,
+        grids: &BTreeMap<OutputId, GridConfig>,
+        fallback_grid: GridConfig,
+        listing: Vec<(PathBuf, E)>,
+        mut describe: impl FnMut(E) -> Option<(String, DesktopItemKind)>,
+    ) -> bool {
         // Stored cells are reserved before any unstored entry is placed, so a
         // new entry never takes the cell of a stored entry that sorts after it.
         // `in_grid` holds the stored cells already inside the grid. An entry stored past the
@@ -144,8 +199,8 @@ impl DesktopModel {
         // no in-grid entry holds it, so name order never displaces an in-grid entry.
         let mut reserved = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
         let mut in_grid = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
-        for entry in &entries {
-            if let Some(position) = self.positions.get(&entry.path()) {
+        for (path, _) in &listing {
+            if let Some(position) = self.positions.get(path) {
                 let output = migrated_output(&position.output, default_output);
                 if let Some(grid) = grids.get(&output) {
                     let cell = grid.clamp_cell(position.cell);
@@ -164,12 +219,9 @@ impl DesktopModel {
             .collect::<BTreeMap<_, _>>();
         let mut assigned = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
         let mut rebuilt = BTreeMap::new();
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for (path, entry) in listing {
             let id = item_id(&path);
-            // An entry that vanished between readdir and lstat must not abort the whole rescan.
-            let Ok(kind) = classify(&entry) else {
+            let Some((name, kind)) = describe(entry) else {
                 continue;
             };
             let position = if let Some(mut position) = self.positions.get(&path).cloned() {
@@ -252,7 +304,7 @@ impl DesktopModel {
         if listing_changed {
             self.items = rebuilt;
         }
-        Ok(listing_changed || pruned)
+        listing_changed || pruned
     }
 
     pub fn reflow(&mut self, output: &OutputId, grid: GridConfig) {
@@ -559,6 +611,45 @@ mod tests {
             .map(|item| item.id.as_str())
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn reposition_matches_a_rescan_of_an_unchanged_directory() {
+        let root = unique_test_root("flamewm-model-reposition");
+        fs::create_dir_all(&root).unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"b\xff");
+        for name in [std::ffi::OsStr::new("a"), odd, "c".as_ref(), "d".as_ref()] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        let output = OutputId::new("eDP-1");
+        let grid = GridConfig::compute(flamewm_api::Rect::new(0, 0, 1920, 1080), 100);
+        let grids = BTreeMap::from([(output.clone(), grid)]);
+        let mut model = DesktopModel::default();
+        model
+            .rescan_with_grids(&root, &output, &grids, grid)
+            .unwrap();
+        // A collision, a past-edge cell, an offline output and a stale path.
+        for (name, target, cell) in [
+            ("d", "eDP-1", Cell::new(0, 0)),
+            ("c", "eDP-1", Cell::new(999, 999)),
+            ("a", "HDMI-1", Cell::new(2, 2)),
+            ("gone", "eDP-1", Cell::new(3, 3)),
+        ] {
+            model.set_position(
+                root.join(name),
+                StoredPosition {
+                    output: OutputId::new(target),
+                    cell,
+                },
+            );
+        }
+        let mut rescanned = model.clone();
+        let changed = rescanned
+            .rescan_with_grids(&root, &output, &grids, grid)
+            .unwrap();
+        assert_eq!(model.reposition(&root, &output, &grids, grid), changed);
+        assert_eq!(model, rescanned);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
