@@ -8,6 +8,10 @@ use std::rc::Rc;
 /// new rects touch. Any positive size is correct; this one is about one icon tile.
 const RUBBER_BUCKET: i32 = 128;
 
+/// Up to this many items, testing every one is cheaper than collecting, sorting and deduplicating the
+/// bucket candidates.
+const FULL_PASS_MAX: usize = 32;
+
 /// One model item's rubber target, frozen at gesture start. `slot` is the visual node id
 /// (`desktop-item-{index}`), formatted once here instead of on every toggle. `gesture` is the spatial
 /// index shared by every item frozen in the same snapshot, so the index always matches the items.
@@ -236,10 +240,12 @@ fn diff_from_basis(
     let index = Rc::clone(&first.gesture);
     // The candidate buffer lives on the shared index: taken here, returned after the step.
     let mut touched = index.scratch.take();
-    if let Some(applied) = basis {
+    if let Some(applied) = basis.filter(|_| items.len() > FULL_PASS_MAX) {
         index.touched(applied.rect, rubber, &mut touched);
     } else {
-        note_full_pass();
+        if basis.is_none() {
+            note_full_pass();
+        }
         touched.clear();
         touched.extend(0..items.len() as u32);
     }
