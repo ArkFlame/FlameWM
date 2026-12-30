@@ -1,6 +1,8 @@
 //! Compositor state: protocol globals, the window model and the glue that keeps smithay
 //! toplevels in step with the pure `model::WindowModel`.
 
+#[cfg(test)]
+mod bench_surface;
 pub(crate) mod component_reload;
 mod focus;
 mod frame_pacing;

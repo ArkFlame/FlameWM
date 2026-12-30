@@ -13,6 +13,8 @@ use flamewm_window_core::keyboard_tile::Direction;
 use flamewm_window_core::resize_chrome::SCALE_MIN_PCT;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 
+#[cfg(test)]
+mod bench_model;
 mod geometry;
 mod hit_index;
 pub mod occlusion;
@@ -670,12 +672,14 @@ impl WindowModel {
     }
 
     pub fn get(&self, id: WindowId) -> Option<&Managed> {
-        self.windows.iter().find(|w| w.id == id)
+        // Ids are unique, so scanning from the top is the same answer and ends early for the
+        // focused and raised windows that lookups mostly ask about.
+        self.windows.iter().rev().find(|w| w.id == id)
     }
 
     pub(crate) fn get_mut(&mut self, id: WindowId) -> Option<&mut Managed> {
         self.index.get_mut().invalidate();
-        self.windows.iter_mut().find(|w| w.id == id)
+        self.windows.iter_mut().rev().find(|w| w.id == id)
     }
 
     /// Default placement: cascade per workspace inside `area`, the work area of the output the new
@@ -791,13 +795,18 @@ impl WindowModel {
     /// Records the client's declared `(min_w, min_h)` size limit. A snapped window is re-laid out at
     /// once, so its tile grows to the new minimum. Returns whether the limit changed.
     pub fn set_client_min(&mut self, id: WindowId, client_min: (i32, i32)) -> bool {
+        // Every toplevel commit lands here. Compare before `get_mut`, which drops the hit index
+        // and would force pointer motion back to the linear walk while any window is updating.
+        if self
+            .get(id)
+            .is_none_or(|window| window.client_min == client_min)
+        {
+            return false;
+        }
         let (primary, margin) = (self.work_area(), self.window_margin);
         let Some(window) = self.get_mut(id) else {
             return false;
         };
-        if window.client_min == client_min {
-            return false;
-        }
         window.client_min = client_min;
         if let Mode::Snapped(target) = window.mode
             && let Some(work) = window.work.or(primary)
@@ -809,7 +818,7 @@ impl WindowModel {
     }
 
     pub fn remove(&mut self, id: WindowId) -> Option<Managed> {
-        let index = self.windows.iter().position(|w| w.id == id)?;
+        let index = self.windows.iter().rposition(|w| w.id == id)?;
         self.show_desktop_hidden.retain(|hidden| *hidden != id);
         let removed = self.windows.remove(index);
         self.bump_revision();
@@ -817,7 +826,7 @@ impl WindowModel {
     }
 
     pub fn raise(&mut self, id: WindowId) {
-        let Some(index) = self.windows.iter().position(|w| w.id == id) else {
+        let Some(index) = self.windows.iter().rposition(|w| w.id == id) else {
             return;
         };
         // Raising a window already on top changes neither pixels nor hit classification.
@@ -843,11 +852,15 @@ impl WindowModel {
     /// back up in this same vector, which made every painted frame and every pointer motion an
     /// O(windows²) walk.
     pub fn visible_top_first_iter(&self) -> impl DoubleEndedIterator<Item = WindowId> + '_ {
+        self.visible_top_first_windows().map(|w| w.id)
+    }
+
+    /// [`Self::visible_top_first_iter`] yielding the records, so a walk does not look each id up.
+    pub fn visible_top_first_windows(&self) -> impl DoubleEndedIterator<Item = &Managed> + '_ {
         self.windows
             .iter()
             .rev()
             .filter(|w| !w.minimized && w.workspace == self.current)
-            .map(|w| w.id)
     }
 
     /// Alt+Tab order (most recently stacked first), limited to the current workspace unless
