@@ -111,14 +111,26 @@ pub fn xrgb_to_rgba_in_place(raw: &mut [u8], width: u32, height: u32, y_invert: 
         return true;
     }
     if y_invert {
-        let last = height as usize - 1;
-        for (index, opposite) in (0..height as usize / 2).map(|index| (index, last - index)) {
-            for offset in 0..row {
-                raw.swap(index * row + offset, opposite * row + offset);
-            }
+        let mut rest = &mut raw[..];
+        // Whole rows swap from both ends; an odd middle row stays.
+        while rest.len() >= 2 * row {
+            let (top, tail) = rest.split_at_mut(row);
+            let (middle, bottom) = tail.split_at_mut(tail.len() - row);
+            top.swap_with_slice(bottom);
+            rest = middle;
         }
     }
-    for pixel in raw.as_chunks_mut::<BPP>().0.iter_mut() {
+    // Two pixels per word; an odd last pixel takes the byte path.
+    let (pairs, odd) = raw.as_chunks_mut::<{ 2 * BPP }>();
+    for pair in pairs {
+        let v = u64::from_le_bytes(*pair);
+        *pair = ((v & 0x0000_ff00_0000_ff00)
+            | ((v >> 16) & 0x0000_00ff_0000_00ff)
+            | ((v & 0x0000_00ff_0000_00ff) << 16)
+            | 0xff00_0000_ff00_0000)
+            .to_le_bytes();
+    }
+    for pixel in odd.as_chunks_mut::<BPP>().0 {
         pixel.swap(0, 2);
         pixel[3] = 0xff;
     }

@@ -88,6 +88,19 @@ fn selection_text(screen: &crate::screen::Screen, span: Span) -> String {
     // `Line` per selected line.
     let mut decoded = crate::screen::Line::new();
     for index in span.start.0..=span.end.0 {
+        // A middle line is taken whole, so a one-style scrollback line is appended as text without decoding.
+        if index != span.start.0
+            && index != span.end.0
+            && let Some((text, wrapped)) = screen.history_text(index)
+        {
+            if !first && !previous_wrapped {
+                out.push('\n');
+            }
+            first = false;
+            previous_wrapped = wrapped;
+            out.push_str(if wrapped { text } else { text.trim_end() });
+            continue;
+        }
         // A live row is borrowed straight from the grid; only a scrollback line is decoded into the reused buffer,
         // so copying the visible screen no longer duplicates its cells first.
         let line: &[crate::screen::Cell] = if let Some(line) = screen.live_line(index) {

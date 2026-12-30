@@ -29,7 +29,8 @@ pub fn occluded_into(
     out.clear();
     covers_seen.reserve(top_first.len());
     for &(id, rect) in top_first {
-        if covers_seen.iter().any(|outer| outer.covers(rect)) {
+        // Nearest cover first: a window is usually hidden by one close above it.
+        if covers_seen.iter().rev().any(|outer| outer.covers(rect)) {
             out.push(id);
         } else if rect.w > 0 && rect.h > 0 {
             covers_seen.push(rect);

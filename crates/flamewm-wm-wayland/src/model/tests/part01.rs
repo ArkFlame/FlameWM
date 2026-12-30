@@ -631,3 +631,31 @@ fn each_workspace_keeps_its_last_active_window_on_top() {
     model.switch_workspace(1);
     assert_eq!(model.visible_top_first_iter().next(), Some(1));
 }
+
+#[test]
+fn show_desktop_restores_the_stacking_order() {
+    let mut model = model_with(&[1, 2, 3, 4]);
+    model.minimize(2);
+    let before = model.visible_top_first();
+    model.toggle_show_desktop();
+    model.toggle_show_desktop();
+    assert_eq!(model.visible_top_first(), before);
+}
+
+#[test]
+fn show_desktop_restore_matches_restoring_one_window_at_a_time() {
+    let mut fast = model_with(&[1, 2, 3, 4, 5]);
+    fast.toggle_show_desktop();
+    let mut slow = model_with(&[1, 2, 3, 4, 5]);
+    slow.toggle_show_desktop();
+    // The user brings one window back and one closes while the desktop is shown.
+    for model in [&mut fast, &mut slow] {
+        model.restore(2);
+        model.remove(4);
+    }
+    fast.toggle_show_desktop();
+    for id in [1, 2, 3, 5] {
+        slow.restore(id);
+    }
+    assert_eq!(fast.visible_top_first(), slow.visible_top_first());
+}
