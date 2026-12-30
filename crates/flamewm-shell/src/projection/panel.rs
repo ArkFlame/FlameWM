@@ -257,6 +257,7 @@ pub(crate) fn project_element_backgrounds(
     };
     // The capsules own the background; start/clock buttons keep their CSS hover on top.
     document.background("start-capsule", fill)?;
+    document.visible("start-capsule", items.start_button)?;
     document.border("start-capsule", contour(true))?;
     document.corner_radius("start-capsule", ELEMENT_RADIUS)?;
     document.node_backdrop("start-capsule", blur)?;
@@ -753,6 +754,8 @@ pub struct TaskbarItems {
     pub battery_only_when_relevant: bool,
     pub clock: bool,
     pub workspaces: bool,
+    pub start_button: bool,
+    pub pinned_apps: bool,
     /// `taskbarShowDesktopButton`: the show-desktop strip at the bar end.
     pub desktop_button: bool,
     /// `taskbarActivities`: the running-window area renders at all.
@@ -785,6 +788,8 @@ impl Default for TaskbarItems {
             battery_only_when_relevant: true,
             clock: true,
             workspaces: true,
+            start_button: true,
+            pinned_apps: true,
             desktop_button: true,
             activities: true,
             separate: false,

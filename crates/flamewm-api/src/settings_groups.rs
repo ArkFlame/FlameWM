@@ -156,6 +156,8 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
             ("taskbarBatteryOnlyWhenRelevant", B(true)),
             ("taskbarShowClock", B(true)),
             ("taskbarShowWorkspaces", B(true)),
+            ("taskbarShowStartButton", B(true)),
+            ("taskbarShowPinnedApps", B(true)),
             ("taskbarShowDesktopButton", B(true)),
         ],
     },

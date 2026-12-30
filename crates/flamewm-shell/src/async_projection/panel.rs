@@ -326,6 +326,7 @@ pub(super) fn project_panel_geometry(
     crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
         view.panel.map_or(0, |panel| panel.logical_size),
     ));
+    document.visible("start-capsule", view.items.start_button)?;
     // Only the slot count is read here: skip building the full visual-state list.
     let slot_count = flamewm_shell_core::task_slot_count_on_output_and_workspace(
         &snapshot.panels,

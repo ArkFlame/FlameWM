@@ -171,6 +171,8 @@ pub struct ProductSettings {
     /// Whole date/time cluster; `taskbar_show_date` and `taskbar_show_seconds` apply inside it.
     pub taskbar_show_clock: bool,
     pub taskbar_show_workspaces: bool,
+    pub taskbar_show_start_button: bool,
+    pub taskbar_show_pinned_apps: bool,
     pub taskbar_show_desktop_button: bool,
     /// `showAllProgramsByDefault`: Start opens in the alphabetical All Programs list.
     pub show_all_programs_by_default: bool,
@@ -518,6 +520,8 @@ impl Default for ProductSettings {
             taskbar_show_usage: true,
             taskbar_show_clock: true,
             taskbar_show_workspaces: true,
+            taskbar_show_start_button: true,
+            taskbar_show_pinned_apps: true,
             taskbar_show_desktop_button: true,
             show_all_programs_by_default: false,
             start_show_all_programs_button: false,

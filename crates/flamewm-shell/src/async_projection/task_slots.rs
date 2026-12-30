@@ -580,6 +580,7 @@ pub fn task_icon_prime_still_armed(
 struct TaskLayout {
     capacity: usize,
     activities: bool,
+    pinned_apps: bool,
     vertical: bool,
     scale: f32,
     accent: UiColor,
@@ -647,6 +648,7 @@ pub fn project_task_slots_async(
     let layout = TaskLayout {
         capacity: crate::projection::task_slot_capacity_for_view(&view),
         activities: view.items.activities,
+        pinned_apps: view.items.pinned_apps,
         vertical: crate::projection::taskbar_is_vertical(&view),
         scale: crate::taskbar_scale::factor(),
         accent: crate::projection::task_accent(),
@@ -690,8 +692,14 @@ pub fn project_task_slots_async(
     // The line geometry depends on the scale and on the bar's orientation.
     let line_geometry_changed =
         scale_changed || old_layout.is_none_or(|old| old.vertical != layout.vertical);
+    let visible_rows = icon_cache
+        .content
+        .rows
+        .values()
+        .filter(|row| layout.pinned_apps || row.running)
+        .count();
     let (rendered, overflow) = crate::projection::task_slot_split(
-        icon_cache.content.rows.len(),
+        visible_rows,
         layout.activities,
         layout.capacity,
     );
@@ -700,7 +708,8 @@ pub fn project_task_slots_async(
         .content
         .entries
         .iter()
-        .filter_map(|entry| icon_cache.content.rows.get(&entry.id));
+        .filter_map(|entry| icon_cache.content.rows.get(&entry.id))
+        .filter(|row| layout.pinned_apps || row.running);
     for (index, (slot, slot_id)) in slots.iter_mut().zip(PanelView::TASK_SLOT_IDS).enumerate() {
         let old_slot = old.as_ref().and_then(|old| old.slots[index].as_ref());
         let previous = old_slot.map(|slot| slot.row.as_ref());

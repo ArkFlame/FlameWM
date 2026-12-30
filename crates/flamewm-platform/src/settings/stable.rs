@@ -155,6 +155,8 @@ stable_settings! {
     (false, taskbar, "taskbarShowUsage", taskbar_show_usage),
     (false, taskbar, "taskbarShowClock", taskbar_show_clock),
     (false, taskbar, "taskbarShowWorkspaces", taskbar_show_workspaces),
+    (false, taskbar, "taskbarShowStartButton", taskbar_show_start_button),
+    (false, taskbar, "taskbarShowPinnedApps", taskbar_show_pinned_apps),
     (false, taskbar, "workspaceOsd", workspace_osd),
     (false, taskbar, "workspaceWrap", workspace_wrap),
     (false, windows, "switchWorkspaceOnEdgeDrag", switch_workspace_on_edge_drag),
