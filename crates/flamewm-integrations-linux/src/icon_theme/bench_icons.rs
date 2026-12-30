@@ -102,3 +102,181 @@ fn bench_theme_index_parse() {
         });
     }
 }
+
+// ---- icon_cache10: warm icon requests, production `IconLookupIndex::candidates`. ----
+
+type Paths = std::sync::Arc<[PathBuf]>;
+
+const WANTED: usize = 64;
+const PX: u32 = 48;
+
+fn run_cache(
+    scale: usize,
+    name: &str,
+    index: &IconLookupIndex,
+    names: &[String],
+    mut get: impl FnMut(&str, u32) -> Paths,
+) {
+    for wanted in names {
+        assert_eq!(
+            &get(wanted, PX)[..],
+            &index.lookup(wanted, PX).0[..],
+            "{name}"
+        );
+    }
+    bench("icon_cache10", name, scale, || {
+        for wanted in names {
+            black_box(get(black_box(wanted), PX));
+        }
+    });
+}
+
+fn hash_of(name: &str, px: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    px.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_icon_cache_variants() {
+    use std::collections::{BTreeMap, hash_map::DefaultHasher};
+    use std::hash::BuildHasherDefault;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    for scale in [200, 5000] {
+        let index = lookup_index(scale);
+        let names: Vec<String> = (0..WANTED)
+            .map(|wanted| format!("icon-{}", wanted * scale / WANTED))
+            .collect();
+        let resolved: Vec<Paths> = names
+            .iter()
+            .map(|name| Arc::from(index.lookup(name, PX).0))
+            .collect();
+        let pairs = || names.iter().cloned().zip(resolved.iter().cloned());
+
+        run_cache(scale, "current", &index, &names, |name, px| {
+            index.candidates(name, px)
+        });
+        run_cache(scale, "uncached", &index, &names, |name, px| {
+            Arc::from(index.lookup(name, px).0)
+        });
+
+        let owned_key = Mutex::new(
+            pairs()
+                .map(|(name, paths)| ((name, PX), paths))
+                .collect::<HashMap<_, _>>(),
+        );
+        run_cache(scale, "hash_owned_tuple_key", &index, &names, |name, px| {
+            Arc::clone(&owned_key.lock().expect("lock")[&(name.to_owned(), px)])
+        });
+
+        let by_name = Mutex::new(
+            pairs()
+                .map(|(name, paths)| (name, vec![(PX, paths)]))
+                .collect::<HashMap<_, _>>(),
+        );
+        run_cache(scale, "hash_name_then_sizes", &index, &names, |name, px| {
+            let cache = by_name.lock().expect("lock");
+            let sizes = &cache[name];
+            Arc::clone(&sizes.iter().find(|size| size.0 == px).expect("size").1)
+        });
+
+        let by_size = Mutex::new(HashMap::from([(PX, pairs().collect::<HashMap<_, _>>())]));
+        run_cache(scale, "hash_size_then_name", &index, &names, |name, px| {
+            Arc::clone(&by_size.lock().expect("lock")[&px][name])
+        });
+
+        let tree = Mutex::new(BTreeMap::from([(PX, pairs().collect::<BTreeMap<_, _>>())]));
+        run_cache(scale, "btree_size_then_name", &index, &names, |name, px| {
+            Arc::clone(&tree.lock().expect("lock")[&px][name])
+        });
+
+        let mut flat: Vec<(String, u32, Paths)> =
+            pairs().map(|(name, paths)| (name, PX, paths)).collect();
+        flat.sort_by(|l, r| (&l.0, l.1).cmp(&(&r.0, r.1)));
+        let sorted = Mutex::new(flat.clone());
+        run_cache(
+            scale,
+            "sorted_vec_binary_search",
+            &index,
+            &names,
+            |name, px| {
+                let cache = sorted.lock().expect("lock");
+                let at = cache
+                    .binary_search_by(|entry| (entry.0.as_str(), entry.1).cmp(&(name, px)))
+                    .expect("cached");
+                Arc::clone(&cache[at].2)
+            },
+        );
+
+        let linear = Mutex::new(flat.clone());
+        run_cache(scale, "linear_vec", &index, &names, |name, px| {
+            let cache = linear.lock().expect("lock");
+            let entry = cache
+                .iter()
+                .find(|entry| entry.1 == px && entry.0 == name)
+                .expect("cached");
+            Arc::clone(&entry.2)
+        });
+
+        // Verifies the stored name, so a hash collision cannot return another icon.
+        let prehashed = Mutex::new(
+            flat.iter()
+                .map(|entry| (hash_of(&entry.0, entry.1), entry.clone()))
+                .collect::<HashMap<u64, (String, u32, Paths)>>(),
+        );
+        run_cache(
+            scale,
+            "prehashed_u64",
+            &index,
+            &names,
+            |name, px| match prehashed.lock().expect("lock").get(&hash_of(name, px)) {
+                Some(entry) if entry.0 == name && entry.1 == px => Arc::clone(&entry.2),
+                _ => Arc::from(index.lookup(name, px).0),
+            },
+        );
+
+        let fixed_state =
+            Mutex::new(
+                pairs().collect::<HashMap<String, Paths, BuildHasherDefault<DefaultHasher>>>(),
+            );
+        run_cache(scale, "hash_fixed_seed", &index, &names, |name, _| {
+            Arc::clone(&fixed_state.lock().expect("lock")[name])
+        });
+
+        let shared_read = RwLock::new(pairs().collect::<HashMap<_, _>>());
+        run_cache(scale, "rwlock_hash", &index, &names, |name, _| {
+            Arc::clone(&shared_read.read().expect("lock")[name])
+        });
+
+        let mut lru = super::lru::BoundedLru::<String, Paths>::new(2048);
+        for (name, paths) in pairs() {
+            lru.insert(name, paths);
+        }
+        let lru = Mutex::new(lru);
+        run_cache(scale, "bounded_lru", &index, &names, |name, _| {
+            Arc::clone(
+                lru.lock()
+                    .expect("lock")
+                    .get(&name.to_owned())
+                    .expect("cached"),
+            )
+        });
+
+        let backing = pairs().collect::<HashMap<_, _>>();
+        let mut last: Option<(String, Paths)> = None;
+        run_cache(scale, "last_hit_then_hash", &index, &names, |name, _| {
+            if let Some((cached, paths)) = &last
+                && cached == name
+            {
+                return Arc::clone(paths);
+            }
+            let paths = Arc::clone(&backing[name]);
+            last = Some((name.to_owned(), Arc::clone(&paths)));
+            paths
+        });
+    }
+}

@@ -264,3 +264,209 @@ fn bench_mime_key() {
         });
     }
 }
+
+// ---- desktop_parse10: production `owned_entry_values`. ----
+
+type Values = BTreeMap<String, String>;
+type Parse = fn(&str, &[String]) -> Values;
+
+fn candidate_locales(locales: &[String]) -> Vec<String> {
+    locales
+        .iter()
+        .flat_map(|locale| crate::desktop_entry::localized_key_candidates(locale))
+        .collect()
+}
+
+fn key_wanted(key: &str, candidates: &[String]) -> bool {
+    key.strip_suffix(']')
+        .and_then(|key| key.split_once('['))
+        .is_none_or(|(_, locale)| candidates.iter().any(|known| known == locale))
+}
+
+/// The `[Desktop Entry]` pairs in file order, under the production line rules.
+fn entry_pairs<'a>(text: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut in_entry = false;
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .split('\n')
+        .filter_map(move |line| {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                in_entry = &line[1..line.len() - 1] == "Desktop Entry";
+                return None;
+            }
+            if !in_entry || line.starts_with('#') {
+                return None;
+            }
+            line.split_once('=')
+                .map(|(key, value)| (key.trim(), value.trim()))
+        })
+}
+
+fn owned((key, value): (&str, &str)) -> (String, String) {
+    (key.to_owned(), value.to_owned())
+}
+
+fn parse_current(text: &str, locales: &[String]) -> Values {
+    owned_entry_values(text, locales)
+}
+
+fn parse_all_sections(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let mut values = desktop_sections(text)
+        .remove("Desktop Entry")
+        .unwrap_or_default();
+    values.retain(|key, _| key_wanted(key, &candidates));
+    values
+}
+
+fn parse_borrowed_map_then_filter(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    desktop_entry_group(text)
+        .into_iter()
+        .filter(|(key, _)| key_wanted(key, &candidates))
+        .map(owned)
+        .collect()
+}
+
+fn parse_direct_owned_insert(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let mut values = Values::new();
+    for (key, value) in entry_pairs(text) {
+        if key_wanted(key, &candidates) {
+            values.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    values
+}
+
+fn parse_filtered_borrowed_btree(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    for (key, value) in entry_pairs(text) {
+        if key_wanted(key, &candidates) {
+            values.insert(key, value);
+        }
+    }
+    values.into_iter().map(owned).collect()
+}
+
+fn parse_vec_bulk_build(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    // `BTreeMap::from_iter` sorts stably and keeps the last of equal keys.
+    entry_pairs(text)
+        .filter(|(key, _)| key_wanted(key, &candidates))
+        .map(owned)
+        .collect()
+}
+
+fn parse_hash_then_btree(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let values: HashMap<&str, &str> = entry_pairs(text)
+        .filter(|(key, _)| key_wanted(key, &candidates))
+        .collect();
+    values.into_iter().map(owned).collect()
+}
+
+fn parse_sorted_vec_dedup(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let mut pairs: Vec<(&str, &str)> = entry_pairs(text)
+        .filter(|(key, _)| key_wanted(key, &candidates))
+        .collect();
+    pairs.reverse();
+    pairs.sort_by_key(|&(key, _)| key);
+    pairs.dedup_by_key(|pair| pair.0);
+    pairs.into_iter().map(owned).collect()
+}
+
+fn parse_sorted_candidates(text: &str, locales: &[String]) -> Values {
+    let mut candidates = candidate_locales(locales);
+    candidates.sort_unstable();
+    entry_pairs(text)
+        .filter(|(key, _)| {
+            key.strip_suffix(']')
+                .and_then(|key| key.split_once('['))
+                .is_none_or(|(_, locale)| {
+                    candidates
+                        .binary_search_by(|known| known.as_str().cmp(locale))
+                        .is_ok()
+                })
+        })
+        .map(owned)
+        .collect()
+}
+
+/// Tests the last byte first: almost every untranslated key skips the split entirely.
+fn parse_suffix_byte_check(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    entry_pairs(text)
+        .filter(|(key, _)| key.as_bytes().last() != Some(&b']') || key_wanted(key, &candidates))
+        .map(owned)
+        .collect()
+}
+
+/// Walks the file backwards, so the first value seen for a key is the winning one.
+fn parse_reverse_first_wins(text: &str, locales: &[String]) -> Values {
+    let candidates = candidate_locales(locales);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut values = Values::new();
+    let mut pending: Vec<(&str, &str)> = Vec::new();
+    for line in text.rsplit('\n') {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            if &line[1..line.len() - 1] == "Desktop Entry" {
+                for (key, value) in pending.drain(..) {
+                    values
+                        .entry(key.to_owned())
+                        .or_insert_with(|| value.to_owned());
+                }
+            }
+            pending.clear();
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            if key_wanted(key, &candidates) {
+                pending.push((key, value.trim()));
+            }
+        }
+    }
+    values
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_desktop_parse_variants() {
+    let variants: [(&str, Parse); 11] = [
+        ("current", parse_current),
+        ("all_sections", parse_all_sections),
+        ("borrowed_map_then_filter", parse_borrowed_map_then_filter),
+        ("direct_owned_insert", parse_direct_owned_insert),
+        ("filtered_borrowed_btree", parse_filtered_borrowed_btree),
+        ("vec_bulk_build", parse_vec_bulk_build),
+        ("hash_then_btree", parse_hash_then_btree),
+        ("sorted_vec_dedup", parse_sorted_vec_dedup),
+        ("sorted_candidates", parse_sorted_candidates),
+        ("suffix_byte_check", parse_suffix_byte_check),
+        ("reverse_first_wins", parse_reverse_first_wins),
+    ];
+    let locales = vec!["de_DE.UTF-8".to_owned()];
+    for scale in [0, 40] {
+        let mut text = entry_text(1, scale);
+        text.push_str(
+            "# comment=no\r\nName[de]=Anwendung\nIcon=override\n\n\
+             [Desktop Action New]\nName=New Window\nExec=program --new\n\
+             [Desktop Entry]\nTerminal=false\n",
+        );
+        let expected = parse_current(&text, &locales);
+        for (name, parse) in variants {
+            assert_eq!(parse(&text, &locales), expected, "{name}");
+            bench("desktop_parse10", name, scale, || {
+                black_box(parse(black_box(&text), &locales));
+            });
+        }
+    }
+}
