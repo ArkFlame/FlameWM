@@ -59,4 +59,6 @@ pub(crate) use action::*;
 mod tests;
 
 #[cfg(test)]
+mod bench_wire;
+#[cfg(test)]
 mod hotkey_capture_lease_wire_tests;

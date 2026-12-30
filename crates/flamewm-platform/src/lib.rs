@@ -26,3 +26,6 @@ pub mod subprocess;
 pub mod system;
 pub mod task;
 pub mod workspace;
+
+#[cfg(test)]
+mod bench_platform;
