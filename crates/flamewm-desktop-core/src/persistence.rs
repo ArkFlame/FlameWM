@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flamewm_api::safe_config::{self, ReadFailure};
 use flamewm_api::{ErrorCode, FlameError, FlameResult, OutputId};
 
 use crate::layout::Cell;
@@ -21,6 +23,9 @@ const MAX_COALESCED_STAGES: usize = 8;
 const MAX_DEFER: Duration = Duration::from_millis(250);
 /// Delay before a failed commit is retried, so a persistent failure does not spin the flusher.
 const RETRY_DEFER: Duration = Duration::from_secs(1);
+/// Size bound of the layout file, shared by the writer and both readers. A line is about 150 bytes,
+/// so the generic 256 KiB config bound stopped saving at a couple of thousand icons.
+const MAX_LAYOUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Serializes layout file writes: the background flusher, eviction drops and `flush_pending`
 /// never write the same path concurrently, so the newest committed text always lands last.
@@ -47,7 +52,7 @@ impl LayoutWriter {
     fn open(path: PathBuf) -> Self {
         // Bounded and regular-file only: a planted FIFO or a huge file is "no committed text" (the
         // next layout write replaces it), never a blocked or oversized read.
-        let committed = flamewm_api::safe_config::read_text(&path).ok();
+        let committed = read_layout(&path).ok();
         Self {
             path,
             committed,
@@ -140,10 +145,24 @@ impl Drop for LayoutWriter {
     }
 }
 
+/// `safe_config::read_text` with the layout's own bound.
+fn read_layout(path: &Path) -> Result<String, ReadFailure> {
+    let bytes = safe_config::open_regular_file(path).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_LAYOUT_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match bytes {
+        Ok(bytes) if bytes.len() as u64 > MAX_LAYOUT_BYTES => Err(ReadFailure::TooLarge),
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| ReadFailure::NotUtf8),
+        Err(error) => safe_config::decode_read(Err(error)),
+    }
+}
+
 fn write_layout(path: &Path, text: &str) -> FlameResult<()> {
-    // The desktop loads this file through a 256 KiB bound and quarantines anything larger, which
+    // The desktop loads this file through the same bound and quarantines anything larger, which
     // would reset every icon position at the next login: keep the last good file instead.
-    if text.len() as u64 > flamewm_api::safe_config::MAX_CONFIG_BYTES {
+    if text.len() as u64 > MAX_LAYOUT_BYTES {
         return Err(FlameError::invalid(
             "desktop layout is too large to save; the previous file was kept",
         ));
@@ -317,6 +336,30 @@ impl LayoutStore {
         Ok(positions)
     }
 
+    /// Stored positions, degrading to none on every failure exactly like
+    /// `safe_config::load_or_default`, but with the layout's own size bound.
+    #[must_use]
+    pub fn load(path: &Path) -> BTreeMap<PathBuf, StoredPosition> {
+        const BLAST_RADIUS: &str = "icons start at their default grid cells";
+        let cause = match read_layout(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(positions) => return positions,
+                Err(_) => "unparsable",
+            },
+            Err(ReadFailure::NotFound) => return BTreeMap::new(),
+            Err(ReadFailure::Io) => {
+                flamewm_api::diag_eprintln!("{}", safe_config::io_failure_warn(path, BLAST_RADIUS));
+                return BTreeMap::new();
+            }
+            Err(failure) => safe_config::failure_reason(failure),
+        };
+        flamewm_api::diag_eprintln!(
+            "{}",
+            safe_config::quarantine_and_warn(path, cause, BLAST_RADIUS)
+        );
+        BTreeMap::new()
+    }
+
     /// Stages the layout for `path` and returns without touching the disk. The background flusher
     /// commits the newest state within `MAX_DEFER`; `flush_pending` commits it at session exit.
     /// Errors only surface on the inline fallback used when no flusher thread exists.
@@ -395,6 +438,33 @@ mod tests {
         let result = write_layout(&path, &text);
         writer.finish(&text, &result, Instant::now());
         result
+    }
+
+    #[test]
+    fn layout_over_the_config_bound_is_saved_and_read_back() {
+        let path = test_path("flamewm-layout-large");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let many = (0..4000)
+            .map(|index| {
+                (
+                    PathBuf::from(format!("/home/user/Desktop/report-{index:05}.pdf")),
+                    StoredPosition {
+                        output: OutputId::new("eDP-1"),
+                        cell: Cell::new(index, 0),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let text = LayoutStore::serialize(&many);
+        assert!(text.len() as u64 > safe_config::MAX_CONFIG_BYTES);
+
+        write_layout(&path, &text).expect("save large layout");
+        assert_eq!(LayoutStore::load(&path), many);
+
+        let oversized = "#".repeat(usize::try_from(MAX_LAYOUT_BYTES).expect("bound") + 1);
+        assert!(write_layout(&path, &oversized).is_err());
+        assert_eq!(LayoutStore::load(&path), many, "previous file is kept");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
     #[test]

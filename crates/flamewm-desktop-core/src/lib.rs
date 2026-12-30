@@ -18,3 +18,6 @@ pub mod sticky;
 pub mod sticky_persistence;
 pub mod trash;
 pub mod watcher;
+
+#[cfg(test)]
+mod bench_core;

@@ -222,6 +222,12 @@ pub(crate) fn ring_pixels(
             let dx = px - center;
             let dy = py - center;
             let distance = (dx * dx + dy * dy).sqrt();
+            // Every arc, cap and track pixel lies within `half + 0.5` of the ring circle, so the
+            // rest of the square has zero alpha and skips the trigonometry. The extra pixel of
+            // margin covers rounding.
+            if (distance - radius).abs() > half + 1.5 {
+                continue;
+            }
             let coverage = (half + 0.5 - (distance - radius).abs()).clamp(0.0, 1.0);
             let near = |cx: f32, cy: f32| {
                 let ex = px - cx;
@@ -257,3 +263,7 @@ pub(crate) fn ring_pixels(
     }
     pixels
 }
+
+#[cfg(test)]
+#[path = "bench_pixels.rs"]
+mod bench_pixels;

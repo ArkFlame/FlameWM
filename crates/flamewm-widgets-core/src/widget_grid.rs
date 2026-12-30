@@ -498,12 +498,10 @@ impl GridMetrics {
     /// Free cell closest (Manhattan distance in cells) to `want`; ties row-major.
     #[must_use]
     pub fn nearest_free(self, want: Placement, occupied: &[Placement]) -> Option<Placement> {
+        // Occupied rects are resolved once, not once per candidate: this runs on drag motion.
+        let taken = self.rects_of(occupied);
         self.candidates(want.span)
-            .filter(|candidate| {
-                occupied
-                    .iter()
-                    .all(|other| !self.collides(*candidate, *other))
-            })
+            .filter(|candidate| self.clear_of(*candidate, &taken))
             .min_by_key(|candidate| {
                 (
                     (candidate.col - want.col).abs() + (candidate.row - want.row).abs(),
@@ -521,18 +519,30 @@ impl GridMetrics {
         point: Point,
         occupied: &[Placement],
     ) -> Option<Placement> {
+        let taken = self.rects_of(occupied);
         self.candidates(span)
-            .filter(|candidate| {
-                occupied
-                    .iter()
-                    .all(|other| !self.collides(*candidate, *other))
-            })
+            .filter(|candidate| self.clear_of(*candidate, &taken))
             .min_by_key(|candidate| {
                 let rect = self.rect_of(*candidate);
                 let dx = i64::from(rect.x + rect.width / 2 - point.x);
                 let dy = i64::from(rect.y + rect.height / 2 - point.y);
                 (dx * dx + dy * dy, candidate.row, candidate.col)
             })
+    }
+
+    fn rects_of(self, placements: &[Placement]) -> Vec<Rect> {
+        placements
+            .iter()
+            .map(|other| self.rect_of(*other))
+            .collect()
+    }
+
+    /// [`GridMetrics::collides`] against already resolved rects.
+    fn clear_of(self, candidate: Placement, taken: &[Rect]) -> bool {
+        let ra = self.rect_of(candidate);
+        taken.iter().all(|rb| {
+            !(ra.x < rb.right() && rb.x < ra.right() && ra.y < rb.bottom() && rb.y < ra.bottom())
+        })
     }
 
     /// Re-places items after the grid changed. `from` is the previous grid size; when

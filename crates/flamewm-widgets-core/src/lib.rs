@@ -4,3 +4,6 @@
 pub mod widget_grid;
 pub mod widget_text;
 pub mod widgets;
+
+#[cfg(test)]
+mod bench_widgets;

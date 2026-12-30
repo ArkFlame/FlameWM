@@ -240,11 +240,7 @@ pub fn main() -> Result<(), String> {
     let layout_path = state_path("desktop-layout.state")?;
     // A corrupt layout or sticky file is quarantined, not fatal: the desktop starts with the
     // default placement / empty notes, exactly like the widget store below.
-    let positions = flamewm_api::safe_config::load_or_default(
-        &layout_path,
-        LayoutStore::parse,
-        "icons start at their default grid cells",
-    );
+    let positions = LayoutStore::load(&layout_path);
     if !positions.is_empty() {
         for (path, position) in positions {
             model.set_position(path, position);

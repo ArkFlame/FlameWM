@@ -84,3 +84,7 @@ pub(crate) fn icon_name(kind: DesktopItemKind) -> &'static str {
         DesktopItemKind::TrashPseudo => "trash",
     }
 }
+
+#[cfg(test)]
+#[path = "bench_icon_names.rs"]
+mod bench_icon_names;
