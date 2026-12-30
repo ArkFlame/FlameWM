@@ -409,6 +409,13 @@ impl<C: Connection> Wm<'_, C> {
         // A window moved out of the active workspace cannot remain the
         // EWMH active window. Clear its old focus-restoration slot too, or
         // switching back can try to refocus a window that now lives elsewhere.
+        // A moved active window is the one the destination desktop focuses when it is shown.
+        if !visible
+            && self.active == Some(client)
+            && let Some(slot) = self.workspace_focus.get_mut(target)
+        {
+            *slot = Some(client);
+        }
         self.release_hidden_active(client, visible)?;
         self.mark_windows();
         self.mark_workspaces();

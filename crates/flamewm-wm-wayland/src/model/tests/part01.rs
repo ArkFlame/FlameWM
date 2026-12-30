@@ -610,3 +610,24 @@ fn titlebar_resizes_from_its_top_only_not_the_band_below_it() {
     // The lower part of the titlebar drags and does not resize.
     assert!(!resize_edge_at(frame, rect, Grips::UNIT, 300.0, 120.0).any());
 }
+
+#[test]
+fn each_workspace_keeps_its_last_active_window_on_top() {
+    let mut model = model_with(&[1]);
+    model.add(2, Rect::new(0, 0, 200, 200), 0);
+    model.add(3, Rect::new(0, 0, 200, 200), 1);
+    model.raise(1);
+    model.switch_workspace(1);
+    model.raise(3);
+    model.switch_workspace(0);
+    assert_eq!(model.visible_top_first_iter().next(), Some(1));
+    // Minimised: fall back to the next most recently used.
+    model.minimize(1);
+    assert_eq!(model.visible_top_first_iter().next(), Some(2));
+    // A window moved over keeps its recency, so the moved active window leads.
+    model.restore(1);
+    model.raise(1);
+    model.move_to_workspace(1, 1);
+    model.switch_workspace(1);
+    assert_eq!(model.visible_top_first_iter().next(), Some(1));
+}

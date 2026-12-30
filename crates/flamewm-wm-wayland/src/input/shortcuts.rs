@@ -78,6 +78,8 @@ impl State {
             {
                 self.model.move_to_workspace(id, index);
                 self.apply_geometry(id);
+                // Keys must not stay on the window that just left the screen.
+                self.refocus_holding_grab();
                 self.refocus();
             }
             return;
