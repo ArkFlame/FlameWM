@@ -1,4 +1,5 @@
 use flamewm_api::{FlameError, FlameResult, Point, Rect};
+use flamewm_x11_desktop::atoms::intern;
 use flamewm_x11_desktop::shared::root_work_area;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -93,12 +94,7 @@ fn monitor_at(conn: &RustConnection, root: Window, point: Point) -> Option<Rect>
 
 /// Reads a root-window CARDINAL property as 32-bit words, for `root_work_area`.
 fn root_cardinals(conn: &RustConnection, root: Window, name: &str) -> FlameResult<Vec<u32>> {
-    let atom = conn
-        .intern_atom(true, name.as_bytes())
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?
-        .atom;
+    let atom = intern(conn, true, name.as_bytes()).map_err(FlameError::io)?;
     let reply = conn
         .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1024)
         .map_err(FlameError::io)?

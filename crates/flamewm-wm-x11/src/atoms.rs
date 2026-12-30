@@ -1,7 +1,8 @@
 use std::error::Error;
 
+use flamewm_x11_desktop::atoms::intern_many;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{Atom, ConnectionExt as _};
+use x11rb::protocol::xproto::Atom;
 
 pub type AnyError = Box<dyn Error + Send + Sync + 'static>;
 
@@ -172,14 +173,7 @@ impl Atoms {
             "_NET_WM_USER_TIME",
             "_NET_STARTUP_ID",
         ];
-        let cookies = names
-            .iter()
-            .map(|name| conn.intern_atom(false, name.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let replies = cookies
-            .into_iter()
-            .map(|cookie| Ok::<Atom, AnyError>(cookie.reply()?.atom))
-            .collect::<Result<Vec<Atom>, AnyError>>()?;
+        let replies = intern_many(conn, false, &names)?;
         let [
             utf8_string,
             wm_protocols,

@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flamewm_x11_desktop::atoms::intern_array;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
@@ -360,15 +361,8 @@ fn open_broadcast_session() -> Option<BroadcastSession> {
         .clone();
     let (conn, screen) = x11rb::connect(display.as_deref()).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
-    let atom = |name: &[u8]| {
-        conn.intern_atom(false, name)
-            .ok()?
-            .reply()
-            .ok()
-            .map(|r| r.atom)
-    };
-    let begin = atom(b"_NET_STARTUP_INFO_BEGIN")?;
-    let cont = atom(b"_NET_STARTUP_INFO")?;
+    let names: [&[u8]; 2] = [b"_NET_STARTUP_INFO_BEGIN", b"_NET_STARTUP_INFO"];
+    let [begin, cont] = intern_array(&conn, false, names).ok()?;
     Some(BroadcastSession {
         conn,
         screen,

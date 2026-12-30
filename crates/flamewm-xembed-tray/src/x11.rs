@@ -20,6 +20,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 use flamewm_api::{FlameError, FlameResult};
+use flamewm_x11_desktop::atoms::intern_array;
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{self, ConnectionExt as _, ReportLevel};
@@ -168,14 +169,31 @@ impl XEmbedTray {
             default_colormap
         };
 
-        let selection = intern(&conn, &format!("{SELECTION_PREFIX}{screen_num}"))?;
-        let opcode = intern(&conn, OPCODE_ATOM)?;
-        let manager = intern(&conn, MANAGER_ATOM)?;
-        let xembed = intern(&conn, XEMBED_ATOM)?;
-        let net_wm_name = intern(&conn, "_NET_WM_NAME")?;
-        let utf8_string = intern(&conn, "UTF8_STRING")?;
-        let wm_name = intern(&conn, "WM_NAME")?;
-        let string = intern(&conn, "STRING")?;
+        let selection_name = format!("{SELECTION_PREFIX}{screen_num}");
+        let [
+            selection,
+            opcode,
+            manager,
+            xembed,
+            net_wm_name,
+            utf8_string,
+            wm_name,
+            string,
+        ] = intern_array(
+            &conn,
+            false,
+            [
+                selection_name.as_str(),
+                OPCODE_ATOM,
+                MANAGER_ATOM,
+                XEMBED_ATOM,
+                "_NET_WM_NAME",
+                "UTF8_STRING",
+                "WM_NAME",
+                "STRING",
+            ],
+        )
+        .map_err(x11_error)?;
 
         // An input-only 1x1 window that exists to own the selection. It never maps.
         let owner = conn.generate_id().map_err(x11_error)?;
@@ -785,15 +803,6 @@ fn pick_visual(screen: &Screen) -> VisualPick {
                 argb: true,
             },
         )
-}
-
-fn intern(conn: &RustConnection, name: &str) -> FlameResult<u32> {
-    Ok(conn
-        .intern_atom(false, name.as_bytes())
-        .map_err(x11_error)?
-        .reply()
-        .map_err(x11_error)?
-        .atom)
 }
 
 /// Reads the 32-bit word at `at` in the connection's byte order. `None` if the event is short.

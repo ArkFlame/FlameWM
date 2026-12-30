@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
+use flamewm_x11_desktop::atoms::intern;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use rustix::time::Timespec;
@@ -28,14 +29,6 @@ const NOT_READY: &str = "clipboard owner did not become ready";
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn atom<C: Connection>(conn: &C, name: &[u8]) -> Result<Atom, String> {
-    conn.intern_atom(false, name)
-        .map_err(err)?
-        .reply()
-        .map(|a| a.atom)
-        .map_err(err)
-}
-
 /// `path` is read once and then no longer needed, so clipboard ownership is
 /// independent of subsequent screenshot file deletion or replacement. Blocks until
 /// another client takes CLIPBOARD.
@@ -200,7 +193,7 @@ fn wait_ready(
 pub fn spawn_owner(path: &Path, temporary: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(err)?;
     let (conn, screen) = x11rb::connect(None).map_err(err)?;
-    let selection = atom(&conn, b"CLIPBOARD")?;
+    let selection = intern(&conn, false, b"CLIPBOARD").map_err(err)?;
     let previous = conn
         .get_selection_owner(selection)
         .map_err(err)?

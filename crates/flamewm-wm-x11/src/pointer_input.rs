@@ -20,6 +20,7 @@ use std::sync::{Mutex, PoisonError};
 
 use flamewm_api::pointer_controls::PointerControls;
 use flamewm_api::settings::SettingsSnapshot;
+use flamewm_x11_desktop::atoms::intern_many;
 use x11rb::connection::RequestConnection;
 use x11rb::errors::{ParseError, ReplyError};
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -109,12 +110,11 @@ pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> 
         return Ok(());
     };
     let properties = property_writes(&live());
-    let float_atom = intern(conn, b"FLOAT")?;
-    let integer_atom = intern(conn, b"INTEGER")?;
-    let mut atoms = Vec::with_capacity(properties.len());
-    for property in &properties {
-        atoms.push(intern(conn, property.name)?);
-    }
+    let mut names: Vec<&[u8]> = vec![b"FLOAT", b"INTEGER"];
+    names.extend(properties.iter().map(|property| property.name));
+    let mut types = intern_many(conn, false, &names)?;
+    let atoms = types.split_off(2);
+    let (float_atom, integer_atom) = (types[0], types[1]);
     let devices = slave_pointers(&xi_reply(
         conn,
         &xi_request(opcode, XI_QUERY_DEVICE, &[0; 4]),
@@ -342,10 +342,6 @@ fn xi_reply(conn: &impl RequestConnection, request: &[u8]) -> Result<Vec<u8>, Re
 fn xinput_opcode(conn: &impl RequestConnection) -> Result<Option<u8>, ReplyError> {
     let reply = conn.query_extension(b"XInputExtension")?.reply()?;
     Ok(reply.present.then_some(reply.major_opcode))
-}
-
-fn intern(conn: &impl RequestConnection, name: &[u8]) -> Result<u32, ReplyError> {
-    Ok(conn.intern_atom(false, name)?.reply()?.atom)
 }
 
 /// Writes one property on `device` in replace mode. `format` is 8 or 32, and `data` holds the items.

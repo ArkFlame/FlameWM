@@ -698,6 +698,7 @@ dependencies = [
  "flamewm-dbus-reactor",
  "flamewm-integrations-linux",
  "flamewm-session-core",
+ "flamewm-x11-desktop",
  "rustix 1.1.6",
  "x11rb 0.14.0",
 ]
@@ -801,6 +802,7 @@ name = "flamewm-clipboard"
 version = "0.2.104"
 dependencies = [
  "flamewm-api",
+ "flamewm-x11-desktop",
  "rustix 1.1.6",
  "x11rb 0.14.0",
 ]
@@ -1170,6 +1172,7 @@ dependencies = [
  "flamewm-dbus-reactor",
  "flamewm-frame-source",
  "flamewm-session-core",
+ "flamewm-x11-desktop",
  "png",
  "rustix 1.1.6",
  "signal-hook",
@@ -1528,6 +1531,7 @@ dependencies = [
  "flamewm-api",
  "flamewm-dbus-reactor",
  "flamewm-reactor",
+ "flamewm-x11-desktop",
  "x11rb 0.14.0",
 ]
 
@@ -1536,6 +1540,7 @@ name = "flamewm-xsettings"
 version = "0.2.104"
 dependencies = [
  "flamewm-api",
+ "flamewm-x11-desktop",
  "rustix 1.1.6",
  "x11rb 0.14.0",
 ]

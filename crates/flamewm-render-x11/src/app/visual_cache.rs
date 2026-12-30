@@ -1,10 +1,9 @@
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::os::raw::c_ulong;
 
 use crate::external_drawable::match_argb32_visual;
 use crate::ffi::dynamic_library::DynamicLibrary;
-use crate::xlib::{Display, Visual, Window, XInternAtom};
+use crate::xlib::{Display, Visual, Window};
 
 use super::window_material;
 
@@ -234,9 +233,8 @@ pub(super) unsafe fn compositor_detection(
     // is not blocked for the duration of these X roundtrips.
     // SAFETY: forwarded from this function's contract.
     let backdrop = unsafe { window_material::read_compositor_backdrop(display, root) };
-    let name =
-        CString::new(format!("_NET_WM_CM_S{screen}")).expect("static compositor atom without NUL");
-    let atom = unsafe { XInternAtom(display, name.as_ptr(), 1) };
+    let name = format!("_NET_WM_CM_S{screen}");
+    let atom = super::intern_cached(display, &name, true);
     let compositor =
         atom != 0 && unsafe { crate::xlib_ext::XGetSelectionOwner(display, atom) } != 0;
     // Monotone per component: a previously observed `true` stays cached
