@@ -156,7 +156,12 @@ impl DesktopModel {
                 }
             }
         }
-        let mut occupied = reserved.clone();
+        // Each output keeps a resume point for the free-cell search: cells are only ever added
+        // while placing, so no cell before the cursor can become free again.
+        let mut occupied = reserved
+            .into_iter()
+            .map(|(output, cells)| (output, (cells, FreeCursor::default())))
+            .collect::<BTreeMap<_, _>>();
         let mut assigned = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
         let mut rebuilt = BTreeMap::new();
         for entry in entries {
@@ -179,8 +184,8 @@ impl DesktopModel {
                     position.cell = if !held_in_grid && output_assigned.insert(wanted) {
                         wanted
                     } else {
-                        let used = occupied.entry(position.output.clone()).or_default();
-                        let cell = first_free(used, *grid);
+                        let (used, cursor) = occupied.entry(position.output.clone()).or_default();
+                        let cell = first_free_from(used, *grid, cursor);
                         used.insert(cell);
                         output_assigned.insert(cell);
                         cell
@@ -189,8 +194,8 @@ impl DesktopModel {
                 position
             } else {
                 let grid = grids.get(default_output).copied().unwrap_or(fallback_grid);
-                let cells = occupied.entry(default_output.clone()).or_default();
-                let cell = first_free(cells, grid);
+                let (cells, cursor) = occupied.entry(default_output.clone()).or_default();
+                let cell = first_free_from(cells, grid, cursor);
                 cells.insert(cell);
                 assigned
                     .entry(default_output.clone())
@@ -252,13 +257,14 @@ impl DesktopModel {
 
     pub fn reflow(&mut self, output: &OutputId, grid: GridConfig) {
         let mut occupied = BTreeSet::new();
+        let mut cursor = FreeCursor::default();
         let paths = self
             .positions
             .iter()
             .filter_map(|(path, position)| (position.output == *output).then_some(path.clone()))
             .collect::<Vec<_>>();
         for path in paths {
-            let next = first_free(&occupied, grid);
+            let next = first_free_from(&occupied, grid, &mut cursor);
             occupied.insert(next);
             if let Some(position) = self.positions.get_mut(&path) {
                 position.cell = next;
@@ -319,20 +325,46 @@ impl DesktopDirResolver {
 
 #[must_use]
 pub fn first_free(occupied: &BTreeSet<Cell>, grid: GridConfig) -> Cell {
-    for column in 0..grid.columns.max(0) {
-        for row in 0..grid.rows.max(0) {
-            let cell = Cell::new(column, row);
-            if !occupied.contains(&cell) {
-                return cell;
+    first_free_from(occupied, grid, &mut FreeCursor::default())
+}
+
+/// Resume point of [`first_free_from`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FreeCursor {
+    column: i32,
+    row: i32,
+    overflow: Option<i32>,
+}
+
+/// [`first_free`] that resumes where the previous call stopped, so placing `n` entries costs one
+/// pass over the taken cells instead of `n` passes. Valid only while `occupied` grows and `grid`
+/// stays the same for this `cursor`.
+pub(crate) fn first_free_from(
+    occupied: &BTreeSet<Cell>,
+    grid: GridConfig,
+    cursor: &mut FreeCursor,
+) -> Cell {
+    let columns = grid.columns.max(0);
+    let rows = grid.rows.max(0);
+    if rows > 0 {
+        while cursor.column < columns {
+            while cursor.row < rows {
+                let cell = Cell::new(cursor.column, cursor.row);
+                if !occupied.contains(&cell) {
+                    return cell;
+                }
+                cursor.row += 1;
             }
+            cursor.row = 0;
+            cursor.column += 1;
         }
     }
     // Grid full: extend the desktop into the first column past the grid, row 0, and keep
     // the first free cell of that column run. `occupied` is finite, so this terminates.
-    (grid.columns.max(0)..=i32::MAX)
-        .map(|column| Cell::new(column, 0))
-        .find(|cell| !occupied.contains(cell))
-        .unwrap_or(Cell::new(0, 0))
+    let found = (cursor.overflow.unwrap_or(columns)..=i32::MAX)
+        .find(|column| !occupied.contains(&Cell::new(*column, 0)));
+    cursor.overflow = found;
+    found.map_or(Cell::new(0, 0), |column| Cell::new(column, 0))
 }
 
 /// Stable identity of a desktop entry. A UTF-8 path keeps its text. Any other path gets a

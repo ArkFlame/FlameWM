@@ -1423,3 +1423,7 @@ mod tests {
         loader.shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "bench_wallpaper.rs"]
+mod bench_wallpaper;

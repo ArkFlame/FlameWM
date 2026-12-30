@@ -2498,3 +2498,7 @@ mod rubber_tests {
         assert_eq!(selection.selected(), &reference_hits(&items, start));
     }
 }
+
+#[cfg(test)]
+#[path = "bench_rubber.rs"]
+mod bench_rubber;
