@@ -307,6 +307,11 @@ pub(super) fn sync_blue_light(
         match gamma_commit(device, crtc, gamma, curves.as_ref()) {
             Ok(()) => {
                 lut.applied = Some(intensity);
+                if lut.gain != gain {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: gamma brightness on crtc {crtc:?} now {gain}%",
+                    );
+                }
                 lut.gain = gain;
             }
             Err(step) => {
