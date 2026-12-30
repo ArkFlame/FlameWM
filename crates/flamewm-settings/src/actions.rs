@@ -158,6 +158,7 @@ pub(crate) enum SettingsAction {
     DisplayKeep,
     DisplayRevert,
     OpenUri(&'static str),
+    UpdateCheck,
     /// Opens the shared colour picker for one `#RRGGBB` setting.
     ColorPickerOpen(&'static str),
     ColorPickerClose,
@@ -795,6 +796,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     }
     if let Some(uri) = about_uri(action) {
         return Ok(SettingsAction::OpenUri(uri));
+    }
+    if action == "about.updates" {
+        return Ok(SettingsAction::UpdateCheck);
     }
     if let Some(rest) = action.strip_prefix("settings.theme.") {
         return parse_theme_action(rest);

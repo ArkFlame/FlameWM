@@ -75,6 +75,10 @@ fn about_links_map_to_the_fixed_product_uris_only() {
         ))
     ));
     assert!(crate::parse_action("about.other").is_err());
+    assert!(matches!(
+        crate::parse_action("about.updates"),
+        Ok(crate::SettingsAction::UpdateCheck)
+    ));
 }
 
 #[test]

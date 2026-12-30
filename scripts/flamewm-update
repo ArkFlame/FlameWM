@@ -4,10 +4,15 @@
 set -euo pipefail
 umask 077
 
-fail() { printf 'flamewm-update: %s\n' "$*" >&2; exit 1; }
+fail() {
+    printf 'flamewm-update: %s\n' "$*" >&2
+    [[ "${check:-0}" == 1 ]] && command -v zenity >/dev/null && zenity --error --no-markup --title='FlameWM update' --text="$*"
+    exit 1
+}
 usage() {
     cat <<'EOF'
 Usage
+  flamewm update [--check]
   flamewm update [--install-only]
   flamewm update --source DIR [--pull] [--install-only]
   flamewm update --package FILE [--install-only]
@@ -24,7 +29,7 @@ with live reload requires a new session before reload can be used.
 EOF
 }
 
-source_dir= package= mode= pull=0 install_only=0 reload_only=0
+source_dir= package= mode= pull=0 install_only=0 reload_only=0 check=0
 login_note='the window manager and compositor keep their current build until the next login'
 while (($#)); do
     case "$1" in
@@ -38,9 +43,42 @@ while (($#)); do
         --pull) pull=1; shift ;;
         --install-only) install_only=1; shift ;;
         --reload-only) reload_only=1; shift ;;
+        --check) check=1; shift ;;
         *) fail "unknown argument $1, see --help" ;;
     esac
 done
+if [[ "$check" == 1 ]]; then
+    [[ "$#" == 0 && -z "$mode" ]] || fail '--check cannot be combined with other options'
+    release_url=https://github.com/ArkFlame/flamewm/releases/latest
+    if [[ ! -r /etc/os-release ]] || ! . /etc/os-release || [[ "${ID:-}" != debian && "${ID_LIKE:-}" != *debian* && "${ID:-}" != ubuntu ]]; then
+        command -v xdg-open >/dev/null || fail 'xdg-open is required to open the release page'
+        xdg-open "$release_url"
+        exit
+    fi
+    for tool in curl jq dpkg-query dpkg; do command -v "$tool" >/dev/null || fail "$tool is required for update checks"; done
+    api=https://api.github.com/repos/ArkFlame/flamewm/releases/latest
+    release="$(curl --fail --silent --show-error --location --max-time 30 "$api")" || fail 'could not query GitHub releases'
+    tag="$(jq -er '.tag_name | select(type == "string" and length > 0)' <<<"$release")" || fail 'GitHub returned invalid release metadata'
+    version="${tag#v}"
+    [[ "$version" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]] || fail 'GitHub returned an invalid release version'
+    current="$(dpkg-query -W -f='${Version}' flamewm 2>/dev/null || true)"
+    if [[ -z "$current" ]] || dpkg --compare-versions "$version" gt "$current"; then
+        asset="flamewm_${version}_$(dpkg --print-architecture).deb"
+        asset_url="$(jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .browser_download_url' <<<"$release")" || fail "release $tag has no package for this architecture"
+        sums_url="$(jq -er '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' <<<"$release")" || fail "release $tag has no SHA256SUMS"
+        command -v sha256sum >/dev/null && command -v zenity >/dev/null || fail 'sha256sum and zenity are required to install updates'
+        dir="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-update.XXXXXXXX")"
+        trap 'rm -rf -- "$dir"' EXIT
+        curl --fail --silent --show-error --location --max-time 120 "$asset_url" -o "$dir/$asset" || fail 'package download failed'
+        curl --fail --silent --show-error --location --max-time 30 "$sums_url" -o "$dir/SHA256SUMS" || fail 'checksum download failed'
+        (cd "$dir" && grep -F "  $asset" SHA256SUMS | sha256sum --check --status) || fail 'package checksum verification failed'
+        zenity --question --title='FlameWM update' --text="Install FlameWM $version? The downloaded package checksum was verified." || exit 0
+        pkexec apt-get install "$dir/$asset" || fail 'package installation failed'
+    else
+        command -v zenity >/dev/null && zenity --info --title='FlameWM updates' --text='FlameWM is up to date.' || true
+    fi
+    exit
+fi
 [[ "$pull" == 0 || "$mode" == source ]] || fail '--pull requires --source'
 [[ "$reload_only" == 0 || ( -z "$mode" && "$install_only" == 0 ) ]] \
     || fail '--reload-only cannot be combined with installation options'

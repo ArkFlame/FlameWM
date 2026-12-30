@@ -534,6 +534,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 }
             }
             SettingsAction::OpenUri(uri) => self.start_open_uri(uri)?,
+            SettingsAction::UpdateCheck => {
+                std::process::Command::new("flamewm-update")
+                    .arg("--check")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|error| format!("could not start update check: {error}"))?;
+            }
         }
         Ok(())
     }
