@@ -470,3 +470,115 @@ fn bench_desktop_parse_variants() {
         }
     }
 }
+
+// ---- catalog_search10: production `ApplicationCatalog::search`. ----
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_catalog_search_variants() {
+    use flamewm_api::applications::DesktopApplication;
+
+    for scale in [100, 2000] {
+        let catalog = catalog(scale);
+        let entries = catalog.entries();
+        let fields = &catalog.search_fields;
+        for query in ["program9", "e", "zzzz"] {
+            let area = format!("catalog_search_{query}");
+            let expected = catalog.search(query);
+            let needle = query.as_bytes();
+            let pick = |matches: &dyn Fn(&str) -> bool| -> Vec<DesktopApplication> {
+                entries
+                    .iter()
+                    .zip(fields)
+                    .filter(|(_, haystack)| matches(haystack))
+                    .map(|(entry, _)| entry.application.clone())
+                    .collect()
+            };
+            // Horspool shift table for the whole-needle scan.
+            let mut shift = [needle.len(); 256];
+            for (i, &b) in needle[..needle.len() - 1].iter().enumerate() {
+                shift[usize::from(b)] = needle.len() - 1 - i;
+            }
+            macro_rules! variant {
+                ($name:expr, $body:expr) => {{
+                    assert_eq!($body, expected, "{}", $name);
+                    bench(&area, $name, scale, || {
+                        black_box($body);
+                    });
+                }};
+            }
+            variant!("byte_windows", {
+                pick(&|h| h.as_bytes().windows(needle.len()).any(|w| w == needle))
+            });
+            variant!("first_byte_then_prefix", {
+                pick(&|h| {
+                    let h = h.as_bytes();
+                    (0..h.len()).any(|i| h[i] == needle[0] && h[i..].starts_with(needle))
+                })
+            });
+            variant!("horspool", {
+                pick(&|h| {
+                    let h = h.as_bytes();
+                    let mut at = 0;
+                    while at + needle.len() <= h.len() {
+                        if &h[at..at + needle.len()] == needle {
+                            return true;
+                        }
+                        at += shift[usize::from(h[at + needle.len() - 1])];
+                    }
+                    false
+                })
+            });
+            variant!("split_fields", {
+                pick(&|h| h.split('\0').any(|field| field.contains(query)))
+            });
+            variant!("match_indices", {
+                pick(&|h| h.match_indices(query).next().is_some())
+            });
+            variant!("push_loop_presized", {
+                let mut out = Vec::with_capacity(entries.len());
+                for (entry, haystack) in entries.iter().zip(fields) {
+                    if haystack.contains(query) {
+                        out.push(entry.application.clone());
+                    }
+                }
+                out
+            });
+            variant!("indices_then_clone", {
+                let found: Vec<usize> = (0..fields.len())
+                    .filter(|&i| fields[i].contains(query))
+                    .collect();
+                found
+                    .into_iter()
+                    .map(|i| entries[i].application.clone())
+                    .collect::<Vec<_>>()
+            });
+            variant!("mask_then_clone", {
+                let mask: Vec<bool> = fields.iter().map(|h| h.contains(query)).collect();
+                entries
+                    .iter()
+                    .zip(mask)
+                    .filter(|(_, keep)| *keep)
+                    .map(|(entry, _)| entry.application.clone())
+                    .collect::<Vec<_>>()
+            });
+            variant!("two_threads", {
+                std::thread::scope(|scope| {
+                    let half = fields.len() / 2;
+                    let upper = scope.spawn(move || {
+                        (half..fields.len())
+                            .filter(|&i| fields[i].contains(query))
+                            .collect::<Vec<_>>()
+                    });
+                    let mut found: Vec<usize> =
+                        (0..half).filter(|&i| fields[i].contains(query)).collect();
+                    found.extend(upper.join().expect("search"));
+                    found
+                        .into_iter()
+                        .map(|i| entries[i].application.clone())
+                        .collect::<Vec<_>>()
+                })
+            });
+        }
+    }
+}

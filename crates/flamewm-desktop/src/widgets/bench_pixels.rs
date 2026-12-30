@@ -183,3 +183,344 @@ fn bench_history_graph() {
         );
     }
 }
+
+macro_rules! variant {
+    ($area:expr, $name:expr, $scale:expr, $expected:expr, $body:expr) => {{
+        assert_eq!($body, $expected, "{}", $name);
+        harness::bench($area, $name, $scale, || {
+            black_box($body);
+        });
+    }};
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_ring_pixels_variants() {
+    let ring = Rgb::new(239, 64, 72);
+    let track = Rgb::new(40, 40, 40);
+    for size in [60_u32, 120, 240] {
+        let thickness = size as f32 / 10.0;
+        let expected = ring_pixels(size, thickness, 63, ring, track);
+        let center = size as f32 / 2.0;
+        let half = (thickness / 2.0).clamp(0.5, center);
+        let radius = center - half - 0.5;
+        let fraction = f32::from(63_u8) / 100.0;
+        let cap = |angle: f32| {
+            let theta = angle * std::f32::consts::TAU;
+            (center + radius * theta.sin(), center - radius * theta.cos())
+        };
+        let (start, end) = (cap(0.0), cap(fraction));
+        let shade = |x: u32, y: u32| -> [u8; 4] {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (dx, dy) = (px - center, py - center);
+            let distance = (dx * dx + dy * dy).sqrt();
+            if (distance - radius).abs() > half + 1.5 {
+                return [0; 4];
+            }
+            let coverage = (half + 0.5 - (distance - radius).abs()).clamp(0.0, 1.0);
+            let near = |c: (f32, f32)| {
+                let (ex, ey) = (px - c.0, py - c.1);
+                (half + 0.5 - (ex * ex + ey * ey).sqrt()).clamp(0.0, 1.0)
+            };
+            let mut angle = dx.atan2(-dy) / std::f32::consts::TAU;
+            if angle < 0.0 {
+                angle += 1.0;
+            }
+            let on_arc = angle <= fraction;
+            let arc = if on_arc { coverage } else { 0.0 }.max(near(start).max(near(end)));
+            let under = coverage * (1.0 - arc);
+            let alpha = arc + under * 0.55;
+            if alpha <= 0.0 {
+                return [0; 4];
+            }
+            let mix = |a: u8, b: u8| {
+                ((f32::from(a) * arc + f32::from(b) * under * 0.55) / alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            [
+                mix(ring.red, track.red),
+                mix(ring.green, track.green),
+                mix(ring.blue, track.blue),
+                (alpha.min(1.0) * 255.0).round() as u8,
+            ]
+        };
+        let bytes = (size * size * 4) as usize;
+        let row = size as usize * 4;
+        let fill_row = |y: u32, line: &mut [u8], from: u32, to: u32| {
+            for x in from..to {
+                let at = x as usize * 4;
+                line[at..at + 4].copy_from_slice(&shade(x, y));
+            }
+        };
+        // Column range of the outer circle on one row, with a pixel of margin.
+        let span = |y: u32| {
+            let dy = y as f32 + 0.5 - center;
+            let outer = radius + half + 2.0;
+            let reach = (outer * outer - dy * dy).max(0.0).sqrt() + 1.0;
+            let from = (center - reach).max(0.0) as u32;
+            let to = ((center + reach) as u32 + 1).min(size);
+            (from, to)
+        };
+        let rows = |draw: &dyn Fn(u32, &mut [u8])| {
+            let mut out = vec![0_u8; bytes];
+            for (y, line) in (0..).zip(out.chunks_exact_mut(row)) {
+                draw(y, line);
+            }
+            out
+        };
+        let area = "ring-pixels";
+        let scale = size as usize;
+        variant!(area, "flat-map-collect", scale, expected, {
+            (0..size)
+                .flat_map(|y| (0..size).flat_map(move |x| shade(x, y)))
+                .collect::<Vec<u8>>()
+        });
+        variant!(area, "linear-index", scale, expected, {
+            (0..size * size)
+                .flat_map(|i| shade(i % size, i / size))
+                .collect::<Vec<u8>>()
+        });
+        variant!(area, "row-chunks", scale, expected, {
+            rows(&|y, line| fill_row(y, line, 0, size))
+        });
+        variant!(area, "row-outer-span", scale, expected, {
+            rows(&|y, line| {
+                let (from, to) = span(y);
+                fill_row(y, line, from, to);
+            })
+        });
+        variant!(area, "row-span-skip-hole", scale, expected, {
+            rows(&|y, line| {
+                let (from, to) = span(y);
+                let dy = y as f32 + 0.5 - center;
+                let inner = (radius - half - 2.0).max(0.0);
+                let hole = (inner * inner - dy * dy).max(0.0).sqrt() - 1.0;
+                if hole > 0.0 {
+                    fill_row(y, line, from, (center - hole).max(0.0) as u32 + 1);
+                    fill_row(y, line, (center + hole) as u32, to);
+                } else {
+                    fill_row(y, line, from, to);
+                }
+            })
+        });
+        variant!(area, "column-major", scale, expected, {
+            let mut out = vec![0_u8; bytes];
+            for x in 0..size {
+                for y in 0..size {
+                    let at = ((y * size + x) * 4) as usize;
+                    out[at..at + 4].copy_from_slice(&shade(x, y));
+                }
+            }
+            out
+        });
+        variant!(area, "words-then-flatten", scale, expected, {
+            let words: Vec<u32> = (0..size * size)
+                .map(|i| u32::from_le_bytes(shade(i % size, i / size)))
+                .collect();
+            words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<u8>>()
+        });
+        variant!(area, "sparse-scatter", scale, expected, {
+            let lit: Vec<(usize, [u8; 4])> = (0..size * size)
+                .map(|i| (i as usize * 4, shade(i % size, i / size)))
+                .filter(|(_, p)| p[3] != 0)
+                .collect();
+            let mut out = vec![0_u8; bytes];
+            for (at, pixel) in lit {
+                out[at..at + 4].copy_from_slice(&pixel);
+            }
+            out
+        });
+        variant!(area, "two-threads", scale, expected, {
+            std::thread::scope(|scope| {
+                let band = |from: u32, to: u32| {
+                    (from..to)
+                        .flat_map(|y| (0..size).flat_map(move |x| shade(x, y)))
+                        .collect::<Vec<u8>>()
+                };
+                let lower = scope.spawn(move || band(size / 2, size));
+                let mut out = band(0, size / 2);
+                out.extend(lower.join().expect("ring"));
+                out
+            })
+        });
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_analog_face_variants() {
+    let time = WallTime {
+        year: 2026,
+        month: 12,
+        day: 30,
+        weekday: 3,
+        hour: 10,
+        minute: 8,
+        second: 37,
+    };
+    let white = Rgb::new(255, 255, 255);
+    let accent = Rgb::new(239, 64, 72);
+    for size in [96_u32, 192, 384] {
+        let expected = analog_face_pixels(size, time, white, accent);
+        let side = size as f32;
+        let center = side / 2.0;
+        let radius = center - 1.0;
+        let turns = hand_turns(time);
+        let hands = [
+            (white, turns.hour, -0.12, 0.5, side * 0.028),
+            (white, turns.minute, -0.12, 0.78, side * 0.018),
+            (accent, turns.second, -0.25, 0.9, (side * 0.006).max(0.6)),
+            (white, 0.0, 0.0, 0.0, side * 0.035),
+        ]
+        .map(|(color, turn, from, to, half): (Rgb, f32, f32, f32, f32)| {
+            (
+                color,
+                face_point(center, turn, radius * from),
+                face_point(center, turn, radius * to),
+                half,
+            )
+        });
+        let layer = tick_layer(size, white);
+        // Inclusive pixel box of one hand: [x0, x1, y0, y1].
+        let boxes = hands.map(|(_, from, to, half)| {
+            let reach = half + 1.5;
+            let low = |a: f32, b: f32| ((a.min(b) - reach).max(0.0) as u32).min(size - 1);
+            let high = |a: f32, b: f32| ((a.max(b) + reach).max(0.0) as u32).min(size - 1);
+            [
+                low(from.0, to.0),
+                high(from.0, to.0),
+                low(from.1, to.1),
+                high(from.1, to.1),
+            ]
+        });
+        let pixel_at = |x: u32, y: u32| {
+            let mut pixel = layer.pixels[(y * size + x) as usize];
+            for &(color, from, to, half) in &hands {
+                let coverage = segment_coverage(x as f32 + 0.5, y as f32 + 0.5, from, to, half);
+                over(&mut pixel, color, coverage);
+            }
+            face_bytes(pixel)
+        };
+        let put = |out: &mut [u8], x: u32, y: u32| {
+            let at = ((y * size + x) * 4) as usize;
+            out[at..at + 4].copy_from_slice(&pixel_at(x, y));
+        };
+        let area = "analog-face";
+        let scale = size as usize;
+        variant!(area, "uncached-tick-layer", scale, expected, {
+            draw_hands(&tick_layer(size, white), &hands)
+        });
+        variant!(
+            area,
+            "held-layer-no-tls",
+            scale,
+            expected,
+            draw_hands(&layer, &hands)
+        );
+        variant!(area, "full-frame-composite", scale, expected, {
+            (0..size * size)
+                .flat_map(|i| pixel_at(i % size, i / size))
+                .collect::<Vec<u8>>()
+        });
+        variant!(area, "union-rectangle", scale, expected, {
+            let mut out = layer.bytes.clone();
+            let x0 = boxes.iter().map(|b| b[0]).min().unwrap_or(0);
+            let x1 = boxes.iter().map(|b| b[1]).max().unwrap_or(0);
+            let y0 = boxes.iter().map(|b| b[2]).min().unwrap_or(0);
+            let y1 = boxes.iter().map(|b| b[3]).max().unwrap_or(0);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    put(&mut out, x, y);
+                }
+            }
+            out
+        });
+        variant!(area, "visited-bitmap", scale, expected, {
+            let mut out = layer.bytes.clone();
+            let mut seen = vec![false; (size * size) as usize];
+            for b in boxes {
+                for y in b[2]..=b[3] {
+                    for x in b[0]..=b[1] {
+                        let at = (y * size + x) as usize;
+                        if !seen[at] {
+                            seen[at] = true;
+                            put(&mut out, x, y);
+                        }
+                    }
+                }
+            }
+            out
+        });
+        variant!(area, "sorted-index-list", scale, expected, {
+            let mut indices = Vec::new();
+            for b in boxes {
+                for y in b[2]..=b[3] {
+                    indices.extend((b[0]..=b[1]).map(|x| y * size + x));
+                }
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            let mut out = layer.bytes.clone();
+            for i in indices {
+                put(&mut out, i % size, i / size);
+            }
+            out
+        });
+        variant!(area, "per-row-span", scale, expected, {
+            let mut out = layer.bytes.clone();
+            for y in 0..size {
+                let covering = move || boxes.into_iter().filter(move |b| b[2] <= y && y <= b[3]);
+                if let (Some(x0), Some(x1)) = (
+                    covering().map(|b| b[0]).min(),
+                    covering().map(|b| b[1]).max(),
+                ) {
+                    for x in x0..=x1 {
+                        put(&mut out, x, y);
+                    }
+                }
+            }
+            out
+        });
+        variant!(area, "coverage-prefilter", scale, expected, {
+            let mut out = layer.bytes.clone();
+            for b in boxes {
+                for y in b[2]..=b[3] {
+                    for x in b[0]..=b[1] {
+                        let touched = hands.iter().any(|&(_, from, to, half)| {
+                            segment_coverage(x as f32 + 0.5, y as f32 + 0.5, from, to, half) > 0.0
+                        });
+                        if touched {
+                            put(&mut out, x, y);
+                        }
+                    }
+                }
+            }
+            out
+        });
+        variant!(area, "two-threads-full-frame", scale, expected, {
+            std::thread::scope(|scope| {
+                let pixels = &layer.pixels;
+                let band = move |from: u32, to: u32| {
+                    (from * size..to * size)
+                        .flat_map(|i| {
+                            let (px, py) = ((i % size) as f32 + 0.5, (i / size) as f32 + 0.5);
+                            let mut pixel = pixels[i as usize];
+                            for &(color, a, b, half) in &hands {
+                                over(&mut pixel, color, segment_coverage(px, py, a, b, half));
+                            }
+                            face_bytes(pixel)
+                        })
+                        .collect::<Vec<u8>>()
+                };
+                let lower = scope.spawn(move || band(size / 2, size));
+                let mut out = band(0, size / 2);
+                out.extend(lower.join().expect("face"));
+                out
+            })
+        });
+    }
+}
