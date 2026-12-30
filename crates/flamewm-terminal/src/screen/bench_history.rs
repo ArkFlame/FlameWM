@@ -95,3 +95,72 @@ fn bench_grid_rotate() {
         });
     }
 }
+
+/// The text buffer of an all-ASCII history line: char-by-char pushes against one exact-size byte copy, both ways.
+#[test]
+#[ignore = "benchmark"]
+fn bench_history_ascii_text() {
+    for cols in [80, 400] {
+        let source = line(cols, 0);
+        let mut text = String::with_capacity(cols);
+        bench("term_history_text_encode", "chars_push", cols, || {
+            text.clear();
+            text.extend(black_box(&source).iter().map(|cell| cell.ch));
+            black_box(&text);
+        });
+        let mut bytes = Vec::with_capacity(cols);
+        bench("term_history_text_encode", "ascii_bytes", cols, || {
+            bytes.clear();
+            bytes.extend(black_box(&source).iter().map(|cell| cell.ch as u8));
+            black_box(std::str::from_utf8(&bytes).is_ok());
+        });
+        let mut out = Line::with_capacity(cols);
+        let cell = |ch| Cell {
+            ch,
+            ..Cell::blank(Color::Default)
+        };
+        bench("term_history_text_decode", "chars", cols, || {
+            out.clear();
+            out.extend(black_box(text.as_str()).chars().map(cell));
+            black_box(&out);
+        });
+        bench("term_history_text_decode", "ascii_bytes", cols, || {
+            out.clear();
+            let text = black_box(text.as_str());
+            if text.is_ascii() {
+                out.extend(text.bytes().map(|byte| cell(char::from(byte))));
+            }
+            black_box(&out);
+        });
+    }
+}
+
+/// Writing one ASCII run into a row: indexed access against zipped slices.
+#[test]
+#[ignore = "benchmark"]
+fn bench_row_write() {
+    for cols in [80, 400] {
+        let text = vec![b'x'; cols];
+        let mut row = blank_line(cols, Color::Default);
+        let blank = Cell::blank(Color::Default);
+        bench("term_row_write", "indexed", cols, || {
+            let text = black_box(&text);
+            for offset in 0..text.len() {
+                row[offset] = Cell {
+                    ch: char::from(text[offset]),
+                    ..blank
+                };
+            }
+            black_box(&row);
+        });
+        bench("term_row_write", "zipped", cols, || {
+            for (cell, &byte) in row.iter_mut().zip(black_box(&text)) {
+                *cell = Cell {
+                    ch: char::from(byte),
+                    ..blank
+                };
+            }
+            black_box(&row);
+        });
+    }
+}

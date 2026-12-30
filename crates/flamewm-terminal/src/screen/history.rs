@@ -160,7 +160,16 @@ impl History {
             return Self::Plain(cells);
         }
         let mut text = free.text(text_len);
-        text.extend(line.iter().map(|cell| cell.ch));
+        // Every char is at least one byte, so equal counts mean all ASCII: the bytes are copied in one exact-size
+        // pass that vectorizes, where `String::extend` branches on the UTF-8 width of each char.
+        if text_len == line.len() {
+            let mut bytes = text.into_bytes();
+            bytes.extend(line.iter().map(|cell| cell.ch as u8));
+            // Never fails: every byte is ASCII.
+            text = String::from_utf8(bytes).unwrap_or_default();
+        } else {
+            text.extend(line.iter().map(|cell| cell.ch));
+        }
         match style {
             Some(current) if groups == 1 => Self::Uniform {
                 text,
@@ -257,25 +266,44 @@ impl History {
                 fg,
                 bg,
                 attrs,
-            } => out.extend(text.chars().map(|ch| Cell {
-                ch,
-                fg: *fg,
-                bg: *bg,
-                attrs: *attrs,
-                mark: 0,
-            })),
+            } => {
+                let cell = |ch| Cell {
+                    ch,
+                    fg: *fg,
+                    bg: *bg,
+                    attrs: *attrs,
+                    mark: 0,
+                };
+                // ASCII bytes have a known length, so the line is sized once and written without per-cell checks.
+                if text.is_ascii() {
+                    out.extend(text.bytes().map(|byte| cell(char::from(byte))));
+                } else {
+                    out.extend(text.chars().map(cell));
+                }
+            }
             Self::Packed { text, runs } => {
-                let mut chars = text.chars();
                 out.reserve(runs.iter().map(|run| run.len as usize).sum());
-                for run in runs {
-                    for _ in 0..run.len {
-                        out.push(Cell {
-                            ch: chars.next().unwrap_or(' '),
-                            fg: run.fg,
-                            bg: run.bg,
-                            attrs: run.attrs,
-                            mark: 0,
-                        });
+                let cell = |run: &StyleRun, ch| Cell {
+                    ch,
+                    fg: run.fg,
+                    bg: run.bg,
+                    attrs: run.attrs,
+                    mark: 0,
+                };
+                if text.is_ascii() {
+                    // One byte per cell: each run is a slice of the text. `pack_in` makes the run lengths add up to it.
+                    let mut rest = text.as_bytes();
+                    for run in runs {
+                        let (part, tail) = rest.split_at(rest.len().min(run.len as usize));
+                        out.extend(part.iter().map(|&byte| cell(run, char::from(byte))));
+                        rest = tail;
+                    }
+                } else {
+                    let mut chars = text.chars();
+                    for run in runs {
+                        for _ in 0..run.len {
+                            out.push(cell(run, chars.next().unwrap_or(' ')));
+                        }
                     }
                 }
             }
