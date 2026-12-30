@@ -403,6 +403,7 @@ impl SessionLockHandler for State {
         State::clear_forwarded_buttons();
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
+        crate::render::fail_screencopy_in_flight();
         self.refresh_cursor_status();
         self.foreign_toplevel_lock_changed();
         // The screensaver may turn the displays off sooner while locked.

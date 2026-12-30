@@ -492,7 +492,7 @@ fn xrgb_rows_into(
 
 /// `CLOCK_MONOTONIC` now, split the way `ready` expects. Same clock domain as the
 /// `wp_presentation` feedback and frame-callback stamps elsewhere in this crate.
-fn timestamp() -> (u32, u32, u32) {
+pub(crate) fn timestamp() -> (u32, u32, u32) {
     let now: Duration = Clock::<Monotonic>::new().now().into();
     split_timestamp_nanos(now.as_nanos() as u64)
 }
@@ -548,7 +548,13 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// transformed image in top-down order, and clients apply the transform the output advertises
 /// (`Flipped180` included). Reversing rows here made clients apply that flip a second time, so
 /// captures came back mirrored vertically.
-pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]) {
+pub fn serve(
+    pending: Vec<PendingCopy>,
+    width: u32,
+    height: u32,
+    stamp: (u32, u32, u32),
+    rgba: &[u8],
+) {
     // Dead frames take no pixels, so a readback whose copies all died skips the frame-sized
     // conversion entirely.
     let live = live_copies(pending);
@@ -560,10 +566,14 @@ pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]) {
             fail(live);
             return;
         }
-        // One capture instant for every frame of this readback: they all show the same pixels,
-        // and the clock read must not be repeated per queued client.
-        let (hi, lo, nsec) = timestamp();
+        // One capture instant for every frame of this readback: they all show the same pixels.
+        let (hi, lo, nsec) = stamp;
         for copy in live {
+            // A destroyed buffer must not be reported as filled.
+            if !copy.buffer.is_alive() {
+                copy.frame.failed();
+                continue;
+            }
             match write_buffer(&copy.buffer, width, height, xrgb.as_slice()) {
                 Ok(()) => {
                     copy.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
@@ -609,6 +619,29 @@ impl State {
     pub fn screencopy_output_size(&self) -> (u32, u32) {
         let size = self.physical_output_size();
         (size.w.max(0) as u32, size.h.max(0) as u32)
+    }
+
+    /// The size a new frame announces for `output`; (0, 0) when it has none.
+    fn output_capture_size(&self, output: &smithay::output::Output) -> (u32, u32) {
+        output.current_mode().map_or_else(
+            || {
+                if *output == self.output {
+                    self.screencopy_output_size()
+                } else {
+                    (0, 0)
+                }
+            },
+            |mode| (mode.size.w.max(0) as u32, mode.size.h.max(0) as u32),
+        )
+    }
+
+    /// [`Self::output_capture_size`] by name; `None` when no live output has it.
+    #[must_use]
+    pub(crate) fn screencopy_capture_size(&self, name: &str) -> Option<(u32, u32)> {
+        std::iter::once(&self.output)
+            .chain(self.output_handles.iter())
+            .find(|output| output.name() == name)
+            .map(|output| self.output_capture_size(output))
     }
 }
 
@@ -675,18 +708,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
                 let target = target_output
                     .map(smithay::output::Output::name)
                     .filter(|name| !name.is_empty());
-                let size = target_output.map_or((0, 0), |output| {
-                    output.current_mode().map_or_else(
-                        || {
-                            if *output == state.output {
-                                state.screencopy_output_size()
-                            } else {
-                                (0, 0)
-                            }
-                        },
-                        |mode| (mode.size.w.max(0) as u32, mode.size.h.max(0) as u32),
-                    )
-                });
+                let size = target_output.map_or((0, 0), |output| state.output_capture_size(output));
                 // An unknown or unnamed wl_output is refused.
                 let refused = locked || target.is_none() || !valid_capture_size(size.0, size.1);
                 let data = FrameData::for_output(
@@ -748,7 +770,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
                 }
                 // The render path drains these on the next paint; refuse copies beyond the bound
                 // so one client cannot queue frames faster than they can be served.
-                if !crate::state::has_paint_queue_room(state.screencopy_pending.len()) {
+                if !crate::state::has_paint_queue_room(
+                    state.screencopy_pending.len() + crate::render::screencopy_in_flight(),
+                ) {
                     if data.mark_failed() {
                         resource.failed();
                     }

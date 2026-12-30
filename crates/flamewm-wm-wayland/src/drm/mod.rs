@@ -3148,6 +3148,11 @@ impl Drm {
             None
         };
         self.log_gate(gate);
+        // Readbacks queued by an earlier paint are mapped here once their fence has signalled. Runs
+        // with no surfaces too, so copies of an unplugged output are refused.
+        if gate.is_none() {
+            render::collect_screencopy(state, &mut self.renderer);
+        }
         if fail_pending_when_gated(gate, || state.fail_pending_dmabufs())
             || self.surfaces.is_empty()
         {
