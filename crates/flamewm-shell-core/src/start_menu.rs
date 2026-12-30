@@ -331,6 +331,9 @@ struct StartEntry {
     /// Whether the application is in the stored Favorites list; kept in sync by
     /// `rebuild` and `set_favorites` so `admits` never scans the list.
     favorite: bool,
+    /// Position of this application in the (name, id) order, set by `rebuild`, so ranking breaks
+    /// ties with one integer compare instead of two string compares.
+    alpha: usize,
 }
 
 impl StartEntry {
@@ -353,6 +356,7 @@ impl StartEntry {
             category: StartCategory::from_application(application),
             bucket: bucket_for_application(application),
             favorite: false,
+            alpha: 0,
         }
     }
 
@@ -908,13 +912,8 @@ impl StartModel {
                     .map(|score| (index, score))
             })
             .collect();
-        ranked.sort_by(|(left, left_score), (right, right_score)| {
-            left_score
-                .cmp(right_score)
-                .then_with(|| self.entries[*left].name.cmp(&self.entries[*right].name))
-                .then_with(|| self.entries[*left].id.cmp(&self.entries[*right].id))
-                .then_with(|| left.cmp(right))
-        });
+        // `alpha` is unique per application, so an unstable sort has one possible result.
+        ranked.sort_unstable_by_key(|&(index, score)| (score, self.entries[index].alpha));
         let indices = ranked.into_iter().map(|(index, _)| index).collect();
         drop(cache);
         *self.search_cache.borrow_mut() =
@@ -960,6 +959,9 @@ impl StartModel {
         self.entries = self.applications.iter().map(StartEntry::build).collect();
         self.sync_favorite_flags();
         self.sorted = sorted_indices(&self.entries);
+        for (position, &index) in self.sorted.iter().enumerate() {
+            self.entries[index].alpha = position;
+        }
         self.generation = fresh_generation();
     }
 
@@ -1699,3 +1701,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bench_start_menu;

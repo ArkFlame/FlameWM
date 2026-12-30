@@ -17,6 +17,8 @@ use crate::projection::{PanelView, TaskbarItems};
 use crate::start::StartCategory;
 use crate::ShellSnapshot;
 
+#[cfg(test)]
+mod bench_document;
 mod icon_binding;
 mod icon_cache;
 mod metrics;

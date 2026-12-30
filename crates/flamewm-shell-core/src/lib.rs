@@ -814,3 +814,6 @@ mod tests {
         assert_eq!(calendar_popover_size(), Size::new(580, 476));
     }
 }
+
+#[cfg(test)]
+mod bench_panel;

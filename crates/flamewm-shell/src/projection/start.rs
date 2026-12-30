@@ -123,10 +123,8 @@ pub fn start_category_visible(
         StartCategory::Power => session_available(*session),
         StartCategory::Favorites => !model.favorites().is_empty(),
         StartCategory::All => true,
-        _ => model
-            .applications()
-            .iter()
-            .any(|application| application_matches_category(application, category)),
+        _ => (0..model.applications().len())
+            .any(|index| index_matches_category(model, index, category)),
     }
 }
 
@@ -516,13 +514,11 @@ pub fn start_selectable_window(
     first: usize,
     count: usize,
 ) -> Vec<bool> {
-    let rows = start_visible_results(model, category, query);
-    let end = first.saturating_add(count).min(rows.len());
-    rows.get(first..end)
-        .unwrap_or_default()
-        .iter()
-        .map(|&application| ProgramRow::App(application).is_selectable())
-        .collect()
+    let end = first
+        .saturating_add(count)
+        .min(start_visible_count(model, category, query));
+    // Every row of this list is an application row, and application rows are selectable.
+    vec![true; end.saturating_sub(first)]
 }
 
 #[must_use]
@@ -610,6 +606,7 @@ fn category_bucket(category: StartCategory) -> Option<StartBucket> {
     }
 }
 
+#[cfg(test)]
 fn application_matches_category(application: &DesktopApplication, category: StartCategory) -> bool {
     match category_bucket(category) {
         None => category == StartCategory::All,
@@ -620,6 +617,9 @@ fn application_matches_category(application: &DesktopApplication, category: Star
 
 #[cfg(test)]
 mod category_tests;
+
+#[cfg(test)]
+mod bench_start_view;
 
 #[cfg(test)]
 mod all_programs_tests {

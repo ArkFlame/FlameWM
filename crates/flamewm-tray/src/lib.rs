@@ -27,3 +27,6 @@ pub use registry::{ItemState, MAX_HOSTS, MAX_ITEMS, Registration, Registry, Regi
 pub use watcher::{
     ItemAction, LayoutReply, TrayWatcher, WATCHER_INTERFACE, WATCHER_NAME, WATCHER_PATH,
 };
+
+#[cfg(test)]
+mod bench_tray;
