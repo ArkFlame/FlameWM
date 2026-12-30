@@ -1,4 +1,5 @@
 //! Per-window decoration, extents, and move/resize state reads.
+use super::client_state::PropertyRequest;
 use super::*;
 
 /// `_NET_WM_MOVERESIZE` direction that asks the WM to cancel the move or resize in progress.
@@ -42,6 +43,22 @@ pub(super) fn refreshed_saved_rect(
     new: FrameExtents,
 ) -> RootRect {
     RootRect::from_legacy(refreshed_frame_rect(saved.to_legacy(), old, new))
+}
+
+pub(super) fn finish_decoration_hints<C: Connection>(
+    (motif, gtk): (PropertyRequest<'_, C>, PropertyRequest<'_, C>),
+) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
+    let values = |request: PropertyRequest<'_, C>| {
+        request
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                reply
+                    .value32()
+                    .map(std::iter::Iterator::collect::<Vec<u32>>)
+            })
+    };
+    (values(motif), values(gtk))
 }
 
 impl<C: Connection> Wm<'_, C> {
@@ -94,7 +111,18 @@ impl<C: Connection> Wm<'_, C> {
     /// GTK3/4 CSD (Firefox, GNOME apps) report client-drawn frames; Flame adds
     /// no titlebar, border or resize handles for them.
     pub(super) fn read_decoration(&self, window: Window, kind: WindowKind) -> Decoration {
-        let (motif, gtk) = self.read_raw_decoration_hints(window);
+        let (motif, gtk) = finish_decoration_hints(self.request_decoration_hints(window));
+        self.adopt_decoration_hints(window, kind, motif, gtk)
+    }
+
+    /// The decision half of `read_decoration`, for hints that are already read.
+    pub(super) fn adopt_decoration_hints(
+        &self,
+        window: Window,
+        kind: WindowKind,
+        motif: Option<Vec<u32>>,
+        gtk: Option<Vec<u32>>,
+    ) -> Decoration {
         let decoration = Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref());
         // Seed/refresh the raw-hint cache from this authoritative read. The
         // manage-time call is the seed, so a later unchanged `PropertyNotify`
@@ -159,7 +187,7 @@ impl<C: Connection> Wm<'_, C> {
     /// property is not read a second time. A missing cache entry counts
     /// as changed: the refresh seeds it. `read_cardinals` swallows reply
     /// errors as `None`, matching the `None` an absent property yields in
-    /// `read_raw_decoration_hints`.
+    /// `finish_decoration_hints`.
     pub(super) fn decoration_hint_changed_value(
         &self,
         client: Window,
@@ -187,44 +215,28 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
-    fn read_raw_decoration_hints(&self, window: Window) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
-        // Both hint requests are sent before either reply is awaited: one round trip, not two.
-        let motif_cookie = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.motif_wm_hints,
-                AtomEnum::ANY,
-                0,
-                5,
-            )
-            .ok();
-        let gtk_cookie = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atoms.gtk_frame_extents,
-                AtomEnum::ANY,
-                0,
-                4,
-            )
-            .ok();
-        let motif = motif_cookie
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| {
-                reply
-                    .value32()
-                    .map(std::iter::Iterator::collect::<Vec<u32>>)
-            });
-        let gtk = gtk_cookie
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| {
-                reply
-                    .value32()
-                    .map(std::iter::Iterator::collect::<Vec<u32>>)
-            });
+    /// The `_MOTIF_WM_HINTS` and `_GTK_FRAME_EXTENTS` requests. Both are sent before either
+    /// reply is awaited: one round trip, not two.
+    pub(super) fn request_decoration_hints(
+        &self,
+        window: Window,
+    ) -> (PropertyRequest<'_, C>, PropertyRequest<'_, C>) {
+        let motif = self.conn.get_property(
+            false,
+            window,
+            self.atoms.motif_wm_hints,
+            AtomEnum::ANY,
+            0,
+            5,
+        );
+        let gtk = self.conn.get_property(
+            false,
+            window,
+            self.atoms.gtk_frame_extents,
+            AtomEnum::ANY,
+            0,
+            4,
+        );
         (motif, gtk)
     }
 

@@ -452,37 +452,18 @@ impl<C: Connection> Wm<'_, C> {
         &self,
         client: Window,
     ) -> (Option<chrome::IconImage>, Option<String>) {
-        match self.read_net_wm_icon(client) {
-            Ok(Some(icon)) => (Some(icon), None),
-            Ok(None) => (None, Some("native-icon-absent".to_owned())),
-            Err(reason) => (None, Some(reason.to_owned())),
-        }
+        native_frame_icon(finish_net_wm_icon(self.request_net_wm_icon(client)))
     }
 
-    pub(super) fn read_net_wm_icon(
-        &self,
-        client: Window,
-    ) -> Result<Option<chrome::IconImage>, &'static str> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                client,
-                self.atoms.net_wm_icon,
-                AtomEnum::CARDINAL,
-                0,
-                chrome::MAX_ICON_CARDINALS,
-            )
-            .map_err(|_| "get-property-failed")?
-            .reply()
-            .map_err(|_| "get-property-reply-failed")?;
-        let cardinals = reply.value32().map_or_else(Vec::new, Iterator::collect);
-        if cardinals.is_empty() {
-            return Ok(None);
-        }
-        chrome::parse_net_wm_icon(&cardinals)
-            .map(Some)
-            .ok_or("invalid-payload")
+    pub(super) fn request_net_wm_icon(&self, client: Window) -> PropertyRequest<'_, C> {
+        self.conn.get_property(
+            false,
+            client,
+            self.atoms.net_wm_icon,
+            AtomEnum::CARDINAL,
+            0,
+            chrome::MAX_ICON_CARDINALS,
+        )
     }
 
     /// Parsed `WM_CLASS` identity (instance, class) for one client. The raw
@@ -490,8 +471,27 @@ impl<C: Connection> Wm<'_, C> {
     /// class second. Cached on the owner at manage time; paint never reads
     /// the property.
     pub(super) fn wm_identity(&self, client: Window) -> (String, String) {
-        let raw = read_full_property(
+        self.finish_wm_identity(client, self.request_wm_class(client))
+    }
+
+    pub(super) fn request_wm_class(&self, client: Window) -> PropertyRequest<'_, C> {
+        request_property_page(
             self.conn,
+            client,
+            AtomEnum::WM_CLASS.into(),
+            AtomEnum::STRING.into(),
+            0,
+        )
+    }
+
+    pub(super) fn finish_wm_identity(
+        &self,
+        client: Window,
+        first: PropertyRequest<'_, C>,
+    ) -> (String, String) {
+        let raw = finish_full_property(
+            self.conn,
+            first,
             client,
             AtomEnum::WM_CLASS.into(),
             AtomEnum::STRING.into(),
@@ -502,37 +502,66 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn read_title(&self, client: Window) -> Result<String, ReplyError> {
-        let utf8 = read_full_property(
+        // The legacy WM_NAME is requested only when _NET_WM_NAME is empty. Modern clients set the
+        // UTF-8 name, so a title notify costs one GetProperty instead of two; the fallback then
+        // adds one round trip only for the clients that need it.
+        self.finish_title(client, self.request_net_wm_name(client), || {
+            wm_name_bytes(self.request_wm_name(client))
+        })
+    }
+
+    pub(super) fn request_net_wm_name(&self, client: Window) -> PropertyRequest<'_, C> {
+        request_property_page(
             self.conn,
             client,
             self.atoms.net_wm_name,
             self.atoms.utf8_string,
+            0,
+        )
+    }
+
+    pub(super) fn request_wm_name(&self, client: Window) -> PropertyRequest<'_, C> {
+        self.conn
+            .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)
+    }
+
+    pub(super) fn finish_title(
+        &self,
+        client: Window,
+        first: PropertyRequest<'_, C>,
+        wm_name: impl FnOnce() -> Result<Vec<u8>, ReplyError>,
+    ) -> Result<String, ReplyError> {
+        let utf8 = finish_full_property(
+            self.conn,
+            first,
+            client,
+            self.atoms.net_wm_name,
+            self.atoms.utf8_string,
         )?;
-        // The legacy WM_NAME is requested only when _NET_WM_NAME is empty. Modern clients set the
-        // UTF-8 name, so a title notify costs one GetProperty instead of two; the fallback then
-        // adds one round trip only for the clients that need it.
-        let value = title_bytes_or_fallback(utf8, || -> Result<Vec<u8>, ReplyError> {
-            Ok(self
-                .conn
-                .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?
-                .reply()?
-                .value)
-        })?;
+        let value = title_bytes_or_fallback(utf8, wm_name)?;
         Ok(title_text(&value))
     }
 
     pub(super) fn read_transient_for(&self, client: Window) -> Result<Option<Window>, ReplyError> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                client,
-                AtomEnum::WM_TRANSIENT_FOR,
-                AtomEnum::WINDOW,
-                0,
-                1,
-            )?
-            .reply()?;
+        self.finish_transient_for(self.request_transient_for(client))
+    }
+
+    pub(super) fn request_transient_for(&self, client: Window) -> PropertyRequest<'_, C> {
+        self.conn.get_property(
+            false,
+            client,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        )
+    }
+
+    pub(super) fn finish_transient_for(
+        &self,
+        request: PropertyRequest<'_, C>,
+    ) -> Result<Option<Window>, ReplyError> {
+        let reply = request?.reply()?;
         Ok(reply
             .value32()
             .and_then(|mut values| values.next())
@@ -560,21 +589,67 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn read_hints(&self, client: Window) -> ClientSizeHints {
-        self.conn
-            .get_property(
-                false,
-                client,
-                AtomEnum::WM_NORMAL_HINTS,
-                AtomEnum::ANY,
-                0,
-                18,
-            )
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| reply.value32().map(std::iter::Iterator::collect::<Vec<_>>))
-            .map_or_else(ClientSizeHints::default, |values| {
-                ClientSizeHints::parse(&values)
-            })
+        finish_hints(self.request_hints(client))
+    }
+
+    pub(super) fn request_hints(&self, client: Window) -> PropertyRequest<'_, C> {
+        self.conn.get_property(
+            false,
+            client,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::ANY,
+            0,
+            18,
+        )
+    }
+}
+
+/// A sent `GetProperty`, or the error that kept it from being sent.
+pub(super) type PropertyRequest<'c, C> = Result<
+    x11rb::cookie::Cookie<'c, C, x11rb::protocol::xproto::GetPropertyReply>,
+    x11rb::errors::ConnectionError,
+>;
+
+pub(super) fn finish_hints<C: Connection>(request: PropertyRequest<'_, C>) -> ClientSizeHints {
+    request
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| reply.value32().map(std::iter::Iterator::collect::<Vec<_>>))
+        .map_or_else(ClientSizeHints::default, |values| {
+            ClientSizeHints::parse(&values)
+        })
+}
+
+pub(super) fn wm_name_bytes<C: Connection>(
+    request: PropertyRequest<'_, C>,
+) -> Result<Vec<u8>, ReplyError> {
+    Ok(request?.reply()?.value)
+}
+
+pub(super) fn finish_net_wm_icon<C: Connection>(
+    request: PropertyRequest<'_, C>,
+) -> Result<Option<chrome::IconImage>, &'static str> {
+    let reply = request
+        .map_err(|_| "get-property-failed")?
+        .reply()
+        .map_err(|_| "get-property-reply-failed")?;
+    let cardinals = reply.value32().map_or_else(Vec::new, Iterator::collect);
+    if cardinals.is_empty() {
+        return Ok(None);
+    }
+    chrome::parse_net_wm_icon(&cardinals)
+        .map(Some)
+        .ok_or("invalid-payload")
+}
+
+/// The frame icon and, when there is none, why.
+pub(super) fn native_frame_icon(
+    icon: Result<Option<chrome::IconImage>, &'static str>,
+) -> (Option<chrome::IconImage>, Option<String>) {
+    match icon {
+        Ok(Some(icon)) => (Some(icon), None),
+        Ok(None) => (None, Some("native-icon-absent".to_owned())),
+        Err(reason) => (None, Some(reason.to_owned())),
     }
 }
 
@@ -605,19 +680,43 @@ pub(super) fn read_full_property<C: Connection>(
     property: Atom,
     property_type: Atom,
 ) -> Result<Vec<u8>, ReplyError> {
+    let first = request_property_page(conn, window, property, property_type, 0);
+    finish_full_property(conn, first, window, property, property_type)
+}
+
+fn request_property_page<C: Connection>(
+    conn: &C,
+    window: Window,
+    property: Atom,
+    property_type: Atom,
+    offset: u32,
+) -> PropertyRequest<'_, C> {
+    conn.get_property(
+        false,
+        window,
+        property,
+        property_type,
+        offset,
+        PROPERTY_PAGE_UNITS,
+    )
+}
+
+/// `read_full_property` whose first page was already requested.
+fn finish_full_property<C: Connection>(
+    conn: &C,
+    first: PropertyRequest<'_, C>,
+    window: Window,
+    property: Atom,
+    property_type: Atom,
+) -> Result<Vec<u8>, ReplyError> {
+    let mut first = Some(first);
     assemble_property_pages(
         PROPERTY_CAP_BYTES,
         |offset| -> Result<(Vec<u8>, u32), ReplyError> {
-            let reply = conn
-                .get_property(
-                    false,
-                    window,
-                    property,
-                    property_type,
-                    offset,
-                    PROPERTY_PAGE_UNITS,
-                )?
-                .reply()?;
+            let request = first.take().unwrap_or_else(|| {
+                request_property_page(conn, window, property, property_type, offset)
+            });
+            let reply = request?.reply()?;
             Ok((reply.value, reply.bytes_after))
         },
     )

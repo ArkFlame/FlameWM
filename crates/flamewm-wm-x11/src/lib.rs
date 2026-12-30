@@ -2,6 +2,8 @@
 
 mod animation;
 mod atoms;
+#[cfg(test)]
+mod bench_event_pump;
 mod blue_light;
 mod chrome;
 mod classifier;

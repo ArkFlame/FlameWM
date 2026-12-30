@@ -1,3 +1,4 @@
+use super::client_state::PropertyRequest;
 use super::event_errors::{event_error_fate, survive_or_propagate};
 use super::raw_keys::is_escape_chord;
 use super::window_ops::{FrameMapReason, set_frame_mapped};
@@ -1286,21 +1287,21 @@ impl<C: Connection> Wm<'_, C> {
 
     /// The `_NET_WM_STATE` atoms `client` currently carries.
     pub(super) fn read_net_wm_state(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
+        finish_net_wm_state(self.request_net_wm_state(client))
+    }
+
+    pub(super) fn request_net_wm_state(&self, client: Window) -> PropertyRequest<'_, C> {
         // EWMH defines about 15 states; a client can grow the property to tens of MiB and it is
         // re-read on every notify, so only a bounded prefix is read. The cap is generous enough
         // that a real list is never truncated before `update_demands_attention` rewrites it.
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                client,
-                self.atoms.net_wm_state,
-                AtomEnum::ATOM,
-                0,
-                MAX_WM_STATE_ATOMS,
-            )?
-            .reply()?;
-        Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
+        self.conn.get_property(
+            false,
+            client,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            0,
+            MAX_WM_STATE_ATOMS,
+        )
     }
 
     /// Sets `_NET_WM_STATE_DEMANDS_ATTENTION` to `next(current)`. The property and the window
@@ -1725,6 +1726,13 @@ fn switch_target(
     topmost_first
         .into_iter()
         .find(|&client| Some(client) != active && eligible(client))
+}
+
+pub(super) fn finish_net_wm_state<C: Connection>(
+    request: PropertyRequest<'_, C>,
+) -> Result<Vec<Atom>, ReplyError> {
+    let reply = request?.reply()?;
+    Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
 }
 
 /// Accepts the first value only for an actual CARDINAL property.

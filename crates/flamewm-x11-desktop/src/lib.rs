@@ -26,6 +26,8 @@ pub use session::*;
 mod lock;
 pub use lock::*;
 
+#[cfg(test)]
+mod bench_shortcuts;
 pub mod shared;
 pub mod shortcuts;
 

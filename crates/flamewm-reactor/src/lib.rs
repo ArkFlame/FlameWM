@@ -22,6 +22,8 @@ pub use calloop::ping::Ping;
 
 pub mod pidfd;
 
+#[cfg(test)]
+mod bench_timeline;
 pub mod child_pipe;
 pub mod timeline;
 pub use child_pipe::ChildPipe;
