@@ -35,6 +35,8 @@ use smithay::wayland::shell::wlr_layer::Layer;
 mod backdrop;
 mod backdrop_tiles;
 mod backing_element;
+#[cfg(test)]
+mod bench_elements;
 mod blue_light_element;
 mod blur;
 mod dock_backdrop;

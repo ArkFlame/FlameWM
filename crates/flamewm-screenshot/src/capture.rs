@@ -1221,7 +1221,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod bench_capture;
+pub(crate) mod bench_capture;
 
 #[cfg(test)]
 mod swizzle_tests {
