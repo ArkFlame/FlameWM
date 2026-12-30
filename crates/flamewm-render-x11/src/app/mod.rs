@@ -48,6 +48,7 @@ mod gpu_frame;
 mod images;
 mod paranoid_damage;
 mod xdnd;
+pub use xdnd::pointer_over_foreign_window;
 pub(crate) use images::{upload_argb32_image, upload_opaque_argb32_image};
 mod caches;
 mod coverage_mask;

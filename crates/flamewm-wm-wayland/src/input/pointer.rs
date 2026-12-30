@@ -992,6 +992,30 @@ impl State {
         // collected for, before that surface's leave/enter. Non-libinput callers (warp, hover refocus,
         // keyboard-driven capture) reach here without the `handle_input` flush, so flush here too.
         self.flush_relative_motion();
+        // An X file drag over a native window becomes a compositor drag, which follows the surface
+        // really under the pointer rather than the one the button was pressed on.
+        let mut focus = focus;
+        let mut client = client;
+        let held = self.xdnd.is_some() && PRESSED_BUTTONS.with(|held| !held.borrow().is_empty());
+        // A press on the X desktop may become an icon drag, which needs the native hover too.
+        let from_desktop = held
+            && self
+                .seat
+                .get_pointer()
+                .and_then(|pointer| pointer.current_focus())
+                .is_some_and(|origin| {
+                    self.unmanaged
+                        .iter()
+                        .any(|u| u.below && u.surface.wl_surface().as_ref() == Some(&origin))
+                });
+        if from_desktop || self.xdnd.as_ref().is_some_and(|bridge| bridge.active()) {
+            let hover = self.pointer_target(location);
+            let surface = hover.focus.as_ref().map(|(surface, _)| surface);
+            if self.xdnd_motion(held, surface, location, time) {
+                focus = hover.focus;
+                client = hover.client_point;
+            }
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };

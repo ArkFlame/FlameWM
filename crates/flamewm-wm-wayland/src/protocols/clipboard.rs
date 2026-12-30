@@ -233,6 +233,12 @@ impl Deref for Payload {
     }
 }
 
+impl From<Vec<u8>> for Payload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
 impl Drop for Payload {
     fn drop(&mut self) {
         wipe_buffer(&mut self.0);

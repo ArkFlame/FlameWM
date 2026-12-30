@@ -1593,6 +1593,7 @@ struct X11SetupOutput {
     wm: PreparedX11Wm,
     /// `None` when the property connection failed; the session then runs without Dock properties.
     props: Option<Props>,
+    xdnd: Option<crate::xdnd_bridge::XdndBridge>,
     /// Diagnostic lines, printed on the loop in the order the inline setup printed them.
     diagnostics: Vec<String>,
 }
@@ -1699,9 +1700,23 @@ fn run_x11_setup(
             None
         }
     };
+    let xdnd = match crate::xdnd_bridge::XdndBridge::connect(display) {
+        Ok(bridge) => {
+            let socket = bridge
+                .socket()
+                .map_err(|error| format!("XDND socket could not be duplicated: {error}"))?;
+            hold_socket(sockets, socket)?;
+            Some(bridge)
+        }
+        Err(error) => {
+            diagnostics.push(format!("flamewm-wayland: XDND bridge unavailable: {error}"));
+            None
+        }
+    };
     Ok(X11SetupOutput {
         wm,
         props,
+        xdnd,
         diagnostics,
     })
 }
@@ -1888,6 +1903,9 @@ impl State {
                     crate::startup_diag::elapsed_ms()
                 );
                 self.xwayland_ready(wm, display, output.props);
+                if let Some(bridge) = output.xdnd {
+                    self.attach_xdnd_bridge(bridge);
+                }
             }
             Err(error) => self.xwayland_unavailable(error),
         }
@@ -3921,6 +3939,7 @@ impl XwmHandler for State {
         // The duplicated calloop fd observes peer closure and removes its source; dropping Props
         // here also prevents a late queued property event from mutating state after XWayland ends.
         self.props = None;
+        self.xdnd = None;
         // The shell, the desktop and most applications were X11 clients of that server: staying up
         // leaves a black screen with a pointer. Ending the session returns to the login screen.
         flamewm_api::diag_eprintln!("flamewm-wayland: XWayland is gone; ending the session");

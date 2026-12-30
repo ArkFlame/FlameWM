@@ -181,6 +181,10 @@ impl RuntimeImage {
 
 pub trait UiDocumentAccess {
     fn text(&mut self, id: &str, text: String) -> Result<(), String>;
+    /// Starts a modal XDND drag of `paths`; only windows opened with file drop support can.
+    fn begin_file_drag(&mut self, _paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+        Err("window was not opened with file drop support".into())
+    }
     /// Asks the window to close itself, as its close button does. The window loop applies it after
     /// the event, so a key handler never tears the window down mid-dispatch.
     fn request_close(&mut self) {}
@@ -763,6 +767,11 @@ fn set_focus_in(document: &mut RuntimeDocument, id: Option<&str>) -> Result<(), 
 
 impl UiDocumentAccess for UiDocumentView<'_> {
     document_access_methods!();
+
+    fn begin_file_drag(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+        // The inherent method wins over this trait method in path syntax.
+        UiDocumentView::begin_file_drag(self, paths)
+    }
 
     fn request_close(&mut self) {
         self.document.request_close();

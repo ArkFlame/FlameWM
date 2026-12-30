@@ -27,6 +27,7 @@ unsafe extern "C" {
         owner: Window,
         time: Time,
     ) -> c_int;
+    pub fn XClearWindow(display: *mut Display, window: Window) -> c_int;
     pub fn XGetSelectionOwner(display: *mut Display, selection: Atom) -> Window;
     pub fn XGetWindowProperty(
         display: *mut Display,
