@@ -3564,6 +3564,7 @@ impl XwmHandler for State {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let _step = crate::loop_turn::timed("x11_map");
         let xid = window.window_id();
         // A client can repeat a map request while the window is already in the model. Regranting
         // it reissues MapWindow plus WM_STATE and creates duplicate managed/unmanaged entries.
@@ -3596,6 +3597,7 @@ impl XwmHandler for State {
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        let _step = crate::loop_turn::timed("x11_map_override");
         let xid = window.window_id();
         // Popups, menus and tooltips map frequently. A repeated MapNotify for the same XID needs
         // no new property read, watch, strut reflow or restack.
@@ -3624,6 +3626,7 @@ impl XwmHandler for State {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        let _step = crate::loop_turn::timed("x11_property");
         match property {
             WmWindowProperty::MotifHints => self.sync_x11_decoration(&window),
             // smithay has already re-read `_NET_WM_NAME`/`WM_NAME` into the surface before this call. Titles were

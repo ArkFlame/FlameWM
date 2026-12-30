@@ -119,6 +119,7 @@ mod lock_cover;
 mod lock_global;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 mod logind;
+mod loop_turn;
 mod marquee;
 mod model;
 mod output_brightness;
@@ -660,6 +661,7 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
         Generic::new(poll_fd, Interest::READ, Mode::Level),
         move |_, _, state| {
             let _span = profile::wayland_dispatch();
+            let _step = loop_turn::timed("wayland_dispatch");
             dispatch_display.borrow_mut().dispatch_clients(state)?;
             // A dead locker's surface is removed by this dispatch's client disconnect, which pings nothing.
             session_lock::wake_supervisor_after_client_dispatch();
@@ -948,16 +950,24 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
         // Arm the acquire fences of commits dispatched this turn. Never tie this to a paint: a blocked
         // commit requests no redraw, so with nothing else damaging the screen it would stay blocked.
         #[cfg(feature = "drm")]
-        drm::sync::drain_pending_sources(&sync_handle, state);
+        {
+            let _step = loop_turn::timed("drain_sync");
+            drm::sync::drain_pending_sources(&sync_handle, state);
+        }
         let flush_span = profile::wayland_flush();
+        let flush_step = loop_turn::timed("flush_clients");
         let _ = state.display.flush_clients();
+        drop(flush_step);
         drop(flush_span);
         // A capture change that arrived inside smithay's pointer dispatch re-syncs here, outside it.
         if state.drain_capture_resync() {
             state.request_cursor_paint();
         }
         // Publishes EWMH/ICCCM minimized state for XWayland windows after any model change this turn.
-        state.sync_x11_minimized();
+        {
+            let _step = loop_turn::timed("x11_minimized");
+            state.sync_x11_minimized();
+        }
         if let Some(service) = state.control.clone() {
             service.after_dispatch(state);
             if let (Some(emitter), Some(snapshot)) =
@@ -967,7 +977,12 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
             }
         }
         if let Some(emitter) = resource.as_mut() {
+            let _step = loop_turn::timed("resource_emit");
             emitter.emit(state);
+        }
+        #[cfg(feature = "drm")]
+        if let Some(turn) = loop_turn::end() {
+            drm::slow_frame::note_turn(turn);
         }
     });
     // Runs on the loop error path too, before backend teardown: release everything we may hold.
