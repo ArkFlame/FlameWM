@@ -932,10 +932,17 @@ enum PressFocus {
     Skip,
 }
 
-fn press_focus_action(active: Option<Window>, client: Window, button: u8) -> PressFocus {
+/// While another window is fullscreen the active client may be stacked under it (the fullscreen
+/// transition restacks without moving focus), so its press takes the full raising path.
+fn press_focus_action(
+    active: Option<Window>,
+    client: Window,
+    button: u8,
+    other_fullscreen: bool,
+) -> PressFocus {
     if !matches!(button, 1..=3) {
         PressFocus::Skip
-    } else if should_focus_on_press(active, client) {
+    } else if other_fullscreen || should_focus_on_press(active, client) {
         PressFocus::Focus
     } else {
         PressFocus::Reassert
