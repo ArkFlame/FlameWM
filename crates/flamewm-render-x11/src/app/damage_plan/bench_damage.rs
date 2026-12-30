@@ -49,46 +49,6 @@ fn recoloured(count: usize, changes: usize) -> Vec<PaintCommand> {
 /// Commands, changed commands.
 const CASES: [(usize, usize); 4] = [(200, 1), (200, 16), (2000, 1), (2000, 24)];
 
-/// Quadratic-table LCS over the middle left after trimming: the textbook alternative to Myers.
-fn lcs_table(old: &[PaintCommand], new: &[PaintCommand]) -> usize {
-    let (a, b) = changed_command_spans(old, new);
-    let mut row = vec![0u32; b.len() + 1];
-    for x in a {
-        let mut diagonal = 0;
-        for (j, y) in b.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = if x == y {
-                diagonal + 1
-            } else {
-                above.max(row[j])
-            };
-            diagonal = above;
-        }
-    }
-    row[b.len()] as usize
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_command_lcs() {
-    for (count, changes) in CASES {
-        let old = scene(count);
-        let mut new = recoloured(count, changes);
-        // One insertion shifts every later command, which defeats index pairing.
-        new.insert(1, fill(5, 90));
-        let variant = |name: &str| format!("{name}_changes{changes}");
-        harness::bench("command_lcs", &variant("current"), count, || {
-            black_box(unmatched_command_flags(black_box(&old), black_box(&new)));
-        });
-        harness::bench("command_lcs", &variant("lcs_table"), count, || {
-            black_box(lcs_table(black_box(&old), black_box(&new)));
-        });
-        harness::bench("command_lcs", &variant("trim_only"), count, || {
-            black_box(changed_command_spans(black_box(&old), black_box(&new)));
-        });
-    }
-}
-
 /// Changed bounds deduplicated through a hash set instead of `Vec::contains`.
 fn regions_hashed(old: &[PaintCommand], new: &[PaintCommand]) -> Option<Vec<PixelRegion>> {
     let mut seen = HashSet::new();
@@ -105,35 +65,6 @@ fn regions_hashed(old: &[PaintCommand], new: &[PaintCommand]) -> Option<Vec<Pixe
         }
     }
     Some(disjoint_union(regions))
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_command_diff() {
-    for (count, changes) in [(200, 1), (200, 32), (2000, 32), (2000, 1000)] {
-        let old = scene(count);
-        let new = recoloured(count, changes);
-        let variant = |name: &str| format!("{name}_changes{changes}");
-        harness::bench("command_diff", &variant("current_union"), count, || {
-            black_box(diff_commands_at(
-                black_box(&old),
-                black_box(&new),
-                VIEWPORT,
-                1.0,
-            ));
-        });
-        harness::bench("command_diff", &variant("current_regions"), count, || {
-            black_box(diff_command_regions_at(
-                black_box(&old),
-                black_box(&new),
-                VIEWPORT,
-                1.0,
-            ));
-        });
-        harness::bench("command_diff", &variant("regions_hashed"), count, || {
-            black_box(regions_hashed(black_box(&old), black_box(&new)));
-        });
-    }
 }
 
 /// Overlapping rects: a diagonal drag trail.
@@ -186,86 +117,6 @@ fn union_bands(rects: &[PixelRegion]) -> Vec<PixelRegion> {
         }
     }
     out
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_disjoint_union() {
-    for (count, step) in [(4, 16), (16, 16), (64, 16), (64, 200)] {
-        let rects = trail(count, step);
-        let variant = |name: &str| format!("{name}_step{step}");
-        harness::bench("disjoint_union", &variant("current"), count, || {
-            black_box(disjoint_union(black_box(rects.clone())));
-        });
-        harness::bench("disjoint_union", &variant("y_bands"), count, || {
-            black_box(union_bands(black_box(&rects.clone())));
-        });
-        harness::bench("disjoint_union", &variant("bounding_box"), count, || {
-            black_box(bounding_region(black_box(&rects.clone())));
-        });
-    }
-}
-
-#[test]
-#[ignore = "benchmark"]
-fn bench_coverage_xor() {
-    // A moving selection marquee over a few icons: small box, then most of a 1440p desktop.
-    for (width, height) in [(200u32, 120u32), (1920, 1080)] {
-        let marquee = |grow: f32| {
-            let mut list = scene(12);
-            list.push(PaintCommand::StrokeRect {
-                rect: Rect {
-                    x: 4.0,
-                    y: 4.0,
-                    width: width as f32 - 16.0 + grow,
-                    height: height as f32 - 16.0 + grow,
-                },
-                color: Color {
-                    r: 90,
-                    g: 140,
-                    b: 255,
-                    a: 180,
-                },
-                width: 1.0,
-                radius: 2.0,
-            });
-            list
-        };
-        let (old, new) = (marquee(0.0), marquee(6.0));
-        let region = PixelRegion {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let scale = width as usize * height as usize;
-        let mut out = Vec::new();
-        harness::bench("coverage_xor", "current", scale, || {
-            black_box(region_strips_into(
-                black_box(&old),
-                black_box(&new),
-                1.0,
-                region,
-                VIEWPORT,
-                &mut out,
-            ));
-        });
-        harness::bench("coverage_xor", "command_bounds", scale, || {
-            black_box(command_bounds_strips_at(
-                black_box(&old),
-                black_box(&new),
-                1.0,
-                VIEWPORT,
-            ));
-        });
-        harness::bench("coverage_xor", "tile_lcs", scale, || {
-            black_box(changed_tile_strips(
-                black_box(&old),
-                black_box(&new),
-                VIEWPORT,
-            ));
-        });
-    }
 }
 
 #[test]
@@ -637,9 +488,556 @@ fn bench_damage_union_variants() {
                     "{name} {shape} {count}: overlapping pieces"
                 );
             }
-            harness::bench("damage_union", &format!("{name}_{shape}"), count, || {
+            harness::bench("disjoint_union", &format!("{name}_{shape}"), count, || {
                 black_box(union(black_box(&rects)));
             });
         }
+    }
+}
+
+type Flags = Option<(Vec<bool>, Vec<bool>)>;
+type Lcs = fn(&[PaintCommand], &[PaintCommand]) -> Flags;
+
+/// Production's `TILE_DIFF_MAX_EDITS`, private to its module.
+const MAX_EDITS: usize = 1024;
+
+trait Trace {
+    fn put(&mut self, x: usize);
+    fn at(&self, index: usize) -> usize;
+}
+
+impl Trace for Vec<usize> {
+    fn put(&mut self, x: usize) {
+        self.push(x);
+    }
+    fn at(&self, index: usize) -> usize {
+        self[index]
+    }
+}
+
+impl Trace for Vec<u32> {
+    fn put(&mut self, x: usize) {
+        self.push(x as u32);
+    }
+    fn at(&self, index: usize) -> usize {
+        self[index] as usize
+    }
+}
+
+impl Trace for Vec<u16> {
+    fn put(&mut self, x: usize) {
+        self.push(x as u16);
+    }
+    fn at(&self, index: usize) -> usize {
+        usize::from(self[index])
+    }
+}
+
+impl Trace for std::collections::VecDeque<usize> {
+    fn put(&mut self, x: usize) {
+        self.push_back(x);
+    }
+    fn at(&self, index: usize) -> usize {
+        self[index]
+    }
+}
+
+/// One allocation per edit distance.
+impl Trace for Vec<Vec<usize>> {
+    fn put(&mut self, x: usize) {
+        let full = self.last().is_none_or(|row| row.len() == self.len());
+        if full {
+            self.push(Vec::with_capacity(self.len() + 1));
+        }
+        if let Some(row) = self.last_mut() {
+            row.push(x);
+        }
+    }
+    fn at(&self, index: usize) -> usize {
+        let d = ((8 * index + 1).isqrt() - 1) / 2;
+        self[d][index - d * (d + 1) / 2]
+    }
+}
+
+/// Production's trim and Myers walk; `snake` returns the matched run starting at `(x, y)`.
+fn myers<T: Trace>(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    mut trace: T,
+    mut snake: impl FnMut(&[PaintCommand], &[PaintCommand], usize, usize) -> usize,
+) -> Flags {
+    let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suf = old[pre..]
+        .iter()
+        .rev()
+        .zip(new[pre..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old_end, new_end) = (old.len() - suf, new.len() - suf);
+    let (a, b) = (&old[pre..old_end], &new[pre..new_end]);
+    let (rows, cols) = (a.len(), b.len());
+    if rows.abs_diff(cols) > MAX_EDITS {
+        return None;
+    }
+    let row_start = |d: usize| d * (d + 1) / 2;
+    let step = |trace: &T, d: usize, i: usize| {
+        if d == 0 {
+            return (true, 0);
+        }
+        let prev = row_start(d - 1);
+        if i == 0 || (i != d && trace.at(prev + i - 1) < trace.at(prev + i)) {
+            (true, trace.at(prev + i))
+        } else {
+            (false, trace.at(prev + i - 1) + 1)
+        }
+    };
+    let (mut edits, mut diagonal) = 'search: {
+        for d in 0..=(rows + cols).min(MAX_EDITS) {
+            for i in 0..=d {
+                let (_, mut x) = step(&trace, d, i);
+                let y = x + d - 2 * i;
+                if x < rows && y < cols {
+                    x += snake(a, b, x, y);
+                }
+                trace.put(x);
+                if x >= rows && x + d - 2 * i >= cols {
+                    break 'search (d, i);
+                }
+            }
+        }
+        return None;
+    };
+    let mut old_changed = vec![true; old.len()];
+    let mut new_changed = vec![true; new.len()];
+    old_changed[..pre].fill(false);
+    new_changed[..pre].fill(false);
+    old_changed[old_end..].fill(false);
+    new_changed[new_end..].fill(false);
+    loop {
+        let (inserted, start) = step(&trace, edits, diagonal);
+        for x in start..trace.at(row_start(edits) + diagonal) {
+            old_changed[pre + x] = false;
+            new_changed[pre + x + edits - 2 * diagonal] = false;
+        }
+        if edits == 0 {
+            break;
+        }
+        edits -= 1;
+        if !inserted {
+            diagonal -= 1;
+        }
+    }
+    Some((old_changed, new_changed))
+}
+
+fn snake_loop(a: &[PaintCommand], b: &[PaintCommand], mut x: usize, mut y: usize) -> usize {
+    let from = x;
+    while x < a.len() && y < b.len() && a[x] == b[y] {
+        x += 1;
+        y += 1;
+    }
+    x - from
+}
+
+fn snake_zip(a: &[PaintCommand], b: &[PaintCommand], x: usize, y: usize) -> usize {
+    a[x..]
+        .iter()
+        .zip(&b[y..])
+        .take_while(|(p, q)| p == q)
+        .count()
+}
+
+/// Compares whole blocks of four before finishing one by one.
+fn snake_chunked(a: &[PaintCommand], b: &[PaintCommand], x: usize, y: usize) -> usize {
+    let blocks = a[x..]
+        .chunks_exact(4)
+        .zip(b[y..].chunks_exact(4))
+        .take_while(|(p, q)| p == q)
+        .count();
+    blocks * 4 + snake_zip(a, b, x + blocks * 4, y + blocks * 4)
+}
+
+fn intern<'a>(unique: &mut Vec<&'a PaintCommand>, command: &'a PaintCommand) -> usize {
+    unique
+        .iter()
+        .position(|&known| known == command)
+        .unwrap_or_else(|| {
+            unique.push(command);
+            unique.len() - 1
+        })
+}
+
+fn lcs_interned(old: &[PaintCommand], new: &[PaintCommand]) -> Flags {
+    let mut unique = Vec::new();
+    let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let old_ids: Vec<usize> = old[pre..].iter().map(|c| intern(&mut unique, c)).collect();
+    let new_ids: Vec<usize> = new[pre..].iter().map(|c| intern(&mut unique, c)).collect();
+    myers(old, new, Vec::<usize>::new(), |a, b, x, y| {
+        old_ids[x..a.len()]
+            .iter()
+            .zip(&new_ids[y..b.len()])
+            .take_while(|(p, q)| p == q)
+            .count()
+    })
+}
+
+fn lcs_memo_eq(old: &[PaintCommand], new: &[PaintCommand]) -> Flags {
+    let mut memo = std::collections::HashMap::new();
+    myers(old, new, Vec::<usize>::new(), move |a, b, mut x, mut y| {
+        let from = x;
+        while x < a.len() && y < b.len() && *memo.entry((x, y)).or_insert_with(|| a[x] == b[y]) {
+            x += 1;
+            y += 1;
+        }
+        x - from
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_command_lcs() {
+    let variants: [(&str, Lcs); 11] = [
+        ("flat_usize", |o, n| {
+            myers(o, n, Vec::<usize>::new(), snake_loop)
+        }),
+        ("flat_u32", |o, n| {
+            myers(o, n, Vec::<u32>::new(), snake_loop)
+        }),
+        ("flat_u16", |o, n| {
+            myers(o, n, Vec::<u16>::new(), snake_loop)
+        }),
+        ("deque_trace", |o, n| {
+            myers(o, n, std::collections::VecDeque::<usize>::new(), snake_loop)
+        }),
+        ("nested_rows", |o, n| {
+            myers(o, n, Vec::<Vec<usize>>::new(), snake_loop)
+        }),
+        ("presized_trace", |o, n| {
+            myers(o, n, Vec::<usize>::with_capacity(4096), snake_loop)
+        }),
+        ("zip_snake", |o, n| {
+            myers(o, n, Vec::<usize>::new(), snake_zip)
+        }),
+        ("chunked_snake", |o, n| {
+            myers(o, n, Vec::<usize>::new(), snake_chunked)
+        }),
+        ("discriminant_first", |o, n| {
+            myers(o, n, Vec::<usize>::new(), |a, b, x, y| {
+                a[x..]
+                    .iter()
+                    .zip(&b[y..])
+                    .take_while(|(p, q)| {
+                        std::mem::discriminant(*p) == std::mem::discriminant(*q) && p == q
+                    })
+                    .count()
+            })
+        }),
+        ("interned_ids", lcs_interned),
+        ("memo_equality", lcs_memo_eq),
+    ];
+    for (count, changes) in CASES {
+        let old = scene(count);
+        let mut new = recoloured(count, changes);
+        // One insertion shifts every later command, which defeats index pairing.
+        new.insert(1, fill(5, 90));
+        let variant = |name: &str| format!("{name}_changes{changes}");
+        let expected = unmatched_command_flags(&old, &new);
+        harness::bench("command_lcs", &variant("current"), count, || {
+            black_box(unmatched_command_flags(black_box(&old), black_box(&new)));
+        });
+        for (name, lcs) in variants {
+            assert_eq!(lcs(&old, &new), expected, "{name} {count} {changes}");
+            harness::bench("command_lcs", &variant(name), count, || {
+                black_box(lcs(black_box(&old), black_box(&new)));
+            });
+        }
+    }
+}
+
+type Diff = fn(&[PaintCommand], &[PaintCommand]) -> Option<Vec<PixelRegion>>;
+
+fn changed_pairs<'a>(
+    old: &'a [PaintCommand],
+    new: &'a [PaintCommand],
+) -> impl Iterator<Item = &'a PaintCommand> {
+    old.iter()
+        .zip(new)
+        .filter(|(before, after)| before != after)
+        .flat_map(|(before, after)| [before, after])
+}
+
+fn changed_bounds(command: &PaintCommand) -> Option<PixelRegion> {
+    if matches!(
+        command,
+        PaintCommand::PushClip { .. } | PaintCommand::PopClip
+    ) {
+        return None;
+    }
+    command_bounds_at(command, VIEWPORT, 1.0)
+}
+
+fn push_unique(regions: &mut Vec<PixelRegion>, bounds: PixelRegion) {
+    if !regions.contains(&bounds) {
+        regions.push(bounds);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_command_diff() {
+    let variants: [(&str, Diff); 9] = [
+        ("regions_hashed", regions_hashed),
+        ("iterator_try_fold", |o, n| {
+            changed_pairs(o, n)
+                .try_fold(Vec::new(), |mut regions, command| {
+                    push_unique(&mut regions, changed_bounds(command)?);
+                    Some(regions)
+                })
+                .map(disjoint_union)
+        }),
+        ("no_dedup", |o, n| {
+            changed_pairs(o, n)
+                .map(changed_bounds)
+                .collect::<Option<Vec<_>>>()
+                .map(disjoint_union)
+        }),
+        ("collect_then_dedup", |o, n| {
+            let all: Vec<_> = changed_pairs(o, n)
+                .map(changed_bounds)
+                .collect::<Option<_>>()?;
+            let mut regions = Vec::new();
+            for bounds in all {
+                push_unique(&mut regions, bounds);
+            }
+            Some(disjoint_union(regions))
+        }),
+        ("reverse_contains", |o, n| {
+            let mut regions: Vec<PixelRegion> = Vec::new();
+            for command in changed_pairs(o, n) {
+                let bounds = changed_bounds(command)?;
+                if !regions.iter().rev().any(|&known| known == bounds) {
+                    regions.push(bounds);
+                }
+            }
+            Some(disjoint_union(regions))
+        }),
+        ("btreeset_seen", |o, n| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut regions = Vec::new();
+            for command in changed_pairs(o, n) {
+                let b = changed_bounds(command)?;
+                if seen.insert((b.x, b.y, b.width, b.height)) {
+                    regions.push(b);
+                }
+            }
+            Some(disjoint_union(regions))
+        }),
+        ("indexed_loop", |o, n| {
+            let mut regions = Vec::new();
+            for i in 0..o.len().min(n.len()) {
+                if o[i] != n[i] {
+                    push_unique(&mut regions, changed_bounds(&o[i])?);
+                    push_unique(&mut regions, changed_bounds(&n[i])?);
+                }
+            }
+            Some(disjoint_union(regions))
+        }),
+        ("skip_equal_blocks", |o, n| {
+            let mut regions = Vec::new();
+            for (a, b) in o.chunks(16).zip(n.chunks(16)) {
+                if a == b {
+                    continue;
+                }
+                for command in changed_pairs(a, b) {
+                    push_unique(&mut regions, changed_bounds(command)?);
+                }
+            }
+            Some(disjoint_union(regions))
+        }),
+        ("index_list_first", |o, n| {
+            let changed: Vec<usize> = (0..o.len().min(n.len()))
+                .filter(|&i| o[i] != n[i])
+                .collect();
+            let mut regions = Vec::with_capacity(changed.len() * 2);
+            for i in changed {
+                push_unique(&mut regions, changed_bounds(&o[i])?);
+                push_unique(&mut regions, changed_bounds(&n[i])?);
+            }
+            Some(disjoint_union(regions))
+        }),
+    ];
+    for (count, changes) in [(200, 1), (200, 32), (2000, 32), (2000, 1000)] {
+        let old = scene(count);
+        let new = recoloured(count, changes);
+        let variant = |name: &str| format!("{name}_changes{changes}");
+        let expected = diff_command_regions_at(&old, &new, VIEWPORT, 1.0);
+        harness::bench("command_diff", &variant("current_union"), count, || {
+            black_box(diff_commands_at(
+                black_box(&old),
+                black_box(&new),
+                VIEWPORT,
+                1.0,
+            ));
+        });
+        harness::bench("command_diff", &variant("current"), count, || {
+            black_box(diff_command_regions_at(
+                black_box(&old),
+                black_box(&new),
+                VIEWPORT,
+                1.0,
+            ));
+        });
+        for (name, diff) in variants {
+            assert_eq!(diff(&old, &new), expected, "{name} {count} {changes}");
+            harness::bench("command_diff", &variant(name), count, || {
+                black_box(diff(black_box(&old), black_box(&new)));
+            });
+        }
+    }
+}
+
+/// The rect-only pixel XOR over `region`, into a fresh vector.
+fn xor_fresh(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    region: PixelRegion,
+) -> Option<Vec<PixelRegion>> {
+    let mut out = Vec::new();
+    stroke_coverage_xor_into(old, new, 1.0, region, VIEWPORT, &mut out)?;
+    Some(out)
+}
+
+/// The part of `region` under any changed command; pixels outside it cannot differ.
+fn changed_area(old: &[PaintCommand], new: &[PaintCommand], region: PixelRegion) -> PixelRegion {
+    let union = changed_pairs(old, new)
+        .filter_map(|command| command_bounds_at(command, VIEWPORT, 1.0))
+        .fold(None, |union, bounds| Some(merge_region(union, bounds)));
+    let Some(u) = union else {
+        return region;
+    };
+    let (x0, y0) = (u.x.max(region.x), u.y.max(region.y));
+    let x1 = (u.x + u.width as i32).min(region.x + region.width as i32);
+    let y1 = (u.y + u.height as i32).min(region.y + region.height as i32);
+    PixelRegion {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0) as u32,
+        height: (y1 - y0).max(0) as u32,
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_coverage_xor() {
+    // A moving selection marquee over a few icons: small box, then most of a 1440p desktop.
+    for (width, height) in [(200u32, 120u32), (1920, 1080)] {
+        let marquee = |grow: f32| {
+            let mut list = scene(12);
+            list.push(PaintCommand::StrokeRect {
+                rect: Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: width as f32 - 16.0 + grow,
+                    height: height as f32 - 16.0 + grow,
+                },
+                color: Color {
+                    r: 90,
+                    g: 140,
+                    b: 255,
+                    a: 180,
+                },
+                width: 1.0,
+                radius: 2.0,
+            });
+            list
+        };
+        let (old, new) = (marquee(0.0), marquee(6.0));
+        let region = PixelRegion {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let scale = width as usize * height as usize;
+        let mut expected = Vec::new();
+        assert!(
+            region_strips_into(&old, &new, 1.0, region, VIEWPORT, &mut expected).is_some(),
+            "no strips"
+        );
+        let mut out = Vec::new();
+        harness::bench("coverage_xor", "current", scale, || {
+            black_box(region_strips_into(
+                black_box(&old),
+                black_box(&new),
+                1.0,
+                region,
+                VIEWPORT,
+                &mut out,
+            ));
+        });
+        let mut scratch = Vec::new();
+        let mut kept = Vec::new();
+        let mut memo: Option<(Vec<PaintCommand>, Vec<PaintCommand>, Vec<PixelRegion>)> = None;
+        let mut run = |name: &str, variant: &mut dyn FnMut() -> Vec<PixelRegion>| {
+            assert_eq!(variant(), expected, "{name} {width}x{height}");
+            harness::bench("coverage_xor", name, scale, || {
+                black_box(variant());
+            });
+        };
+        run("xor_fresh_vec", &mut || {
+            xor_fresh(black_box(&old), black_box(&new), region).unwrap_or_default()
+        });
+        run("xor_presized_vec", &mut || {
+            let mut out = Vec::with_capacity(4096);
+            let _ = stroke_coverage_xor_into(&old, &new, 1.0, region, VIEWPORT, &mut out);
+            out
+        });
+        run("reused_scratch_then_clone", &mut || {
+            let _ = stroke_coverage_xor_into(&old, &new, 1.0, region, VIEWPORT, &mut scratch);
+            scratch.clone()
+        });
+        run("reused_scratch_then_extend", &mut || {
+            let _ = region_strips_into(&old, &new, 1.0, region, VIEWPORT, &mut kept);
+            let mut out = Vec::new();
+            out.extend_from_slice(&kept);
+            out
+        });
+        run("equal_lists_early_out", &mut || {
+            if black_box(&old) == black_box(&new) {
+                return Vec::new();
+            }
+            xor_fresh(&old, &new, region).unwrap_or_default()
+        });
+        run("memo_last_frame", &mut || {
+            if let Some((o, n, strips)) = &memo
+                && *o == old
+                && *n == new
+            {
+                return strips.clone();
+            }
+            let strips = xor_fresh(&old, &new, region).unwrap_or_default();
+            memo = Some((old.clone(), new.clone(), strips.clone()));
+            strips
+        });
+        run("changed_bounds_region", &mut || {
+            let area = changed_area(&old, &new, region);
+            xor_fresh(&old, &new, area).unwrap_or_default()
+        });
+        run("viewport_clamped_region", &mut || {
+            let clamped = PixelRegion {
+                width: region.width.min(VIEWPORT.0),
+                height: region.height.min(VIEWPORT.1),
+                ..region
+            };
+            xor_fresh(&old, &new, clamped).unwrap_or_default()
+        });
+        run("bounds_strips_precheck", &mut || {
+            if command_bounds_strips_at(&old, &new, 1.0, VIEWPORT)
+                .is_some_and(|rects| rects.is_empty())
+            {
+                return Vec::new();
+            }
+            xor_fresh(&old, &new, region).unwrap_or_default()
+        });
     }
 }
