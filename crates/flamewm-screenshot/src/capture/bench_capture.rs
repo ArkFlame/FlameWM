@@ -185,6 +185,134 @@ fn bench_x11_decode() {
     }
 }
 
+/// Frame stride and the cropped region in bytes.
+#[derive(Clone, Copy)]
+struct Region {
+    stride: usize,
+    left: usize,
+    top: usize,
+    row: usize,
+    rows: usize,
+}
+
+impl Region {
+    fn line<'a>(&self, frame: &'a [u8], y: usize) -> &'a [u8] {
+        &frame[(self.top + y) * self.stride + self.left..][..self.row]
+    }
+}
+
+type Crop = fn(&[u8], Region) -> Vec<u8>;
+
+fn crop_extend(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = Vec::with_capacity(r.row * r.rows);
+    for y in 0..r.rows {
+        out.extend_from_slice(r.line(frame, y));
+    }
+    out
+}
+
+fn crop_flat_map(frame: &[u8], r: Region) -> Vec<u8> {
+    (0..r.rows)
+        .flat_map(|y| r.line(frame, y).iter().copied())
+        .collect()
+}
+
+fn crop_chunks_skip(frame: &[u8], r: Region) -> Vec<u8> {
+    frame
+        .chunks_exact(r.stride)
+        .skip(r.top)
+        .take(r.rows)
+        .flat_map(|line| &line[r.left..r.left + r.row])
+        .copied()
+        .collect()
+}
+
+fn crop_concat(frame: &[u8], r: Region) -> Vec<u8> {
+    (0..r.rows)
+        .map(|y| r.line(frame, y))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+fn crop_zeroed_zip(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = vec![0; r.row * r.rows];
+    for (y, line) in out.chunks_exact_mut(r.row).enumerate() {
+        line.copy_from_slice(r.line(frame, y));
+    }
+    out
+}
+
+fn crop_pixels(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out: Vec<[u8; 4]> = Vec::with_capacity(r.row / 4 * r.rows);
+    for y in 0..r.rows {
+        out.extend_from_slice(r.line(frame, y).as_chunks::<4>().0);
+    }
+    out.into_flattened()
+}
+
+fn crop_byte_push(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = Vec::with_capacity(r.row * r.rows);
+    for y in 0..r.rows {
+        for x in 0..r.row {
+            out.push(frame[(r.top + y) * r.stride + r.left + x]);
+        }
+    }
+    out
+}
+
+fn crop_compact_copy(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = frame[r.top * r.stride..(r.top + r.rows) * r.stride].to_vec();
+    for y in 0..r.rows {
+        let start = y * r.stride + r.left;
+        out.copy_within(start..start + r.row, y * r.row);
+    }
+    out.truncate(r.row * r.rows);
+    out.shrink_to_fit();
+    out
+}
+
+fn crop_drain(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = frame.to_vec();
+    out.drain(..r.top * r.stride);
+    out.truncate(r.rows * r.stride);
+    let mut at = 0;
+    out.retain(|_| {
+        let column = at % r.stride;
+        at += 1;
+        column >= r.left && column < r.left + r.row
+    });
+    out.shrink_to_fit();
+    out
+}
+
+fn crop_threads(frame: &[u8], r: Region) -> Vec<u8> {
+    let mut out = vec![0; r.row * r.rows];
+    let band = r.rows.div_ceil(4);
+    std::thread::scope(|scope| {
+        for (index, chunk) in out.chunks_mut(band * r.row).enumerate() {
+            scope.spawn(move || {
+                for (y, line) in chunk.chunks_exact_mut(r.row).enumerate() {
+                    line.copy_from_slice(r.line(frame, index * band + y));
+                }
+            });
+        }
+    });
+    out
+}
+
+const CROPS: [(&str, Crop); 10] = [
+    ("copy_rows_new_buffer", crop_extend),
+    ("flat_map", crop_flat_map),
+    ("chunks_skip_take", crop_chunks_skip),
+    ("concat", crop_concat),
+    ("zeroed_zip", crop_zeroed_zip),
+    ("pixel_rows", crop_pixels),
+    ("byte_push", crop_byte_push),
+    ("compact_copy", crop_compact_copy),
+    ("drain_retain", crop_drain),
+    ("four_threads", crop_threads),
+];
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_crop() {
@@ -192,7 +320,9 @@ fn bench_crop() {
         let image = Image {
             width: w,
             height: h,
-            rgba: vec![0x5a; w as usize * h as usize * 4],
+            rgba: (0..w as usize * h as usize * 4)
+                .map(|i| (i % 251) as u8)
+                .collect(),
             captured_at: Instant::now(),
         };
         let rect = Rect {
@@ -201,19 +331,27 @@ fn bench_crop() {
             w: w / 4,
             h: h / 4,
         };
+        let region = Region {
+            stride: w as usize * 4,
+            left: 64 * 4,
+            top: 64,
+            row: rect.w as usize * 4,
+            rows: rect.h as usize,
+        };
+        let Ok(current) = image.clone().crop(rect) else {
+            panic!("crop rejected");
+        };
+        for (name, crop) in CROPS {
+            assert!(crop(&image.rgba, region) == current.rgba, "{name}");
+        }
         let scale = (w * h) as usize;
-        harness::bench("region_crop", "current_with_clone", scale, || {
+        harness::bench("region_crop", "current", scale, || {
             black_box(black_box(&image).clone().crop(rect)).ok();
         });
-        harness::bench("region_crop", "copy_rows_new_buffer", scale, || {
-            let stride = image.width as usize * 4;
-            let row = rect.w as usize * 4;
-            let mut out = Vec::with_capacity(row * rect.h as usize);
-            for y in 0..rect.h as usize {
-                let at = (rect.y as usize + y) * stride + rect.x as usize * 4;
-                out.extend_from_slice(&black_box(&image.rgba)[at..at + row]);
-            }
-            black_box(out);
-        });
+        for (name, crop) in CROPS {
+            harness::bench("region_crop", name, scale, || {
+                black_box(crop(black_box(&image.rgba), region));
+            });
+        }
     }
 }
