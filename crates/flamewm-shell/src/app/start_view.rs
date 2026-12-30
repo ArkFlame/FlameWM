@@ -180,7 +180,7 @@ impl ShellLoop {
             // it painted through its delta. Forgetting it here would strand that fill on a slot
             // the fresh projection has already rebound to another application.
         }
-        self.project_start(runtime)?;
+        self.project_start_for_present(runtime)?;
         let _measure = shell_stage!("shell.start.open.measure");
         let _place = shell_stage!("shell.start.open.place");
         let _prepare = shell_stage!("shell.start.open.prepare");
@@ -200,6 +200,28 @@ impl ShellLoop {
     }
 
     pub(crate) fn project_start(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        self.project_start_documents(runtime)?;
+        self.refit_start_surface(runtime);
+        // The rail borrow above already painted the open-category fill; the selection pass
+        // must not reopen the rail for it.
+        self.project_start_selection_inner(runtime, true, true)
+    }
+
+    /// [`Self::project_start`] for a caller that presents the group itself right after: it
+    /// skips the refit, which would otherwise resize, re-raise and repaint the already open
+    /// rail and flyout a second time on every category hover.
+    pub(crate) fn project_start_for_present(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        self.project_start_documents(runtime)?;
+        self.project_start_selection_inner(runtime, true, true)
+    }
+
+    fn project_start_documents(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
@@ -322,10 +344,7 @@ impl ShellLoop {
             })?;
             self.start_flyout_note.mark_projected(flyout_content);
         }
-        self.refit_start_surface(runtime);
-        // The rail borrow above already painted the open-category fill; the selection pass
-        // must not reopen the rail for it.
-        self.project_start_selection_inner(runtime, true, true)
+        Ok(())
     }
 
     /// Re-fits the open Start rail after a projection changed its content size, then repositions

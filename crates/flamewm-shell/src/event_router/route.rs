@@ -589,7 +589,7 @@ impl ShellLoop {
             self.start_scroll = 0;
             let started = Instant::now();
             let _total = shell_stage!("shell.start.open.total");
-            self.project_start(runtime)?;
+            self.project_start_for_present(runtime)?;
             let _measure = shell_stage!("shell.start.open.measure");
             let _place = shell_stage!("shell.start.open.place");
             let _prepare = shell_stage!("shell.start.open.prepare");
