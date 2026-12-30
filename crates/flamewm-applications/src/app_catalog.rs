@@ -107,10 +107,10 @@ pub struct ApplicationCatalog {
     pub(super) by_id: std::collections::BTreeMap<String, MatchIndex>,
     pub(super) by_stem: std::collections::BTreeMap<String, MatchIndex>,
     pub(super) by_exec: std::collections::BTreeMap<String, MatchIndex>,
-    /// Lowercased search haystacks, one row per entry, built once in `rebuild_indexes`.
-    /// `search` runs on every Start keystroke; rebuilding these per query cost a fresh
-    /// `String` per field of every entry each time.
-    pub(super) search_fields: Vec<Vec<String>>,
+    /// Lowercased search haystacks, one per entry with fields joined by NUL, built once in
+    /// `rebuild_indexes`. `search` runs on every Start keystroke; one `contains` over a joined
+    /// string is much cheaper on a miss than one per field.
+    pub(super) search_fields: Vec<String>,
 }
 
 impl ApplicationCatalog {
@@ -188,7 +188,7 @@ impl ApplicationCatalog {
                 fields.push(app.comment.to_lowercase());
                 fields.extend(app.keywords.iter().map(|value| value.to_lowercase()));
                 fields.extend(app.categories.iter().map(|value| value.to_lowercase()));
-                fields
+                fields.join("\0")
             })
             .collect();
         for (index, entry) in self.applications.iter().enumerate() {
@@ -316,16 +316,15 @@ impl ApplicationCatalog {
         // lowercased copies come from `search_fields`, so a query allocates only its result. A
         // multi-word query also matches when every word is in some field, in any order.
         let words: Vec<&str> = needle.split_whitespace().collect();
+        // NUL separates the joined fields, so a needle holding one must not match across them.
+        let found = |haystack: &str, part: &str| !part.contains('\0') && haystack.contains(part);
         self.applications
             .iter()
             .zip(self.search_fields.iter())
-            .filter(|(_, fields)| {
+            .filter(|(_, haystack)| {
                 needle.is_empty()
-                    || fields.iter().any(|field| field.contains(&needle))
-                    || (words.len() > 1
-                        && words
-                            .iter()
-                            .all(|word| fields.iter().any(|field| field.contains(*word))))
+                    || found(haystack, &needle)
+                    || (words.len() > 1 && words.iter().all(|word| found(haystack, word)))
             })
             .map(|(entry, _)| entry.application.clone())
             .collect()

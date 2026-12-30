@@ -92,11 +92,19 @@ pub fn truncate_chars(text: &str, keep: usize) -> String {
 /// Lowercase hex encoding of a byte sequence.
 #[must_use]
 pub fn hex<T: AsRef<[u8]>>(bytes: T) -> String {
-    bytes
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut out = String::new();
+    push_hex(&mut out, bytes.as_ref());
+    out
+}
+
+/// Appends the lowercase hex encoding of `bytes` to `out`.
+pub fn push_hex(out: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
 }
 
 /// Decodes hex bytes, or `None` for odd length or a non-hex digit.

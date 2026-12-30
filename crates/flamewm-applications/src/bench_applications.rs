@@ -56,11 +56,7 @@ fn catalog(count: usize) -> ApplicationCatalog {
 fn bench_catalog_search() {
     for scale in [100, 2000] {
         let catalog = catalog(scale);
-        let joined: Vec<String> = catalog
-            .search_fields
-            .iter()
-            .map(|fields| fields.join("\0"))
-            .collect();
+        let joined: Vec<String> = catalog.search_fields.clone();
         // A late, a common and a missing query: the three shapes a Start keystroke produces.
         for query in ["program9", "e", "zzzz"] {
             let area = format!("catalog_search_{query}");

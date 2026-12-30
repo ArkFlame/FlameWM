@@ -16,7 +16,8 @@ use crate::error::{ArchiveError, Result};
 /// Rejects `..`, root and drive prefixes. `Ok(None)` means the name names the destination itself
 /// (for example `./`) and nothing should be written for it.
 pub fn sanitize(entry: &Path) -> Result<Option<PathBuf>> {
-    let mut out = PathBuf::new();
+    // Length of the normalised name: every part plus one separator between parts.
+    let mut normalized = 0usize;
     for component in entry.components() {
         match component {
             Component::Normal(part) => {
@@ -26,7 +27,7 @@ pub fn sanitize(entry: &Path) -> Result<Option<PathBuf>> {
                 if bytes.contains(&0) || bytes.len() > 255 {
                     return Err(ArchiveError::UnsafePath(entry.to_path_buf()));
                 }
-                out.push(part);
+                normalized += bytes.len() + usize::from(normalized != 0);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -34,7 +35,20 @@ pub fn sanitize(entry: &Path) -> Result<Option<PathBuf>> {
             }
         }
     }
-    Ok((!out.as_os_str().is_empty()).then_some(out))
+    if normalized == 0 {
+        return Ok(None);
+    }
+    // Normalising only ever drops bytes, so equal length means the name is already clean.
+    if normalized == entry.as_os_str().len() {
+        return Ok(Some(entry.to_path_buf()));
+    }
+    let mut out = PathBuf::with_capacity(normalized);
+    out.extend(
+        entry
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_))),
+    );
+    Ok(Some(out))
 }
 
 /// Rejects symlinks in existing components. This is a path check; the writes that follow go through

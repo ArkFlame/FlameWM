@@ -54,7 +54,7 @@ pub fn filter_chain_args(
     if !valid_node_name(target) {
         return Err(GraphError::InvalidTarget(target.to_owned()));
     }
-    Ok(build(bands, preamp_db, rate).to_args(target))
+    Ok(build(bands, preamp_db, rate, false).to_args(target))
 }
 
 /// The SPA `Props` that move a running chain to another curve: every mixer gain of the graph. The
@@ -63,12 +63,16 @@ pub fn filter_chain_args(
 pub fn filter_chain_params(bands: &[i8; BAND_COUNT], preamp_db: i8, rate: f64) -> String {
     format!(
         "{{ params = [ {} ] }}",
-        build(bands, preamp_db, rate).controls.join(" ")
+        // Every slider step lands here: skip the node, link and coefficient text.
+        build(bands, preamp_db, rate, true).controls.join(" ")
     )
 }
 
-fn build(bands: &[i8; BAND_COUNT], preamp_db: i8, rate: f64) -> Graph {
-    let mut graph = Graph::default();
+fn build(bands: &[i8; BAND_COUNT], preamp_db: i8, rate: f64, controls_only: bool) -> Graph {
+    let mut graph = Graph {
+        controls_only,
+        ..Graph::default()
+    };
     graph.mixer("pre", &[(None, preamp_gain(preamp_db))]);
     graph.set_input("pre:In 1");
 
@@ -115,6 +119,8 @@ struct Graph {
     controls: Vec<String>,
     input: String,
     output: String,
+    /// Fill only `controls`; `nodes` and `links` are not meaningful.
+    controls_only: bool,
 }
 
 /// Sample rates that get coefficients: the graph rate plus the common rates. `PipeWire` selects the
@@ -141,11 +147,16 @@ impl Graph {
     /// A builtin mixer named `name` with one input per `(source, gain)`. `None` source means the
     /// input is left for the caller to link.
     fn mixer(&mut self, name: &str, inputs: &[(Option<String>, f64)]) {
+        for (index, (_, gain)) in inputs.iter().enumerate() {
+            self.controls
+                .push(format!("\"{name}:Gain {}\" {gain:.12}", index + 1));
+        }
+        if self.controls_only {
+            return;
+        }
         let mut controls = String::new();
         for (index, (_, gain)) in inputs.iter().enumerate() {
             let _ = write!(controls, " \"Gain {}\" = {gain:.12}", index + 1);
-            self.controls
-                .push(format!("\"{name}:Gain {}\" {gain:.12}", index + 1));
         }
         self.nodes.push(format!(
             "{{ type = builtin name = {name} label = mixer control = {{{controls} }} }}"
@@ -165,6 +176,10 @@ impl Graph {
         let mut out = Vec::with_capacity(BAND_COUNT);
         for (index, (&f0, &gain)) in BAND_FREQUENCIES_HZ.iter().zip(gains).enumerate() {
             let name = format!("{prefix}_b{index}");
+            if self.controls_only {
+                out.push((name, gain));
+                continue;
+            }
             // bq_raw takes one named coefficient set per sample rate; PipeWire uses the closest.
             let sets: Vec<String> = coefficient_rates(rate)
                 .into_iter()
@@ -328,5 +343,17 @@ mod tests {
         assert!(filter_chain_args(&bands, 0, 48_000.0, "x\" node.passive = false").is_err());
         assert!(filter_chain_args(&bands, 0, 48_000.0, "").is_err());
         assert!(filter_chain_args(&bands, 0, 48_000.0, "alsa_output.pci-0000_00_1f.3").is_ok());
+    }
+
+    #[test]
+    fn controls_only_build_matches_the_full_graph() {
+        for (bands, preamp) in [
+            ([0i8; BAND_COUNT], 0),
+            ([6, 4, 2, 0, -2, -4, 0, 3, 5, 7], -3),
+        ] {
+            let full = build(&bands, preamp, 44_100.0, false);
+            let short = build(&bands, preamp, 44_100.0, true);
+            assert_eq!(short.controls, full.controls);
+        }
     }
 }
