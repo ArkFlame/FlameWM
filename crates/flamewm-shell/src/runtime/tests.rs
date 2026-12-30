@@ -1784,11 +1784,11 @@ fn launch_badge_extent_rounds_outward_at_fractional_device_scale() {
 
 #[test]
 fn x_px_panel_rect_converts_to_logical_at_125_percent() {
-    // A 125% X root: the native bar is 55 X px tall at y=1296 and reads as 44 logical px at y=1036.
+    // A 125% X root: the native bar is 55 X px tall at y=1296 and reads as 44 logical px at y=1037 (nearest).
     let native = Rect::new(0, 1296, 2400, 55);
     assert_eq!(
         panel_logical_rect_at(native, 1250),
-        Rect::new(0, 1036, 1920, 44)
+        Rect::new(0, 1037, 1920, 44)
     );
     // Identity at 100%.
     assert_eq!(panel_logical_rect_at(native, 1000), native);
