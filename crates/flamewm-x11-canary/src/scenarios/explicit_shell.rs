@@ -26,10 +26,10 @@ const START_MENU: &str = "FlameWM start";
 const AUDIO_POPUP: &str = "FlameWM audio";
 const PANEL: &str = "FlameWM panel";
 const DESKTOP: &str = "FlameWM Desktop";
-/// Desktop blank-menu rows: terminal, folder, [sticky note], desktop, settings.
-/// Settings is always the last row (`blank_context_menu`); 4 rows = 134px,
-/// 5 rows = 165px (`menu_height_for_rows`).
-const DESKTOP_MENU_HEIGHT: u32 = 165;
+/// Desktop blank-menu rows: terminal, folder, [sticky note], widgets, desktop, icons, settings.
+/// Settings is always the last row (`blank_context_menu`); 6 rows = 196px,
+/// 7 rows = 227px (`menu_height_for_rows`).
+const DESKTOP_MENU_HEIGHT: u32 = 196;
 /// Ink threshold: channel delta from the menu background.
 const INK: i32 = 48;
 const TAB_ITERATIONS: usize = 30;

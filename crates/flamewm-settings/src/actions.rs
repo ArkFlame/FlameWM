@@ -362,6 +362,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 94] = [
     "showContentWhileDragging",
     "windowShadows",
     "stickyNotesEnabled",
+    "showDesktopIcons",
     "organizeDownloads",
     "fontBold",
     "textShadow",

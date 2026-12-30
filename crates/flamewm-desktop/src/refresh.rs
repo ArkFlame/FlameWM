@@ -315,6 +315,12 @@ pub(crate) fn refresh_settings_projection(
     // SettingsSnapshotChanged is the live authority for stickyNotesEnabled and
     // DesktopEntryScalePercent; wallpaper stays on the bounded loader path.
     state.sticky.notes_enabled = setting_bool(&state.settings, "stickyNotesEnabled", true);
+    let hide_icons = !setting_bool(&state.settings, SHOW_DESKTOP_ICONS, true);
+    if state.model.set_hidden(hide_icons) {
+        // Invisible icons must not stay selected (keyboard actions act on the selection).
+        state.selection = SelectionModel::default();
+        sync_document(document, state)?;
+    }
     let entry_scale = desktop_entry_scale(&state.settings);
     let entry_scale_changed = entry_scale != state.entry_scale_percent;
     if entry_scale_changed {

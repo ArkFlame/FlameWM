@@ -301,6 +301,7 @@ pub struct ProductSettings {
     pub taskbar_custom_tint: String,
     pub custom_start_icon: String,
     pub sticky_notes_enabled: bool,
+    pub show_desktop_icons: bool,
     pub organize_downloads: bool,
     pub accent_opacity: u8,
     /// `appearanceStyle`: `default` (shipped look) | `inir` (large panel and card radii).
@@ -583,6 +584,7 @@ impl Default for ProductSettings {
             taskbar_custom_tint: "#5879EE".to_owned(),
             custom_start_icon: String::new(),
             sticky_notes_enabled: true,
+            show_desktop_icons: true,
             organize_downloads: false,
             accent_opacity: 100,
             appearance_style: "default".to_owned(),

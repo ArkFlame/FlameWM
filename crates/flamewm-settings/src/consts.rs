@@ -34,6 +34,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "lock-username-on",
     "lock-on-sleep-on",
     "sticky-toggle-on",
+    "desktop-icons-toggle-on",
     "downloads-organize-on",
     "focus-mouse-on",
     "pointer-natural-on",
@@ -234,6 +235,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "taskbarShowNetwork",
         "taskbar-network-on",
         "taskbar-network-off",
+        true,
+    ),
+    (
+        "showDesktopIcons",
+        "desktop-icons-toggle-on",
+        "desktop-icons-toggle-off",
         true,
     ),
     (

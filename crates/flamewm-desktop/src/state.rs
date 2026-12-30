@@ -7,12 +7,13 @@ pub(crate) const STARTUP_HEAP_TRIM_DELAY: Duration = Duration::from_secs(10);
 
 pub(crate) const SLOT_COUNT: usize = 128;
 
-pub(crate) const BLANK_ROW_IDS: [&str; 6] = [
+pub(crate) const BLANK_ROW_IDS: [&str; 7] = [
     "menu-row-terminal",
     "menu-row-folder",
     "menu-row-note",
     "menu-row-widgets",
     "menu-row-desktop",
+    "menu-row-icons",
     "menu-row-settings",
 ];
 
