@@ -193,6 +193,17 @@ impl History {
         Self::pack_in(line, &mut FreeList::default())
     }
 
+    /// The text of a one-style line with no wide-glyph spacers and whether it soft-wraps: exactly one char per
+    /// cell and no combining marks, so a copy can take it without decoding cells.
+    pub(super) fn uniform_text(&self) -> Option<(&str, bool)> {
+        match self {
+            Self::Uniform { text, attrs, .. } if attrs & attr::SPACER == 0 => {
+                Some((text, attrs & attr::WRAPPED != 0))
+            }
+            _ => None,
+        }
+    }
+
     /// The line's cells, borrowed when stored plain and decoded otherwise.
     pub(super) fn cells(&self) -> Cow<'_, Line> {
         if let Self::Plain(line) = self {

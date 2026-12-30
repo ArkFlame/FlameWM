@@ -76,3 +76,39 @@ fn bench_word_select() {
         });
     }
 }
+
+#[test]
+fn one_style_history_lines_copy_the_same_text_as_their_cells() {
+    let mut screen = Screen::new(10, 2, 100);
+    Parser::new().advance(
+        "plain  \r\n\r\n\x1b[31mred tail   \x1b[0m\r\nwraps past the margin here\r\n  漢字 wide\r\ne\u{301}mark\r\n\x1b[44m     \x1b[0m\r\nlast\r\nx\r\ny".as_bytes(),
+        &mut screen,
+    );
+    let last = screen.total_lines() - 1;
+    let mut expected = String::new();
+    let mut wrapped = false;
+    let mut line = crate::screen::Line::new();
+    for index in 0..=last {
+        assert!(screen.line_abs_into(index, &mut line));
+        if index > 0 && !wrapped {
+            expected.push('\n');
+        }
+        wrapped = line
+            .last()
+            .is_some_and(|cell| cell.attrs & crate::screen::attr::WRAPPED != 0);
+        let start = expected.len();
+        for cell in line
+            .iter()
+            .filter(|cell| cell.attrs & crate::screen::attr::SPACER == 0)
+        {
+            expected.push(cell.ch);
+            expected.extend(screen.combining_marks(cell));
+        }
+        if !wrapped {
+            let trimmed = expected[start..].trim_end().len();
+            expected.truncate(start + trimmed);
+        }
+    }
+    let span = Span::normalised((0, 0), (last, 9));
+    assert_eq!(selection_text(&screen, span), expected);
+}

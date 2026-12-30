@@ -52,6 +52,8 @@ fn mode() -> Mode {
 struct Frame {
     total: Duration,
     prep: Duration,
+    /// The longest named step inside `prep`, so a stall names what blocked the loop.
+    prep_phase: (&'static str, Duration),
     render: Duration,
     fence: Duration,
     submit: Duration,
@@ -67,6 +69,9 @@ impl Frame {
     /// Raises each stage of `self` to the worst value seen in `other`.
     fn raise_worst(&mut self, other: &Frame) {
         self.prep = self.prep.max(other.prep);
+        if other.prep_phase.1 > self.prep_phase.1 {
+            self.prep_phase = other.prep_phase;
+        }
         self.render = self.render.max(other.render);
         self.fence = self.fence.max(other.fence);
         self.submit = self.submit.max(other.submit);
@@ -210,10 +215,12 @@ fn finish(
     }
     if mode() == Mode::Frame {
         flamewm_api::diag_eprintln!(
-            "flamewm-wayland: frame total_us={} prep_us={} render_us={} fence_us={} submit_us={} \
+            "flamewm-wayland: frame total_us={} prep_us={} prep_phase={}:{} render_us={} fence_us={} submit_us={} \
              outputs={:#x} deferred={} input_age_us={} slow={} refusal={}",
             micros(frame.total),
             micros(frame.prep),
+            frame.prep_phase.0,
+            micros(frame.prep_phase.1),
             micros(frame.render),
             micros(frame.fence),
             micros(frame.submit),
@@ -270,7 +277,7 @@ fn window_end(live: &mut Live, now: Instant) {
     flamewm_api::diag_eprintln!(
         "flamewm-wayland: slow-frame window_s={} budget_us={} frames={} slow_frames={} \
          slow_dispatch={} missed_vblank={} late_flips={} deferred={} worst_total_us={} \
-         worst_outputs={:#x} worst_prep_us={} worst_render_us={} worst_fence_us={} worst_submit_us={} \
+         worst_outputs={:#x} worst_prep_us={} worst_prep_phase={}:{} worst_render_us={} worst_fence_us={} worst_submit_us={} \
          worst_input_age_us={} worst_dispatch={}:{} worst_refusal={} refusals={}",
         WINDOW.as_secs(),
         micros(live.budget),
@@ -283,6 +290,8 @@ fn window_end(live: &mut Live, now: Instant) {
         micros(window.worst_frame.total),
         window.worst_frame.outputs,
         micros(window.worst_stages.prep),
+        window.worst_stages.prep_phase.0,
+        micros(window.worst_stages.prep_phase.1),
         micros(window.worst_stages.render),
         micros(window.worst_stages.fence),
         micros(window.worst_stages.submit),
@@ -311,6 +320,22 @@ pub(crate) fn note_output(index: usize, started: Instant) {
             live.cur.outputs |= 1 << index;
         }
     });
+}
+
+/// Runs one preparation step, keeping the longest of the pass. Steps after the first render are ignored.
+pub(crate) fn phase<R>(name: &'static str, step: impl FnOnce() -> R) -> R {
+    if mode() == Mode::Off {
+        return step();
+    }
+    let started = Instant::now();
+    let result = step();
+    let elapsed = started.elapsed();
+    with(|live| {
+        if live.in_pass && !live.render_seen && elapsed > live.cur.prep_phase.1 {
+            live.cur.prep_phase = (name, elapsed);
+        }
+    });
+    result
 }
 
 /// `render_frame` returned after `elapsed`.

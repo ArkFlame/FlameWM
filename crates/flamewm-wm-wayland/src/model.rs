@@ -833,8 +833,7 @@ impl WindowModel {
         if index + 1 == self.windows.len() {
             return;
         }
-        let window = self.windows.remove(index);
-        self.windows.push(window);
+        self.windows[index..].rotate_left(1);
         self.bump_revision();
     }
 
@@ -869,19 +868,23 @@ impl WindowModel {
     /// `TabBox`. The model has no sticky state yet, so no window is sticky here; the shared
     /// predicate still takes the term, ready for when it does.
     pub fn switcher_order_in_scope(&self, all_workspaces: bool) -> Vec<WindowId> {
-        self.windows
-            .iter()
-            .rev()
-            .filter(|w| {
-                flamewm_api::switcher::in_switcher_scope(
-                    all_workspaces,
-                    self.current,
-                    w.workspace,
-                    false,
-                )
-            })
-            .map(|w| w.id)
-            .collect()
+        // Sized once: the filtered iterator has no lower bound, so `collect` would regrow the list.
+        let mut order = Vec::with_capacity(self.windows.len());
+        order.extend(
+            self.windows
+                .iter()
+                .rev()
+                .filter(|w| {
+                    flamewm_api::switcher::in_switcher_scope(
+                        all_workspaces,
+                        self.current,
+                        w.workspace,
+                        false,
+                    )
+                })
+                .map(|w| w.id),
+        );
+        order
     }
 
     /// True when `id` is minimised or on another workspace, so nothing of it is on screen.
@@ -1164,16 +1167,35 @@ impl WindowModel {
                     visible.push(window.id);
                 }
             }
-            visible.reverse();
             let changed = !visible.is_empty();
             self.show_desktop_hidden = visible;
             if changed {
                 self.bump_revision();
             }
         } else {
+            // `hidden` is bottom to top, so raising in that order rebuilds the stack. One pass pulls
+            // the hidden windows out and appends them; a `restore` per id rescans the stack each time.
             let hidden = std::mem::take(&mut self.show_desktop_hidden);
-            for id in hidden {
-                self.restore(id);
+            let rank: std::collections::HashMap<WindowId, usize> =
+                hidden.iter().copied().zip(0..).collect();
+            let mut restored: Vec<(usize, Managed)> = Vec::with_capacity(hidden.len());
+            let mut moved = false;
+            for mut window in std::mem::take(&mut self.windows) {
+                if let Some(&at) = rank.get(&window.id) {
+                    moved |= window.minimized;
+                    window.minimized = false;
+                    restored.push((at, window));
+                } else {
+                    moved |= !restored.is_empty();
+                    self.windows.push(window);
+                }
+            }
+            moved |= !restored.is_sorted_by_key(|(at, _)| *at);
+            restored.sort_unstable_by_key(|(at, _)| *at);
+            self.windows
+                .extend(restored.into_iter().map(|(_, window)| window));
+            if moved {
+                self.bump_revision();
             }
         }
     }

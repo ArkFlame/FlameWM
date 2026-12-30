@@ -3126,11 +3126,11 @@ impl Drm {
             .map(|out| refresh_interval(&out.output));
         let _slow = slow_frame::begin(budget);
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
-        outputs::commit_power(self, state, None);
+        slow_frame::phase("dpms", || outputs::commit_power(self, state, None));
         // A live shell scale change edits the outputs in place; re-place them and rebuild the layout
         // before this paint reads the pointer rows, output rects or the scale table.
         if outputs::layout_scales_stale(self, state) {
-            outputs::reflow_after_scale_change(self, state);
+            slow_frame::phase("reflow", || outputs::reflow_after_scale_change(self, state));
         }
         // Not an early return when every output is asleep: the paint still has to run `flush_pending_configure`
         // (client configures are not held by a dark output), consumes `take_scene_dirty` and `take_redraw`, applies
@@ -3174,18 +3174,20 @@ impl Drm {
             let first_signature = self.surface_signature == 0;
             let changed = self.surface_signature != 0 && signature != self.surface_signature;
             self.surface_signature = signature;
-            render::multi_gpu::refresh(
-                &mut self.gpu,
-                &mut self.render_nodes,
-                &self.session,
-                &self.seat,
-                self.primary_dev,
-                &self.gbm,
-                render::multi_gpu::RefreshConditions {
-                    connected: true,
-                    topology_changed: changed,
-                },
-            );
+            slow_frame::phase("gpu_pool", || {
+                render::multi_gpu::refresh(
+                    &mut self.gpu,
+                    &mut self.render_nodes,
+                    &self.session,
+                    &self.seat,
+                    self.primary_dev,
+                    &self.gbm,
+                    render::multi_gpu::RefreshConditions {
+                        connected: true,
+                        topology_changed: changed,
+                    },
+                );
+            });
             // `refresh` invalidates the pool on a topology change or a lost node, and a successful
             // build installs a new one: both fence the dmabuf cache inside `GpuRuntime`.
             // The offload tranche needs the pool's render node, so it is installed once the pool exists
@@ -3200,7 +3202,7 @@ impl Drm {
         // timelines after a resume/rebuild. Acquire sources are armed by the event loop (main.rs).
         state.ensure_drm_syncobj(self.device.device_fd());
         // Temporary-mode lease requests from the focus and fullscreen paths (G19), default-off.
-        self.apply_mode_leases(state);
+        slow_frame::phase("mode_lease", || self.apply_mode_leases(state));
         // Settle the hardware path before building each output's scene. An output with a
         // working LUT must never also receive the software veil used by another output.
         let mut veil_changed = false;
@@ -3285,17 +3287,21 @@ impl Drm {
                 }
                 _ => None,
             };
-            let cross_failures = crate::dmabuf::settle_pending_with_pool(
-                state,
-                &mut self.renderer,
-                pool.as_mut(),
-                anchor,
-            );
+            let cross_failures = slow_frame::phase("dmabuf_import", || {
+                crate::dmabuf::settle_pending_with_pool(
+                    state,
+                    &mut self.renderer,
+                    pool.as_mut(),
+                    anchor,
+                )
+            });
             drop(pool);
             self.note_cross_copy_failures(cross_failures);
         }
         #[cfg(not(feature = "multi-gpu"))]
-        crate::dmabuf::settle_pending(state, &mut self.renderer);
+        slow_frame::phase("dmabuf_import", || {
+            crate::dmabuf::settle_pending(state, &mut self.renderer);
+        });
         // Same per-paint stale-surface sweep as the nested path (`render/mod.rs:1375`): a client
         // that dies before its role-destroy callback keeps its home output otherwise. Only dead
         // keys are removed, so no live element, geometry or pixel changes. Precedent:
@@ -3900,9 +3906,9 @@ impl Drm {
                 // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
                 // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
                 sweep_dead_surface_outputs(|| state.prune_dead_surface_outputs());
-                if let Err(error) =
+                if let Err(error) = slow_frame::phase("desktop_backdrop", || {
                     render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
-                {
+                }) {
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: desktop backdrop failed: {error}"
                     );
@@ -3913,26 +3919,30 @@ impl Drm {
                     if out.output == state.output {
                         continue;
                     }
-                    if let Err(error) =
+                    if let Err(error) = slow_frame::phase("output_backdrop", || {
                         render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
-                    {
+                    }) {
                         flamewm_api::diag_eprintln!(
                             "flamewm-wayland: desktop backdrop failed on {}: {error}",
                             out.output.name()
                         );
                     }
                 }
-                if let Err(error) = render::refresh_dock_backdrops(state, &mut self.renderer) {
+                if let Err(error) = slow_frame::phase("dock_backdrop", || {
+                    render::refresh_dock_backdrops(state, &mut self.renderer)
+                }) {
                     flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {error}");
                 }
                 let cursor_len = cursor.len();
                 let mut elements = cursor;
-                let built = render::build_elements_recorded(
-                    state,
-                    &mut self.renderer,
-                    &mut elements,
-                    cursor_len,
-                );
+                let built = slow_frame::phase("scene_build", || {
+                    render::build_elements_recorded(
+                        state,
+                        &mut self.renderer,
+                        &mut elements,
+                        cursor_len,
+                    )
+                });
                 state.game_note_full(started);
                 let ring = built.scene_ring(cursor_len, render::ring_key(state));
                 SceneCache {
@@ -3971,7 +3981,7 @@ impl Drm {
                 .map(|element| output_scene_element(element, origin))
                 .collect()
         });
-        match &shifted {
+        slow_frame::phase("screencopy", || match &shifted {
             None => render::serve_screencopy_frame(
                 state,
                 &mut self.renderer,
@@ -3988,8 +3998,10 @@ impl Drm {
                 scene.cursor_len,
                 output_size,
             ),
-        }
-        render::serve_switcher_thumbs(state, &mut self.renderer);
+        });
+        slow_frame::phase("switcher_thumbs", || {
+            render::serve_switcher_thumbs(state, &mut self.renderer);
+        });
 
         // `FLAMEWM_WAYLAND_DUMP`: one readback of the primary output. Taking the path makes a set
         // request be consumed exactly once, and `state.dumped` stops main.rs's re-arming timer.

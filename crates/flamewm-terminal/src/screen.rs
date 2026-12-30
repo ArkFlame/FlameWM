@@ -496,6 +496,12 @@ impl Screen {
         }
     }
 
+    /// Scrollback line `index` as text, when its stored form is one char per cell; see `History::uniform_text`.
+    #[must_use]
+    pub fn history_text(&self, index: usize) -> Option<(&str, bool)> {
+        self.scrollback.get(index)?.uniform_text()
+    }
+
     /// Writes absolute line `index` into `out`, which is cleared first; false when the index is out of range. A walk
     /// over the scrollback reuses one buffer instead of allocating a decoded line per entry.
     pub fn line_abs_into(&self, index: usize, out: &mut Line) -> bool {
