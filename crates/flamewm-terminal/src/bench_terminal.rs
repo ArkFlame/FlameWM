@@ -1125,3 +1125,323 @@ fn more_suggest(area: &str, commands: &[(String, u64)], trie: &Trie, prefix: &st
         })
     });
 }
+
+type ModsParse = fn(&[String]) -> Mods;
+
+fn mods_current(n: &[String]) -> Mods {
+    Mods::from_names(n)
+}
+
+fn mods_any(n: &[String]) -> Mods {
+    let has = |w: &str| n.iter().any(|x| x.eq_ignore_ascii_case(w));
+    Mods {
+        shift: has("shift"),
+        alt: has("alt") || has("mod1"),
+        ctrl: has("ctrl") || has("control"),
+    }
+}
+
+fn mods_fold(n: &[String]) -> Mods {
+    n.iter().fold(Mods::default(), |m, x| {
+        let one = Mods::from_names(std::iter::once(x));
+        Mods {
+            shift: m.shift | one.shift,
+            alt: m.alt | one.alt,
+            ctrl: m.ctrl | one.ctrl,
+        }
+    })
+}
+
+fn mods_table(n: &[String]) -> Mods {
+    const TABLE: [(&str, usize); 5] = [
+        ("shift", 0),
+        ("alt", 1),
+        ("mod1", 1),
+        ("ctrl", 2),
+        ("control", 2),
+    ];
+    let mut set = [false; 3];
+    for x in n {
+        if let Some(&(_, i)) = TABLE.iter().find(|(w, _)| x.eq_ignore_ascii_case(w)) {
+            set[i] = true;
+        }
+    }
+    Mods {
+        shift: set[0],
+        alt: set[1],
+        ctrl: set[2],
+    }
+}
+
+fn mods_bits(n: &[String]) -> Mods {
+    let mut bits = 0_u8;
+    for x in n {
+        let is = |w: &str| x.eq_ignore_ascii_case(w);
+        bits |= u8::from(is("shift"));
+        bits |= u8::from(is("alt") || is("mod1")) << 1;
+        bits |= u8::from(is("ctrl") || is("control")) << 2;
+    }
+    Mods {
+        shift: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        ctrl: bits & 4 != 0,
+    }
+}
+
+fn mods_length(n: &[String]) -> Mods {
+    let mut mods = Mods::default();
+    for x in n {
+        match x.len() {
+            3 if x.eq_ignore_ascii_case("alt") => mods.alt = true,
+            4 if x.eq_ignore_ascii_case("mod1") => mods.alt = true,
+            4 if x.eq_ignore_ascii_case("ctrl") => mods.ctrl = true,
+            5 if x.eq_ignore_ascii_case("shift") => mods.shift = true,
+            7 if x.eq_ignore_ascii_case("control") => mods.ctrl = true,
+            _ => {}
+        }
+    }
+    mods
+}
+
+fn mods_stack(n: &[String]) -> Mods {
+    let mut mods = Mods::default();
+    for x in n {
+        let mut buf = [0_u8; 7];
+        let Some(low) = buf.get_mut(..x.len()) else {
+            continue;
+        };
+        low.copy_from_slice(x.as_bytes());
+        low.make_ascii_lowercase();
+        match &*low {
+            b"shift" => mods.shift = true,
+            b"alt" | b"mod1" => mods.alt = true,
+            b"ctrl" | b"control" => mods.ctrl = true,
+            _ => {}
+        }
+    }
+    mods
+}
+
+fn mods_first_byte(n: &[String]) -> Mods {
+    let mut mods = Mods::default();
+    for x in n {
+        let is = |w: &str| x.eq_ignore_ascii_case(w);
+        match x.bytes().next().map(|b| b.to_ascii_lowercase()) {
+            Some(b's') => mods.shift |= is("shift"),
+            Some(b'a') => mods.alt |= is("alt"),
+            Some(b'm') => mods.alt |= is("mod1"),
+            Some(b'c') => mods.ctrl |= is("ctrl") || is("control"),
+            _ => {}
+        }
+    }
+    mods
+}
+
+fn mods_reversed(n: &[String]) -> Mods {
+    Mods::from_names(n.iter().rev())
+}
+
+fn mods_exact_first(n: &[String]) -> Mods {
+    let mut mods = Mods::default();
+    for x in n {
+        match x.as_str() {
+            "Shift" => mods.shift = true,
+            "Alt" | "Mod1" => mods.alt = true,
+            "Control" | "Ctrl" => mods.ctrl = true,
+            _ => {
+                let one = Mods::from_names(std::iter::once(x));
+                mods.shift |= one.shift;
+                mods.alt |= one.alt;
+                mods.ctrl |= one.ctrl;
+            }
+        }
+    }
+    mods
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_key_mods_variants() {
+    let variants: [(&str, ModsParse); 11] = [
+        ("current", mods_current),
+        ("any", mods_any),
+        ("fold", mods_fold),
+        ("table", mods_table),
+        ("bits", mods_bits),
+        ("length", mods_length),
+        ("stack_lowercase", mods_stack),
+        ("first_byte", mods_first_byte),
+        ("reversed", mods_reversed),
+        ("exact_first", mods_exact_first),
+        ("heap_lowercase", mods_lowercase),
+    ];
+    let names = vec!["Shift".to_owned(), "Control".to_owned()];
+    let mixed: Vec<String> = ["MOD1", "cTrL", "shift", "Super", "", "Hyperkeys"]
+        .map(str::to_owned)
+        .to_vec();
+    for (name, run) in variants {
+        for input in [&names, &mixed] {
+            assert_eq!(run(input), mods_current(input), "{name}");
+        }
+        bench("term_key_mods", name, names.len(), || {
+            black_box(run(black_box(&names)));
+        });
+    }
+}
+
+struct Idle {
+    screen: Screen,
+    caches: [RunCache; 2],
+    kept: Vec<crate::view::Row>,
+    turn: usize,
+}
+
+type IdlePaint = fn(&mut Idle, &crate::themes::Palette, &GridOptions) -> Vec<crate::view::Row>;
+
+fn idle_update(
+    i: &mut Idle,
+    at: usize,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    i.caches[at].update(&mut i.screen, p, o).to_vec()
+}
+
+fn idle_current(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    idle_update(i, 0, p, o)
+}
+
+fn idle_new_cache(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    i.caches[0] = RunCache::default();
+    idle_update(i, 0, p, o)
+}
+
+fn idle_grid_runs(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    grid_runs(&i.screen, p, o)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+fn idle_twice(i: &mut Idle, p: &crate::themes::Palette, o: &GridOptions) -> Vec<crate::view::Row> {
+    idle_update(i, 0, p, o);
+    idle_update(i, 0, p, o)
+}
+
+fn idle_double_buffer(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    i.turn ^= 1;
+    idle_update(i, i.turn, p, o)
+}
+
+fn idle_cursor_toggle(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    let mut hidden = options();
+    hidden.cursor = false;
+    idle_update(i, 0, p, &hidden);
+    idle_update(i, 0, p, o)
+}
+
+fn idle_shape_toggle(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    let mut bar = options();
+    bar.cursor_shape = crate::screen::CursorShape::Bar;
+    idle_update(i, 0, p, &bar);
+    idle_update(i, 0, p, o)
+}
+
+fn idle_selection_toggle(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    let mut selected = options();
+    selected.selection = Some(crate::view::Span::normalised((0, 0), (0, 3)));
+    idle_update(i, 0, p, &selected);
+    idle_update(i, 0, p, o)
+}
+
+fn idle_scrolled_back(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    let mut back = options();
+    back.view_offset = 1;
+    idle_update(i, 0, p, &back);
+    idle_update(i, 0, p, o)
+}
+
+fn idle_retained(
+    i: &mut Idle,
+    p: &crate::themes::Palette,
+    o: &GridOptions,
+) -> Vec<crate::view::Row> {
+    if i.kept.is_empty() {
+        i.kept = idle_update(i, 0, p, o);
+    }
+    i.kept.clone()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_idle_repaint_variants() {
+    let variants: [(&str, IdlePaint); 10] = [
+        ("current", idle_current),
+        ("new_cache", idle_new_cache),
+        ("grid_runs", idle_grid_runs),
+        ("update_twice", idle_twice),
+        ("double_buffer", idle_double_buffer),
+        ("cursor_toggle", idle_cursor_toggle),
+        ("shape_toggle", idle_shape_toggle),
+        ("selection_toggle", idle_selection_toggle),
+        ("scrolled_back", idle_scrolled_back),
+        ("retained", idle_retained),
+    ];
+    let palette = builtin_themes()[0].palette.clone();
+    let options = options();
+    for (cols, rows) in [(80, 24), (320, 90)] {
+        let cells = cols * rows;
+        let (_, screen) = filled(cols, rows);
+        let expected: Vec<crate::view::Row> = grid_runs(&screen, &palette, &options)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        for (name, run) in variants {
+            let (_, screen) = filled(cols, rows);
+            let mut idle = Idle {
+                screen,
+                caches: [RunCache::default(), RunCache::default()],
+                kept: Vec::new(),
+                turn: 0,
+            };
+            for _ in 0..2 {
+                assert_eq!(run(&mut idle, &palette, &options), expected, "{name}");
+            }
+            bench("term_idle_repaint", name, cells, || {
+                black_box(run(&mut idle, &palette, &options));
+            });
+        }
+    }
+}

@@ -237,3 +237,141 @@ fn more_copies(screen: &Screen, span: Span, lines: usize) {
         out
     });
 }
+
+type Word = fn(&[crate::screen::Cell], usize) -> Option<(usize, usize)>;
+
+fn wordy(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+fn chars_of(line: &[crate::screen::Cell]) -> Vec<char> {
+    line.iter().map(|cell| cell.ch).collect()
+}
+fn word_current(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    word_bounds_cells(l, col)
+}
+fn word_char_vec(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    word_bounds(&chars_of(l), col)
+}
+fn word_position(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    if !l.get(col).is_some_and(|c| wordy(c.ch)) {
+        return None;
+    }
+    let start = l[..col]
+        .iter()
+        .rposition(|c| !wordy(c.ch))
+        .map_or(0, |i| i + 1);
+    let end = l[col..]
+        .iter()
+        .position(|c| !wordy(c.ch))
+        .map_or(l.len(), |i| col + i);
+    Some((start, end - 1))
+}
+fn word_take_while(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    if !l.get(col).is_some_and(|c| wordy(c.ch)) {
+        return None;
+    }
+    let left = l[..col].iter().rev().take_while(|c| wordy(c.ch)).count();
+    let right = l[col + 1..].iter().take_while(|c| wordy(c.ch)).count();
+    Some((col - left, col + right))
+}
+fn word_split(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for part in l.split(|c| !wordy(c.ch)) {
+        let end = start + part.len();
+        if (start..end).contains(&col) {
+            return Some((start, end - 1));
+        }
+        start = end + 1;
+    }
+    None
+}
+fn word_forward_scan(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    let mut start = None;
+    for (i, c) in l.iter().enumerate() {
+        if wordy(c.ch) {
+            start.get_or_insert(i);
+        } else {
+            if let Some(s) = start.filter(|_| i > col) {
+                return (s <= col).then_some((s, i - 1));
+            }
+            if i >= col {
+                return None;
+            }
+            start = None;
+        }
+    }
+    start
+        .filter(|&s| s <= col && col < l.len())
+        .map(|s| (s, l.len() - 1))
+}
+fn word_find(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    if !l.get(col).is_some_and(|c| wordy(c.ch)) {
+        return None;
+    }
+    let start = (0..col)
+        .rev()
+        .find(|&i| !wordy(l[i].ch))
+        .map_or(0, |i| i + 1);
+    let end = (col..l.len()).find(|&i| !wordy(l[i].ch)).unwrap_or(l.len());
+    Some((start, end - 1))
+}
+fn word_flags(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    let flags: Vec<bool> = l.iter().map(|c| wordy(c.ch)).collect();
+    if flags.get(col) != Some(&true) {
+        return None;
+    }
+    let start = flags[..col].iter().rposition(|f| !f).map_or(0, |i| i + 1);
+    let end = flags[col..]
+        .iter()
+        .position(|f| !f)
+        .map_or(flags.len(), |i| col + i);
+    Some((start, end - 1))
+}
+fn word_string(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    let text: String = l.iter().map(|c| c.ch).collect();
+    let chars: Vec<char> = text.chars().collect();
+    word_bounds(&chars, col)
+}
+fn word_window(l: &[crate::screen::Cell], col: usize) -> Option<(usize, usize)> {
+    // Decode a growing window around `col` until the word no longer touches its edges.
+    let mut reach = 16;
+    loop {
+        let from = col.saturating_sub(reach);
+        let to = (col + reach).min(l.len());
+        let (start, end) = word_bounds(&chars_of(&l[from..to]), col - from)?;
+        if (start > 0 || from == 0) && (end + 1 < to - from || to == l.len()) {
+            return Some((from + start, from + end));
+        }
+        reach *= 2;
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_word_select_variants() {
+    let variants: [(&str, Word); 10] = [
+        ("current", word_current),
+        ("char_vec", word_char_vec),
+        ("position", word_position),
+        ("take_while", word_take_while),
+        ("split", word_split),
+        ("forward_scan", word_forward_scan),
+        ("find", word_find),
+        ("flags", word_flags),
+        ("string", word_string),
+        ("window", word_window),
+    ];
+    for cols in [120, 4000] {
+        let mut screen = Screen::new(cols, 2, 0);
+        Parser::new().advance("w".repeat(cols - 1).as_bytes(), &mut screen);
+        let line = screen.line(0).clone();
+        for (name, run) in variants {
+            for col in [0, cols / 2, cols - 2, cols - 1] {
+                assert_eq!(run(&line, col), word_current(&line, col), "{name} {col}");
+            }
+            bench("term_word_select", name, cols, || {
+                black_box(run(black_box(&line), cols / 2));
+            });
+        }
+    }
+}

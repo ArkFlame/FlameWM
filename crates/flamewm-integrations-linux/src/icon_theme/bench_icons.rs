@@ -280,3 +280,222 @@ fn bench_icon_cache_variants() {
         });
     }
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_icon_lookup_variants() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    for scale in [200, 5000] {
+        let index = lookup_index(scale);
+        let name = format!("icon-{}", scale / 2);
+        let expected: Paths = Arc::from(index.lookup(&name, PX).0);
+        let names: Vec<String> = (0..scale).map(|icon| format!("icon-{icon}")).collect();
+        let resolved = |wanted: &String| -> (String, Paths) {
+            (wanted.clone(), Arc::from(index.lookup(wanted, PX).0))
+        };
+        let hashed: HashMap<String, Paths> = names.iter().map(resolved).collect();
+        let tree: BTreeMap<String, Paths> = names.iter().map(resolved).collect();
+        let sorted: Vec<(String, Paths)> = tree
+            .iter()
+            .map(|(key, paths)| (key.clone(), Arc::clone(paths)))
+            .collect();
+        macro_rules! lookup {
+            ($variant:expr, $body:expr) => {{
+                assert_eq!($body[..], expected[..], "{}", $variant);
+                bench("icon_lookup", $variant, scale, || {
+                    black_box($body);
+                });
+            }};
+        }
+        lookup!(
+            "prebuilt_hashmap",
+            Arc::clone(&hashed[black_box(name.as_str())])
+        );
+        lookup!(
+            "prebuilt_btreemap",
+            Arc::clone(&tree[black_box(name.as_str())])
+        );
+        lookup!("sorted_binary_search", {
+            let at = sorted
+                .binary_search_by(|entry| entry.0.as_str().cmp(black_box(name.as_str())))
+                .expect("cached");
+            Arc::clone(&sorted[at].1)
+        });
+        lookup!(
+            "memo_copied_to_vec",
+            index.candidates(black_box(&name), PX).to_vec()
+        );
+        lookup!(
+            "lookup_into_arc",
+            Paths::from(index.lookup(black_box(&name), PX).0)
+        );
+    }
+}
+
+/// The header lists and per-directory tables `IconThemeIndex::parse` derives from its sections.
+fn build_theme<'a>(
+    name: &str,
+    header: Option<&HashMap<String, String>>,
+    mut section: impl FnMut(&str) -> Option<&'a HashMap<String, String>>,
+) -> IconThemeIndex {
+    use super::index::{parse_dir, split_list};
+    let list = |key: &str| {
+        split_list(
+            header
+                .and_then(|map| map.get(key))
+                .map_or("", String::as_str),
+        )
+    };
+    let directories = list("Directories");
+    let mut theme = IconThemeIndex {
+        name: name.to_owned(),
+        inherits: list("Inherits"),
+        ..IconThemeIndex::default()
+    };
+    for dir in &directories {
+        let entry = section(dir).map(parse_dir);
+        if let Some(entry) = &entry {
+            theme.dirs.insert(dir.clone(), entry.clone());
+        }
+        theme.dir_entries.push(entry);
+    }
+    for dir in list("ScaledDirectories") {
+        if theme.dirs.contains_key(&dir) {
+            continue;
+        }
+        let Some(found) = section(&dir) else {
+            continue;
+        };
+        let mut entry = parse_dir(found);
+        if entry.scale == 1 {
+            entry.scale = 2;
+        }
+        theme.dirs.insert(dir, entry);
+    }
+    theme.directories = directories;
+    theme
+}
+
+type Section = HashMap<String, String>;
+
+/// Calls `header` for each section title and `pair` for each key inside a named section.
+fn scan_theme<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    mut visit: impl FnMut(&'a str, Option<(&'a str, &'a str)>),
+) {
+    let mut current = "";
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current = line[1..line.len() - 1].trim();
+            visit(current, None);
+        } else if !current.is_empty()
+            && let Some((key, value)) = line.split_once('=')
+        {
+            visit(current, Some((key.trim(), value.trim())));
+        }
+    }
+}
+
+fn add_pair(section: &mut Section, pair: Option<(&str, &str)>) {
+    if let Some((key, value)) = pair {
+        section.insert(key.to_owned(), value.to_owned());
+    }
+}
+
+fn parse_hashed<'a>(lines: impl Iterator<Item = &'a str>, capacity: usize) -> IconThemeIndex {
+    let mut sections: HashMap<&str, Section> = HashMap::with_capacity(capacity);
+    scan_theme(lines, |title, pair| {
+        add_pair(sections.entry(title).or_default(), pair);
+    });
+    build_theme("Bench", sections.get("Icon Theme"), |dir| sections.get(dir))
+}
+
+/// Sections kept in file order, with repeated titles merged by a sort.
+fn parse_sorted_vec(text: &str) -> IconThemeIndex {
+    let mut blocks: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
+    scan_theme(text.lines(), |title, pair| match pair {
+        None => blocks.push((title, Vec::new())),
+        Some(pair) => {
+            if let Some(block) = blocks.last_mut() {
+                block.1.push(pair);
+            }
+        }
+    });
+    blocks.sort_by(|l, r| l.0.cmp(r.0));
+    let sections: Vec<(&str, Section)> = blocks
+        .chunk_by(|l, r| l.0 == r.0)
+        .map(|group| {
+            let mut section = Section::new();
+            for pair in group.iter().flat_map(|block| &block.1) {
+                add_pair(&mut section, Some(*pair));
+            }
+            (group[0].0, section)
+        })
+        .collect();
+    let find = |wanted: &str| {
+        sections
+            .binary_search_by(|entry| entry.0.cmp(wanted))
+            .ok()
+            .map(|at| &sections[at].1)
+    };
+    build_theme("Bench", find("Icon Theme"), find)
+}
+
+fn assert_same_theme(got: &IconThemeIndex, want: &IconThemeIndex, variant: &str) {
+    assert_eq!(got.name, want.name, "{variant}");
+    assert_eq!(got.inherits, want.inherits, "{variant}");
+    assert_eq!(got.directories, want.directories, "{variant}");
+    assert_eq!(got.dirs, want.dirs, "{variant}");
+    assert_eq!(got.dir_entries, want.dir_entries, "{variant}");
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_theme_index_parse_variants() {
+    use std::collections::BTreeMap;
+
+    for scale in [20, 600] {
+        let text = theme_text(scale);
+        let expected = IconThemeIndex::parse("Bench", &text);
+        macro_rules! parse {
+            ($variant:expr, $body:expr) => {{
+                assert_same_theme(&$body, &expected, $variant);
+                bench("theme_index_parse", $variant, scale, || {
+                    black_box($body);
+                });
+            }};
+        }
+        parse!("borrowed_titles", parse_hashed(black_box(&text).lines(), 0));
+        parse!(
+            "presized_sections",
+            parse_hashed(black_box(&text).lines(), scale + SIZES.len() + 1)
+        );
+        parse!(
+            "split_newline",
+            parse_hashed(black_box(&text).split('\n'), 0)
+        );
+        parse!(
+            "split_inclusive",
+            parse_hashed(black_box(&text).split_inclusive('\n'), 0)
+        );
+        parse!("btree_sections", {
+            let mut sections: BTreeMap<&str, Section> = BTreeMap::new();
+            scan_theme(black_box(&text).lines(), |title, pair| {
+                add_pair(sections.entry(title).or_default(), pair);
+            });
+            build_theme("Bench", sections.get("Icon Theme"), |dir| sections.get(dir))
+        });
+        parse!("sorted_vec_sections", parse_sorted_vec(black_box(&text)));
+        parse!("validated_utf8_bytes", {
+            let bytes = black_box(text.as_bytes());
+            IconThemeIndex::parse("Bench", std::str::from_utf8(bytes).expect("utf8"))
+        });
+        parse!("cached_clone", black_box(&expected).clone());
+    }
+}

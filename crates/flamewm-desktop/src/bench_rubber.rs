@@ -473,3 +473,264 @@ fn bench_rubber_toggle_variants() {
         }
     }
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_rubber_step_count_variants() {
+    for count in [32_usize, 128, 2048] {
+        let rects = tiles(count);
+        let new = Rect::new(0, 0, 520, 420);
+        let expected = rects.iter().filter(|r| r.intersects(new)).count();
+        let edges: Vec<[i32; 4]> = rects
+            .iter()
+            .map(|r| [r.x, r.y, r.right(), r.bottom()])
+            .collect();
+        let mut sorted = rects.clone();
+        sorted.sort_by_key(|r| r.x);
+        let hit = |e: &[i32; 4], band: Rect| {
+            e[0] < band.right() && band.x < e[2] && e[1] < band.bottom() && band.y < e[3]
+        };
+        macro_rules! step {
+            ($name:expr, $body:expr) => {{
+                assert_eq!($body, expected, "{}", $name);
+                harness::bench("rubber-step", $name, count, || {
+                    black_box($body);
+                });
+            }};
+        }
+        step!("edge-array-scan", {
+            let band = black_box(new);
+            edges.iter().filter(|e| hit(e, band)).count()
+        });
+        step!("branchless-sum", {
+            let band = black_box(new);
+            rects
+                .iter()
+                .map(|r| {
+                    usize::from(
+                        (r.x < band.right())
+                            & (band.x < r.right())
+                            & (r.y < band.bottom())
+                            & (band.y < r.bottom()),
+                    )
+                })
+                .sum::<usize>()
+        });
+        step!("chunked-scan", {
+            let band = black_box(new);
+            rects
+                .chunks(8)
+                .map(|chunk| chunk.iter().filter(|r| r.intersects(band)).count())
+                .sum::<usize>()
+        });
+        step!("sorted-x-cutoff", {
+            let band = black_box(new);
+            let end = sorted.partition_point(|r| r.x < band.right());
+            sorted[..end].iter().filter(|r| r.intersects(band)).count()
+        });
+        step!("grid-arithmetic", {
+            // Matches `tiles`: 40 columns of 96 px squares, row-major.
+            let band = black_box(new);
+            let columns = ((band.right() + 95) / 96).clamp(0, 40) as usize;
+            let rows = ((band.bottom() + 95) / 96).max(0) as usize;
+            (0..rows.min(count.div_ceil(40)))
+                .map(|row| columns.min(count - row * 40))
+                .sum::<usize>()
+        });
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_selection_diff_variants() {
+    for count in [128_usize, 4096] {
+        let previous = (0..count)
+            .map(|index| format!("/home/user/Desktop/file-{index:05}"))
+            .collect::<BTreeSet<_>>();
+        let selected = previous.iter().skip(1).cloned().collect::<BTreeSet<_>>();
+        let expected = selection_changes(&previous, &selected, |_| Some(0));
+        let previous_vec: Vec<&String> = previous.iter().collect();
+        let selected_vec: Vec<&String> = selected.iter().collect();
+        let previous_hash: HashSet<&String> = previous.iter().collect();
+        let selected_hash: HashSet<&String> = selected.iter().collect();
+        let row = |id: &String, on: bool| (Some(0_usize), id.clone(), on);
+        macro_rules! diff {
+            ($name:expr, $body:expr) => {{
+                assert_eq!($body, expected, "{}", $name);
+                harness::bench("selection-diff", $name, count, || {
+                    black_box($body);
+                });
+            }};
+        }
+        diff!("two-differences-sorted", {
+            let mut out: Vec<_> = black_box(&previous)
+                .difference(&selected)
+                .map(|id| row(id, false))
+                .chain(selected.difference(&previous).map(|id| row(id, true)))
+                .collect();
+            out.sort_by(|l, r| l.1.cmp(&r.1));
+            out
+        });
+        diff!("merge-sorted-slices", {
+            let (left, right) = (black_box(&previous_vec), &selected_vec);
+            let (mut l, mut r) = (0, 0);
+            let mut out = Vec::new();
+            while l < left.len() || r < right.len() {
+                let order = match (left.get(l), right.get(r)) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Greater,
+                };
+                match order {
+                    std::cmp::Ordering::Less => {
+                        out.push(row(left[l], false));
+                        l += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        out.push(row(right[r], true));
+                        r += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        l += 1;
+                        r += 1;
+                    }
+                }
+            }
+            out
+        });
+        diff!("binary-search-slices", {
+            let mut out: Vec<_> = black_box(&previous_vec)
+                .iter()
+                .filter(|id| selected_vec.binary_search(id).is_err())
+                .map(|id| row(id, false))
+                .chain(
+                    selected_vec
+                        .iter()
+                        .filter(|id| previous_vec.binary_search(id).is_err())
+                        .map(|id| row(id, true)),
+                )
+                .collect();
+            out.sort_by(|l, r| l.1.cmp(&r.1));
+            out
+        });
+        diff!("hashset-probe", {
+            let mut out: Vec<_> = black_box(&previous_vec)
+                .iter()
+                .filter(|id| !selected_hash.contains(*id))
+                .map(|id| row(id, false))
+                .chain(
+                    selected_vec
+                        .iter()
+                        .filter(|id| !previous_hash.contains(*id))
+                        .map(|id| row(id, true)),
+                )
+                .collect();
+            out.sort_by(|l, r| l.1.cmp(&r.1));
+            out
+        });
+        diff!("toggle-btreemap", {
+            let mut map: BTreeMap<&String, bool> =
+                black_box(&previous).iter().map(|id| (id, false)).collect();
+            for id in &selected {
+                if map.remove(id).is_none() {
+                    map.insert(id, true);
+                }
+            }
+            map.into_iter()
+                .map(|(id, on)| row(id, on))
+                .collect::<Vec<_>>()
+        });
+        diff!("union-filter", {
+            black_box(&previous)
+                .union(&selected)
+                .filter(|id| previous.contains(*id) != selected.contains(*id))
+                .map(|id| row(id, selected.contains(id)))
+                .collect::<Vec<_>>()
+        });
+        diff!("tagged-sort", {
+            let mut tagged: Vec<(&String, bool)> = black_box(&previous_vec)
+                .iter()
+                .map(|id| (*id, false))
+                .chain(selected_vec.iter().map(|id| (*id, true)))
+                .collect();
+            tagged.sort_unstable();
+            tagged
+                .chunk_by(|a, b| a.0 == b.0)
+                .filter(|group| group.len() == 1)
+                .map(|group| row(group[0].0, group[0].1))
+                .collect::<Vec<_>>()
+        });
+        diff!("presized-output", {
+            let mut out = Vec::with_capacity(previous.len().abs_diff(selected.len()));
+            for id in black_box(&previous).symmetric_difference(&selected) {
+                out.push(row(id, selected.contains(id)));
+            }
+            out
+        });
+
+        // Dragging the selection: which of the 128 drawn tiles are sources.
+        let visible = previous.iter().take(128).collect::<Vec<_>>();
+        let sources_expected = visible
+            .iter()
+            .filter(|id| selected.contains(id.as_str()))
+            .count();
+        macro_rules! sources {
+            ($name:expr, $body:expr) => {{
+                assert_eq!($body, sources_expected, "{}", $name);
+                harness::bench("drag-source-tiles", $name, count, || {
+                    black_box($body);
+                });
+            }};
+        }
+        sources!("binary-search-slice", {
+            black_box(&visible)
+                .iter()
+                .filter(|id| selected_vec.binary_search(id).is_ok())
+                .count()
+        });
+        sources!("prebuilt-hashset", {
+            black_box(&visible)
+                .iter()
+                .filter(|id| selected_hash.contains(*id))
+                .count()
+        });
+        sources!("merge-walk", {
+            let mut rest = selected.iter().peekable();
+            black_box(&visible)
+                .iter()
+                .filter(|id| {
+                    while rest.next_if(|other| other < *id).is_some() {}
+                    rest.peek() == Some(*id)
+                })
+                .count()
+        });
+        sources!("intersection", {
+            let drawn = black_box(&visible)
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<BTreeSet<_>>();
+            let chosen = selected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            drawn.intersection(&chosen).count()
+        });
+        sources!("subtract-unselected", {
+            black_box(&visible).len()
+                - visible
+                    .iter()
+                    .filter(|id| !selected.contains(id.as_str()))
+                    .count()
+        });
+        sources!("bool-mask", {
+            let mask: Vec<bool> = black_box(&visible)
+                .iter()
+                .map(|id| selected.contains(id.as_str()))
+                .collect();
+            mask.into_iter().filter(|&on| on).count()
+        });
+        sources!("linear-slice", {
+            black_box(&visible)
+                .iter()
+                .filter(|id| selected_vec.iter().take(129).any(|other| other == *id))
+                .count()
+        });
+    }
+}

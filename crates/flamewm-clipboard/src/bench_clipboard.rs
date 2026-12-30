@@ -1,5 +1,6 @@
 //! Benchmarks of clipboard payload encoding, parsing and the keeper history.
 
+use std::collections::{BTreeMap, LinkedList, VecDeque};
 use std::hint::black_box;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
@@ -9,9 +10,13 @@ use std::sync::Arc;
 
 use flamewm_api::uri::percent_encode_path;
 
-use crate::FileOp;
+use flamewm_api::clipboard::ClipboardHistoryEntry;
+
 use crate::codec;
+use crate::history::MAX_BYTES;
+use crate::history::MAX_ITEMS;
 use crate::history::{ClipHistory, Item};
+use crate::{FileOp, MAX_ITEM_BYTES};
 
 mod harness {
     include!(concat!(
@@ -412,5 +417,401 @@ fn bench_history() {
         bench("clip_history_list", "revision_check", bytes, || {
             black_box(history.revision());
         });
+    }
+}
+
+type ParseUris = fn(&[u8]) -> Vec<PathBuf>;
+
+fn keep_line(line: &str) -> Option<PathBuf> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        None
+    } else {
+        codec::parse_file_uri(line)
+    }
+}
+
+fn utf8(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
+fn parse_for_loop(bytes: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in utf8(bytes).lines() {
+        out.extend(keep_line(line));
+    }
+    out
+}
+
+fn parse_presized(bytes: &[u8]) -> Vec<PathBuf> {
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut out = Vec::with_capacity(lines);
+    out.extend(utf8(bytes).lines().filter_map(keep_line));
+    out
+}
+
+fn parse_split_newline(bytes: &[u8]) -> Vec<PathBuf> {
+    utf8(bytes).split('\n').filter_map(keep_line).collect()
+}
+
+fn parse_split_crlf(bytes: &[u8]) -> Vec<PathBuf> {
+    utf8(bytes)
+        .split_terminator("\r\n")
+        .flat_map(str::lines)
+        .filter_map(keep_line)
+        .collect()
+}
+
+fn parse_byte_split(bytes: &[u8]) -> Vec<PathBuf> {
+    if std::str::from_utf8(bytes).is_err() {
+        return Vec::new();
+    }
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| keep_line(utf8(line)))
+        .collect()
+}
+
+fn parse_fold(bytes: &[u8]) -> Vec<PathBuf> {
+    utf8(bytes).lines().fold(Vec::new(), |mut out, line| {
+        out.extend(keep_line(line));
+        out
+    })
+}
+
+fn parse_two_passes(bytes: &[u8]) -> Vec<PathBuf> {
+    let lines: Vec<&str> = utf8(bytes).lines().collect();
+    lines.into_iter().filter_map(keep_line).collect()
+}
+
+fn parse_two_threads(bytes: &[u8]) -> Vec<PathBuf> {
+    let text = utf8(bytes);
+    let half = text.len() / 2;
+    let cut = text.as_bytes()[half..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |at| half + at + 1);
+    let (head, tail) = text.split_at(cut);
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| tail.lines().filter_map(keep_line).collect::<Vec<_>>());
+        let mut out: Vec<PathBuf> = head.lines().filter_map(keep_line).collect();
+        out.extend(second.join().unwrap_or_default());
+        out
+    })
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_parse_variants() {
+    let variants: [(&str, ParseUris); 8] = [
+        ("for_loop", parse_for_loop),
+        ("presized", parse_presized),
+        ("split_newline", parse_split_newline),
+        ("split_crlf", parse_split_crlf),
+        ("byte_split", parse_byte_split),
+        ("fold", parse_fold),
+        ("two_passes", parse_two_passes),
+        ("two_threads", parse_two_threads),
+    ];
+    for count in [1, 5_000] {
+        let list = codec::uri_list(&paths(count));
+        let expected = codec::parse_uri_list(&list);
+        for (name, parse) in variants {
+            assert_eq!(parse(&list), expected, "{name} {count}");
+            bench("clip_file_parse", name, count, || {
+                black_box(parse(black_box(&list)));
+            });
+        }
+    }
+}
+
+/// `(id, preview, text)` of one kept item.
+type Kept = (u64, String, String);
+
+/// Containers for a text-only history model; the newest item is the front.
+trait Store: Default {
+    fn front(&self) -> Option<&Kept>;
+    fn push_front(&mut self, kept: Kept);
+    fn pop_back(&mut self) -> Option<Kept>;
+    fn count(&self) -> usize;
+    fn newest_first(&self) -> impl Iterator<Item = &Kept>;
+}
+
+#[derive(Default)]
+struct Deque(VecDeque<Kept>);
+
+impl Store for Deque {
+    fn front(&self) -> Option<&Kept> {
+        self.0.front()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.push_front(kept);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.0.pop_back()
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.iter()
+    }
+}
+
+#[derive(Default)]
+struct VecTail(Vec<Kept>);
+
+impl Store for VecTail {
+    fn front(&self) -> Option<&Kept> {
+        self.0.last()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.push(kept);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        (!self.0.is_empty()).then(|| self.0.remove(0))
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.iter().rev()
+    }
+}
+
+#[derive(Default)]
+struct VecHead(Vec<Kept>);
+
+impl Store for VecHead {
+    fn front(&self) -> Option<&Kept> {
+        self.0.first()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.insert(0, kept);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.0.pop()
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.iter()
+    }
+}
+
+#[derive(Default)]
+struct List(LinkedList<Kept>);
+
+impl Store for List {
+    fn front(&self) -> Option<&Kept> {
+        self.0.front()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.push_front(kept);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.0.pop_back()
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.iter()
+    }
+}
+
+#[derive(Default)]
+struct ById(BTreeMap<u64, Kept>);
+
+impl Store for ById {
+    fn front(&self) -> Option<&Kept> {
+        self.0.values().next_back()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.insert(kept.0, kept);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.0.pop_first().map(|e| e.1)
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.values().rev()
+    }
+}
+
+#[derive(Default)]
+struct BoxedDeque(VecDeque<Box<Kept>>);
+
+impl Store for BoxedDeque {
+    fn front(&self) -> Option<&Kept> {
+        self.0.front().map(|k| &**k)
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.0.push_front(Box::new(kept));
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.0.pop_back().map(|k| *k)
+    }
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.0.iter().map(|k| &**k)
+    }
+}
+
+/// Fixed ring with one spare slot for the push that precedes eviction.
+struct Ring {
+    slots: [Option<Kept>; MAX_ITEMS + 1],
+    head: usize,
+    len: usize,
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl Store for Ring {
+    fn front(&self) -> Option<&Kept> {
+        self.slots[self.head].as_ref()
+    }
+    fn push_front(&mut self, kept: Kept) {
+        self.head = (self.head + MAX_ITEMS) % (MAX_ITEMS + 1);
+        self.slots[self.head] = Some(kept);
+        self.len += 1;
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots[(self.head + self.len) % (MAX_ITEMS + 1)].take()
+    }
+    fn count(&self) -> usize {
+        self.len
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        (0..self.len).filter_map(|i| self.slots[(self.head + i) % (MAX_ITEMS + 1)].as_ref())
+    }
+}
+
+/// Entries stay put in a slab; only their slot numbers move.
+#[derive(Default)]
+struct Slab {
+    slots: Vec<Option<Kept>>,
+    free: Vec<usize>,
+    order: VecDeque<usize>,
+}
+
+impl Store for Slab {
+    fn front(&self) -> Option<&Kept> {
+        self.order.front().and_then(|&at| self.slots[at].as_ref())
+    }
+    fn push_front(&mut self, kept: Kept) {
+        let at = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        self.slots[at] = Some(kept);
+        self.order.push_front(at);
+    }
+    fn pop_back(&mut self) -> Option<Kept> {
+        let at = self.order.pop_back()?;
+        self.free.push(at);
+        self.slots[at].take()
+    }
+    fn count(&self) -> usize {
+        self.order.len()
+    }
+    fn newest_first(&self) -> impl Iterator<Item = &Kept> {
+        self.order.iter().filter_map(|&at| self.slots[at].as_ref())
+    }
+}
+
+#[derive(Default)]
+struct Model<S: Store> {
+    store: S,
+    bytes: usize,
+    last_id: u64,
+}
+
+impl<S: Store> Model<S> {
+    fn push(&mut self, text: String) -> bool {
+        if text.is_empty()
+            || text.len() > MAX_ITEM_BYTES
+            || self.store.front().is_some_and(|k| k.2 == text)
+        {
+            codec::wipe_bytes(&mut text.into_bytes());
+            return false;
+        }
+        self.bytes += text.len();
+        self.last_id += 1;
+        let preview = flamewm_api::clipboard::preview(&text);
+        self.store.push_front((self.last_id, preview, text));
+        while self.store.count() > MAX_ITEMS || self.bytes > MAX_BYTES {
+            let Some((_, preview, text)) = self.store.pop_back() else {
+                break;
+            };
+            self.bytes -= text.len();
+            codec::wipe_bytes(&mut preview.into_bytes());
+            codec::wipe_bytes(&mut text.into_bytes());
+        }
+        true
+    }
+
+    fn listing(&self) -> Vec<ClipboardHistoryEntry> {
+        self.store
+            .newest_first()
+            .map(|k| ClipboardHistoryEntry {
+                id: k.0,
+                preview: k.1.clone(),
+                len: k.2.len(),
+            })
+            .collect()
+    }
+}
+
+fn run_model<S: Store>(name: &str, bytes: usize, texts: &[String; 2]) {
+    let mut history = ClipHistory::new();
+    let mut model = Model::<S>::default();
+    // Past both caps, with one duplicate push.
+    for turn in 0..MAX_ITEMS * 2 + 3 {
+        let text = &texts[(turn - usize::from(turn == 3)) % 2];
+        assert_eq!(
+            model.push(text.clone()),
+            history.push(Item::Text(text.clone())),
+            "{name} {bytes}"
+        );
+    }
+    assert_eq!(model.listing(), history.listing(), "{name} {bytes}");
+    let mut turn = usize::from(model.store.front().is_some_and(|k| k.2 == texts[1]));
+    bench("clip_history_push", name, bytes, || {
+        turn ^= 1;
+        black_box(model.push(texts[turn].clone()));
+    });
+    bench("clip_history_list", name, bytes, || {
+        black_box(model.listing());
+    });
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_history_variants() {
+    for bytes in [64, 1 << 20] {
+        let texts = ["a".repeat(bytes), "b".repeat(bytes)];
+        run_model::<Deque>("vecdeque", bytes, &texts);
+        run_model::<VecTail>("vec_tail", bytes, &texts);
+        run_model::<VecHead>("vec_head", bytes, &texts);
+        run_model::<List>("linked_list", bytes, &texts);
+        run_model::<ById>("btree_by_id", bytes, &texts);
+        run_model::<BoxedDeque>("boxed_deque", bytes, &texts);
+        run_model::<Ring>("fixed_ring", bytes, &texts);
+        run_model::<Slab>("slab", bytes, &texts);
     }
 }

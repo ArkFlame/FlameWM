@@ -908,3 +908,417 @@ fn bench_start_surface_template_variants() {
         });
     }
 }
+
+fn event_project_twice(docs: &mut PanelDocs, snapshots: &[ShellSnapshot; 2], i: usize) -> usize {
+    event_current(docs, snapshots, i);
+    event_current(docs, snapshots, i)
+}
+
+fn event_fresh_document(docs: &mut PanelDocs, snapshots: &[ShellSnapshot; 2], i: usize) -> usize {
+    docs.documents[0] = decode(PANEL_ARTIFACT);
+    docs.caches[0] = TaskIconCache::default();
+    event_all_domains(docs, snapshots, i)
+}
+
+fn event_via_other(docs: &mut PanelDocs, snapshots: &[ShellSnapshot; 2], i: usize) -> usize {
+    event_current(docs, snapshots, 1 - i);
+    event_current(docs, snapshots, i)
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_open_close_variants() {
+    let variants: [(&str, PanelEvent); 10] = [
+        ("current", event_current),
+        ("with_workspaces", event_with_workspaces),
+        ("all_domains", event_all_domains),
+        ("fresh_cache", event_fresh_cache),
+        ("double_buffer", event_double_buffer),
+        ("key_guard", event_key_guard),
+        ("prebuilt_swap", event_prebuilt_swap),
+        ("project_twice", event_project_twice),
+        ("fresh_document", event_fresh_document),
+        ("via_other", event_via_other),
+    ];
+    let _guard = icon_test_lock().lock();
+    for scale in WINDOW_SCALES {
+        let base = panel_snapshot(scale);
+        let mut closed = base.clone();
+        closed.windows.pop();
+        closed.panels.tasks.pop();
+        let snapshots = [base, closed];
+        let mut reference = PanelDocs::new(&snapshots);
+        let expected = [0, 1].map(|i| {
+            let at = event_current(&mut reference, &snapshots, i);
+            panel_boxes(&reference.documents[at])
+        });
+        for (name, event) in variants {
+            let mut docs = PanelDocs::new(&snapshots);
+            for (i, wanted) in expected.iter().enumerate() {
+                let at = event(&mut docs, &snapshots, i);
+                assert!(panel_boxes(&docs.documents[at]) == *wanted, "{name}");
+            }
+            let mut step = 0_usize;
+            harness::bench("open_close", name, scale, || {
+                step += 1;
+                black_box(event(&mut docs, &snapshots, step % 2));
+            });
+        }
+    }
+}
+
+type Slots = Vec<Option<WindowRef>>;
+type Rects = Vec<(WindowRef, [u32; 4])>;
+type Geometry = fn(&UiDocument, &ShellSnapshot, &OutputId) -> Rects;
+
+fn geo_slots(snapshot: &ShellSnapshot, output: &OutputId) -> Slots {
+    flamewm_shell_core::task_slot_windows_on_output_and_workspace(
+        &snapshot.panels,
+        &snapshot.windows,
+        Some(output),
+        Some(0),
+    )
+}
+
+fn geo_rect(document: &UiDocument, index: usize) -> Option<(f32, f32, f32, f32)> {
+    let id = PanelView::TASK_SLOT_IDS.get(index)?;
+    document.layout_box_by_id(id, VIEWPORT)
+}
+
+fn geo_current(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    let slots = vec![(o.clone(), geo_slots(s, o))];
+    crate::taskbar::tasks::icon_geometry::desired_output_slot_geometry(&slots, |_, i| {
+        geo_rect(d, i)
+    })
+}
+
+fn geo_single(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    crate::taskbar::tasks::icon_geometry::desired_slot_geometry(&geo_slots(s, o), |i| {
+        geo_rect(d, i)
+    })
+}
+
+fn geo_pair(
+    d: &UiDocument,
+    index: usize,
+    window: Option<WindowRef>,
+) -> Option<(WindowRef, [u32; 4])> {
+    let (x, y, w, h) = geo_rect(d, index)?;
+    Some((
+        window?,
+        crate::taskbar::tasks::icon_geometry::cardinal_rect(x, y, w, h),
+    ))
+}
+
+fn geo_loop(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    let slots = geo_slots(s, o);
+    let mut out = Vec::with_capacity(slots.len());
+    for (i, window) in slots.into_iter().enumerate() {
+        out.extend(geo_pair(d, i, window));
+    }
+    out
+}
+
+fn geo_zip_ids(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    geo_slots(s, o)
+        .into_iter()
+        .zip(PanelView::TASK_SLOT_IDS)
+        .filter_map(|(window, id)| {
+            let window = window?;
+            let (x, y, w, h) = d.layout_box_by_id(id, VIEWPORT)?;
+            let rect = crate::taskbar::tasks::icon_geometry::cardinal_rect(x, y, w, h);
+            Some((window, rect))
+        })
+        .collect()
+}
+
+fn geo_capped(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    geo_slots(s, o)
+        .into_iter()
+        .take(PanelView::TASK_SLOT_IDS.len())
+        .enumerate()
+        .filter_map(|(i, window)| geo_pair(d, i, window))
+        .collect()
+}
+
+fn geo_boxes_first(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    let all = panel_boxes(d);
+    geo_slots(s, o)
+        .into_iter()
+        .zip(all)
+        .filter_map(|(window, rect)| {
+            let (x, y, w, h) = rect?;
+            let rect = crate::taskbar::tasks::icon_geometry::cardinal_rect(x, y, w, h);
+            Some((window?, rect))
+        })
+        .collect()
+}
+
+fn geo_reverse(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    let mut out: Rects = geo_slots(s, o)
+        .into_iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, window)| geo_pair(d, i, window))
+        .collect();
+    out.reverse();
+    out
+}
+
+fn geo_manual_round(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    let round = |v: f32| v.round().clamp(0.0, f32::from(u16::MAX)) as u32;
+    geo_slots(s, o)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, window)| {
+            let window = window?;
+            let (x, y, w, h) = geo_rect(d, i)?;
+            Some((window, [round(x), round(y), round(w), round(h)]))
+        })
+        .collect()
+}
+
+fn geo_from_states(d: &UiDocument, s: &ShellSnapshot, o: &OutputId) -> Rects {
+    flamewm_shell_core::task_visual_states_on_output_and_workspace(
+        &s.panels,
+        &s.windows,
+        &[],
+        Some(o),
+        Some(0),
+    )
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, state)| geo_pair(d, i, state.window))
+    .collect()
+}
+
+fn geo_direct_tasks(d: &UiDocument, s: &ShellSnapshot, _: &OutputId) -> Rects {
+    // Fixture windows are all local, unskipped and on workspace 0.
+    s.panels
+        .tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| match entry.kind {
+            TaskEntryKind::Window { window } => geo_pair(d, i, Some(window)),
+            TaskEntryKind::PinnedSlot { window } => geo_pair(d, i, window),
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_panel_icon_geometry_variants() {
+    let variants: [(&str, Geometry); 10] = [
+        ("current", geo_current),
+        ("single_output", geo_single),
+        ("loop", geo_loop),
+        ("zip_ids", geo_zip_ids),
+        ("capped", geo_capped),
+        ("boxes_first", geo_boxes_first),
+        ("reverse", geo_reverse),
+        ("manual_round", geo_manual_round),
+        ("from_states", geo_from_states),
+        ("direct_tasks", geo_direct_tasks),
+    ];
+    let _guard = icon_test_lock().lock();
+    let output = OutputId::new("A");
+    for scale in WINDOW_SCALES {
+        let base = panel_snapshot(scale);
+        let mut document = decode(PANEL_ARTIFACT);
+        windows_event(&mut document, &base, &mut TaskIconCache::default());
+        let expected = geo_current(&document, &base, &output);
+        for (name, run) in variants {
+            assert_eq!(run(&document, &base, &output), expected, "{name}");
+            harness::bench("panel_icon_geometry", name, scale, || {
+                black_box(run(black_box(&document), &base, &output));
+            });
+        }
+    }
+}
+
+type Rail = fn(&mut StartDocs, &StartModel) -> usize;
+
+fn rail_into(docs: &mut StartDocs, at: usize, model: &StartModel) -> usize {
+    rail(&mut docs.rail[at], model, StartCategory::Development);
+    at
+}
+
+fn rail_current(docs: &mut StartDocs, model: &StartModel) -> usize {
+    rail_into(docs, 0, model)
+}
+
+fn rail_double_buffer(docs: &mut StartDocs, model: &StartModel) -> usize {
+    docs.step += 1;
+    let at = docs.step % 2;
+    rail_into(docs, at, model)
+}
+
+fn rail_twice(docs: &mut StartDocs, model: &StartModel) -> usize {
+    rail_into(docs, 0, model);
+    rail_into(docs, 0, model)
+}
+
+fn rail_via_other(docs: &mut StartDocs, model: &StartModel) -> usize {
+    rail(&mut docs.rail[0], model, StartCategory::Internet);
+    rail_into(docs, 0, model)
+}
+
+fn rail_fresh(docs: &mut StartDocs, model: &StartModel) -> usize {
+    docs.rail[1] = decode(START_ARTIFACT);
+    rail_into(docs, 1, model)
+}
+
+fn rail_keep_prebuilt(_: &mut StartDocs, _: &StartModel) -> usize {
+    0
+}
+
+fn rail_swap_pair(docs: &mut StartDocs, model: &StartModel) -> usize {
+    docs.rail.swap(0, 1);
+    rail_into(docs, 0, model)
+}
+
+fn rail_layout_before(docs: &mut StartDocs, model: &StartModel) -> usize {
+    black_box(start_boxes(&docs.rail[0]));
+    rail_into(docs, 0, model)
+}
+
+fn rail_both(docs: &mut StartDocs, model: &StartModel) -> usize {
+    rail_into(docs, 1, model);
+    rail_into(docs, 0, model)
+}
+
+fn rail_replace(docs: &mut StartDocs, model: &StartModel) -> usize {
+    let mut document = decode(START_ARTIFACT);
+    rail(&mut document, model, StartCategory::Development);
+    docs.rail[0] = document;
+    0
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_start_open_rail_variants() {
+    let variants: [(&str, Rail); 10] = [
+        ("current", rail_current),
+        ("double_buffer", rail_double_buffer),
+        ("project_twice", rail_twice),
+        ("via_other_category", rail_via_other),
+        ("fresh_into_slot", rail_fresh),
+        ("keep_prebuilt", rail_keep_prebuilt),
+        ("swap_pair", rail_swap_pair),
+        ("layout_before", rail_layout_before),
+        ("project_both", rail_both),
+        ("replace_document", rail_replace),
+    ];
+    for scale in APP_SCALES {
+        let model = StartModel::new(applications(scale));
+        let mut reference = StartDocs::new(&model);
+        let at = rail_current(&mut reference, &model);
+        let expected = start_boxes(&reference.rail[at]);
+        for (name, run) in variants {
+            let mut docs = StartDocs::new(&model);
+            for _ in 0..2 {
+                let at = run(&mut docs, &model);
+                assert!(start_boxes(&docs.rail[at]) == expected, "{name}");
+            }
+            harness::bench("start_open_rail", name, scale, || {
+                black_box(run(&mut docs, black_box(&model)));
+            });
+        }
+    }
+}
+
+type Scroll = fn(&mut StartDocs, &StartModel, usize) -> usize;
+
+fn scroll_into(docs: &mut StartDocs, at: usize, model: &StartModel, scroll: usize) -> usize {
+    flyout(&mut docs.fly[at], model, StartCategory::Development, scroll);
+    at
+}
+
+fn scroll_current(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_double_buffer(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    scroll_into(docs, scroll % 2, model, scroll)
+}
+
+fn scroll_twice(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    scroll_into(docs, 0, model, scroll);
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_via_other_offset(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    scroll_into(docs, 0, model, 1 - scroll);
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_via_other_category(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    flyout(&mut docs.fly[0], model, StartCategory::Internet, 0);
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_fresh(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    docs.fly[1] = decode(FLYOUT_ARTIFACT);
+    scroll_into(docs, 1, model, scroll)
+}
+
+fn scroll_layout_before(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    black_box(start_boxes(&docs.fly[0]));
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_swap_pair(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    docs.fly.swap(0, 1);
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_via_zero(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    scroll_into(docs, 0, model, 0);
+    scroll_into(docs, 0, model, scroll)
+}
+
+fn scroll_prebuilt(docs: &mut StartDocs, model: &StartModel, scroll: usize) -> usize {
+    // The first two calls build one document per offset; later calls only pick one.
+    if docs.step < 2 {
+        docs.step += 1;
+        scroll_into(docs, scroll, model, scroll);
+    }
+    scroll
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_start_scroll_variants() {
+    let variants: [(&str, Scroll); 10] = [
+        ("current", scroll_current),
+        ("double_buffer", scroll_double_buffer),
+        ("project_twice", scroll_twice),
+        ("via_other_offset", scroll_via_other_offset),
+        ("via_other_category", scroll_via_other_category),
+        ("fresh_into_slot", scroll_fresh),
+        ("layout_before", scroll_layout_before),
+        ("swap_pair", scroll_swap_pair),
+        ("via_zero", scroll_via_zero),
+        ("prebuilt_swap", scroll_prebuilt),
+    ];
+    for scale in APP_SCALES {
+        let model = StartModel::new(applications(scale));
+        let mut reference = StartDocs::new(&model);
+        let expected = [0, 1].map(|scroll| {
+            let at = scroll_current(&mut reference, &model, scroll);
+            start_boxes(&reference.fly[at])
+        });
+        for (name, run) in variants {
+            let mut docs = StartDocs::new(&model);
+            for (scroll, wanted) in expected.iter().enumerate() {
+                let at = run(&mut docs, &model, scroll);
+                assert!(start_boxes(&docs.fly[at]) == *wanted, "{name}");
+            }
+            let mut step = 0_usize;
+            harness::bench("start_scroll", name, scale, || {
+                step += 1;
+                black_box(run(&mut docs, black_box(&model), step % 2));
+            });
+        }
+    }
+}

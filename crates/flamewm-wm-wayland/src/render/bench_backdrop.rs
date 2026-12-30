@@ -827,5 +827,49 @@ fn bench_backdrop_stamp_match() {
                 .is_some(),
             );
         });
+
+        // Nothing changed, so every variant below answers like `match_samplers`: a match.
+        type Same = fn(&[StampEntry], &[StampEntry]) -> bool;
+        let variants: [(&str, Same); 9] = [
+            ("slice_eq", |a, b| a == b),
+            ("iter_eq", |a, b| a.iter().eq(b.iter())),
+            ("zip_all", |a, b| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+            }),
+            ("index_loop", |a, b| {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for i in 0..a.len() {
+                    if a[i] != b[i] {
+                        return false;
+                    }
+                }
+                true
+            }),
+            ("rects_then_commits", |a, b| {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| x.0 == y.0)
+                    && a.iter().zip(b).all(|(x, y)| x.1 == y.1)
+            }),
+            ("no_early_exit", |a, b| {
+                a.len() == b.len() && a.iter().zip(b).fold(true, |same, (x, y)| same & (x == y))
+            }),
+            ("chunks8", |a, b| {
+                a.len() == b.len() && a.chunks(8).zip(b.chunks(8)).all(|(x, y)| x == y)
+            }),
+            ("first_mismatch", |a, b| {
+                a.len() == b.len() && a.iter().zip(b).position(|(x, y)| x != y).is_none()
+            }),
+            ("reverse_walk", |a, b| {
+                a.len() == b.len() && a.iter().rev().zip(b.iter().rev()).all(|(x, y)| x == y)
+            }),
+        ];
+        for (name, same) in variants {
+            assert!(same(&cached, &current), "{name}");
+            harness::bench("backdrop_stamp", name, windows as usize, || {
+                black_box(same(black_box(&cached), black_box(&current)));
+            });
+        }
     }
 }

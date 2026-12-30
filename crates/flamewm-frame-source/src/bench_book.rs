@@ -1,6 +1,6 @@
 //! Capture slot bookkeeping: one publish, lease and release cycle.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque};
 use std::hint::black_box;
 
 use crate::book::{DamageRect, MAX_LIVE_LEASES, SlotBook};
@@ -43,5 +43,87 @@ fn bench_slot_cycle() {
                 black_box(live.swap_remove(at));
             }
         });
+        let base: Vec<u64> = (0..held as u64).collect();
+        macro_rules! lease_variant {
+            ($name:literal, $state:expr, $cycle:expr) => {{
+                let mut state = $state;
+                let cycle = $cycle;
+                assert!(cycle(&mut state, black_box(10_000)), $name);
+                assert_eq!(state.len(), held, $name);
+                harness::bench("lease_release", $name, held, || {
+                    black_box(cycle(&mut state, black_box(10_000)));
+                });
+            }};
+        }
+        lease_variant!(
+            "btree_set",
+            base.iter().copied().collect::<BTreeSet<u64>>(),
+            |s: &mut BTreeSet<u64>, id: u64| {
+                s.insert(id);
+                s.remove(&id)
+            }
+        );
+        lease_variant!(
+            "hash_map",
+            base.iter()
+                .map(|&id| (id, ()))
+                .collect::<HashMap<u64, ()>>(),
+            |s: &mut HashMap<u64, ()>, id: u64| {
+                s.insert(id, ());
+                s.remove(&id).is_some()
+            }
+        );
+        lease_variant!("sorted_vec", base.clone(), |s: &mut Vec<u64>, id: u64| {
+            if let Err(at) = s.binary_search(&id) {
+                s.insert(at, id);
+            }
+            s.binary_search(&id).map(|at| s.remove(at)).is_ok()
+        });
+        lease_variant!(
+            "vec_shift_remove",
+            base.clone(),
+            |s: &mut Vec<u64>, id: u64| {
+                s.push(id);
+                s.iter()
+                    .position(|&other| other == id)
+                    .map(|at| s.remove(at))
+                    .is_some()
+            }
+        );
+        lease_variant!("vec_retain", base.clone(), |s: &mut Vec<u64>, id: u64| {
+            s.push(id);
+            let before = s.len();
+            s.retain(|&other| other != id);
+            s.len() < before
+        });
+        lease_variant!(
+            "vec_deque",
+            base.iter().copied().collect::<VecDeque<u64>>(),
+            |s: &mut VecDeque<u64>, id: u64| {
+                s.push_back(id);
+                s.iter()
+                    .rposition(|&other| other == id)
+                    .and_then(|at| s.swap_remove_back(at))
+                    .is_some()
+            }
+        );
+        lease_variant!(
+            "binary_heap_retain",
+            base.iter().copied().collect::<BinaryHeap<u64>>(),
+            |s: &mut BinaryHeap<u64>, id: u64| {
+                s.push(id);
+                let before = s.len();
+                s.retain(|&other| other != id);
+                s.len() < before
+            }
+        );
+        lease_variant!(
+            "linked_list_pop",
+            base.iter().copied().collect::<LinkedList<u64>>(),
+            |s: &mut LinkedList<u64>, id: u64| {
+                s.push_front(id);
+                s.pop_front() == Some(id)
+            }
+        );
     }
 }

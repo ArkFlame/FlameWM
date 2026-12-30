@@ -245,3 +245,87 @@ fn bench_property_coalescing() {
         }
     }
 }
+
+fn run_key(event: &Event) -> Option<(u8, u32, u32)> {
+    match event {
+        Event::MotionNotify(e) => Some((0, e.event, e.child)),
+        Event::ConfigureRequest(e) => Some((1, e.window, 0)),
+        _ => None,
+    }
+}
+
+fn same_key(a: &Event, b: &Event) -> bool {
+    run_key(a).is_some() && run_key(a) == run_key(b)
+}
+
+fn key_peekable(events: &[Event]) -> usize {
+    let mut source = events.iter().cloned().peekable();
+    let mut emitted = 0;
+    while let Some(event) = source.next() {
+        while source.next_if(|next| same_key(&event, next)).is_some() {}
+        black_box(&event);
+        emitted += 1;
+    }
+    emitted
+}
+
+fn key_last(events: &[Event]) -> usize {
+    let mut last = None;
+    let mut emitted = 0;
+    for event in events.iter().cloned() {
+        let key = run_key(&event);
+        emitted += usize::from(key.is_none() || key != last);
+        last = key;
+        black_box(event);
+    }
+    emitted
+}
+
+fn key_chunk_by(events: &[Event]) -> usize {
+    events
+        .chunk_by(same_key)
+        .map(|run| black_box(run.last().cloned()))
+        .count()
+}
+
+fn key_windows(events: &[Event]) -> usize {
+    usize::from(!events.is_empty())
+        + events
+            .windows(2)
+            .filter(|pair| !same_key(&pair[0], &pair[1]))
+            .count()
+}
+
+fn key_vec_dedup(events: &[Event]) -> usize {
+    let mut kept = events.to_vec();
+    kept.dedup_by(|next, previous| same_key(previous, next));
+    black_box(kept).len()
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_event_coalescing_variants() {
+    let variants: [(&str, Count); 7] = [
+        ("peekable", key_peekable),
+        ("last_key", key_last),
+        ("chunk_by", key_chunk_by),
+        ("windows", key_windows),
+        ("vec_dedup_by", key_vec_dedup),
+        ("pump_next_result", count_pump_result),
+        ("collapse_direct", count_collapse_direct),
+    ];
+    for scale in [16, 1024] {
+        for (area, events) in [
+            ("coalesce_motion", motion_flood(scale)),
+            ("coalesce_configure", configure_storm(scale)),
+        ] {
+            let expected = drain_current(&events);
+            for (name, count) in variants {
+                assert_eq!(count(&events), expected, "{area} {name} {scale}");
+                harness::bench(area, name, scale, || {
+                    black_box(count(black_box(&events)));
+                });
+            }
+        }
+    }
+}

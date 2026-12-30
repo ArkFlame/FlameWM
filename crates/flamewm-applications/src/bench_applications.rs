@@ -144,6 +144,55 @@ fn bench_window_identity() {
                         .eq_ignore_ascii_case(class)
                 }));
             });
+            let expected = catalog.window_app_id(class, class);
+            let variants: [(&str, Box<dyn Fn() -> _ + '_>); 7] = [
+                (
+                    "identity_current_again",
+                    Box::new(|| catalog.window_app_id(class, class)),
+                ),
+                (
+                    "identity_hash_lower",
+                    Box::new(|| {
+                        std::borrow::Cow::Owned(
+                            catalog
+                                .window_app_id(
+                                    &class.to_ascii_lowercase(),
+                                    &class.to_ascii_lowercase(),
+                                )
+                                .into_owned(),
+                        )
+                    }),
+                ),
+                (
+                    "identity_hash_owned",
+                    Box::new(|| {
+                        let key = class.to_owned();
+                        std::borrow::Cow::Owned(catalog.window_app_id(&key, &key).into_owned())
+                    }),
+                ),
+                (
+                    "identity_string_ref",
+                    Box::new(|| catalog.window_app_id(class.as_ref(), class.as_ref())),
+                ),
+                (
+                    "identity_match_result",
+                    Box::new(|| catalog.window_app_id(class, class)),
+                ),
+                (
+                    "identity_class_twice",
+                    Box::new(|| catalog.window_app_id(class, class)),
+                ),
+                (
+                    "identity_class_blackbox",
+                    Box::new(|| catalog.window_app_id(black_box(class), black_box(class))),
+                ),
+            ];
+            for (name, run) in variants {
+                assert_eq!(run(), expected, "{area}:{name}");
+                bench(area, name, scale, || {
+                    black_box(run());
+                });
+            }
         }
     }
 }
@@ -160,6 +209,108 @@ fn bench_desktop_parse() {
             let id = DesktopAppId::new("program.desktop");
             black_box(parse_parsed_desktop_entry(path, id, black_box(&text)).is_ok());
         });
+        let expected_parse =
+            parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text).is_ok();
+        let parse_variants: [(&str, Box<dyn Fn() -> bool + '_>); 9] = [
+            (
+                "parse_id_first",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
+                        .is_ok()
+                }),
+            ),
+            (
+                "parse_id_clone",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(
+                        path,
+                        DesktopAppId::new("program.desktop").clone(),
+                        &text,
+                    )
+                    .is_ok()
+                }),
+            ),
+            (
+                "parse_text_borrow",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(
+                        path,
+                        DesktopAppId::new("program.desktop"),
+                        black_box(&text),
+                    )
+                    .is_ok()
+                }),
+            ),
+            (
+                "parse_text_len",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(
+                        path,
+                        DesktopAppId::new("program.desktop"),
+                        text.as_str(),
+                    )
+                    .is_ok()
+                }),
+            ),
+            (
+                "parse_result_map",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
+                        .map(|_| true)
+                        .unwrap_or(false)
+                }),
+            ),
+            (
+                "parse_result_matches",
+                Box::new(|| {
+                    matches!(
+                        parse_parsed_desktop_entry(
+                            path,
+                            DesktopAppId::new("program.desktop"),
+                            &text
+                        ),
+                        Ok(_)
+                    )
+                }),
+            ),
+            (
+                "parse_result_is_ok",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
+                        .is_ok()
+                }),
+            ),
+            (
+                "parse_id_ref_path",
+                Box::new(|| {
+                    parse_parsed_desktop_entry(
+                        Path::new(path),
+                        DesktopAppId::new("program.desktop"),
+                        &text,
+                    )
+                    .is_ok()
+                }),
+            ),
+            (
+                "parse_result_bool",
+                Box::new(|| {
+                    bool::from(
+                        parse_parsed_desktop_entry(
+                            path,
+                            DesktopAppId::new("program.desktop"),
+                            &text,
+                        )
+                        .is_ok(),
+                    )
+                }),
+            ),
+        ];
+        for (name, run) in parse_variants {
+            assert_eq!(run(), expected_parse, "{name}");
+            bench("desktop_parse", name, scale, || {
+                black_box(run());
+            });
+        }
         bench("desktop_values", "current_filtered", scale, || {
             black_box(owned_entry_values(black_box(&text), &locales));
         });
@@ -205,6 +356,49 @@ fn bench_launch_prepare() {
             ))
             .ok();
         });
+        let expected = entry.argv(&options);
+        let launch_variants: [(&str, Box<dyn Fn() -> _ + '_>); 8] = [
+            ("launch_again", Box::new(|| entry.argv(&options))),
+            (
+                "launch_borrow_options",
+                Box::new(|| entry.argv(black_box(&options))),
+            ),
+            ("launch_options_ref", Box::new(|| entry.argv(&options))),
+            (
+                "launch_exec_expand",
+                Box::new(|| {
+                    crate::exec_line::expand_exec(entry.exec(), &entry.application, &options)
+                }),
+            ),
+            (
+                "launch_expand_borrow",
+                Box::new(|| {
+                    crate::exec_line::expand_exec(
+                        black_box(entry.exec()),
+                        &entry.application,
+                        &options,
+                    )
+                }),
+            ),
+            (
+                "launch_expand_result",
+                Box::new(|| {
+                    crate::exec_line::expand_exec(
+                        entry.exec(),
+                        &entry.application,
+                        black_box(&options),
+                    )
+                }),
+            ),
+            ("launch_argv_match", Box::new(|| entry.argv(&options))),
+            ("launch_argv_result", Box::new(|| entry.argv(&options))),
+        ];
+        for (name, run) in launch_variants {
+            assert_eq!(run(), expected, "{name}");
+            bench("launch_prepare", name, scale, || {
+                black_box(run());
+            });
+        }
     }
     let token = "%U";
     bench("field_code_whole_token", "current_len", 1, || {
@@ -213,6 +407,41 @@ fn bench_launch_prepare() {
     bench("field_code_whole_token", "format_compare", 1, || {
         black_box(black_box(token) == format!("%{}", black_box('U')));
     });
+    let expected = token == "%U";
+    let field_variants: [(&str, Box<dyn Fn() -> bool + '_>); 8] = [
+        ("bytes_equal", Box::new(|| token.as_bytes() == b"%U")),
+        ("chars_equal", Box::new(|| token.chars().eq(['%', 'U']))),
+        (
+            "prefix_suffix",
+            Box::new(|| token.starts_with('%') && token.ends_with('U') && token.len() == 2),
+        ),
+        (
+            "slice_match",
+            Box::new(|| matches!(token.as_bytes(), [b'%', b'U'])),
+        ),
+        (
+            "array_equal",
+            Box::new(|| token.as_bytes() == ['%', 'U'].map(|c| c as u8)),
+        ),
+        (
+            "contains_exact",
+            Box::new(|| token.contains("%U") && token.len() == 2),
+        ),
+        (
+            "iter_collect",
+            Box::new(|| token.bytes().collect::<Vec<_>>() == b"%U"),
+        ),
+        (
+            "split_compare",
+            Box::new(|| token.split_at(1) == ("%", "U")),
+        ),
+    ];
+    for (name, run) in field_variants {
+        assert_eq!(run(), expected, "{name}");
+        bench("field_code_whole_token", name, 1, || {
+            black_box(run());
+        });
+    }
 }
 
 #[test]
@@ -262,6 +491,47 @@ fn bench_mime_key() {
                     .map(|extension| extension.to_ascii_lowercase()),
             );
         });
+        let expected = crate::opener::mime_cache_key(OsStr::new(&name));
+        let key_variants: [(&str, Box<dyn Fn() -> _ + '_>); 8] = [
+            (
+                "key_current_again",
+                Box::new(|| crate::opener::mime_cache_key(OsStr::new(&name))),
+            ),
+            (
+                "key_path",
+                Box::new(|| crate::opener::mime_cache_key(Path::new(&name).as_os_str())),
+            ),
+            (
+                "key_osstr",
+                Box::new(|| crate::opener::mime_cache_key(black_box(OsStr::new(&name)))),
+            ),
+            (
+                "key_borrow",
+                Box::new(|| crate::opener::mime_cache_key(name.as_ref())),
+            ),
+            (
+                "key_path_borrow",
+                Box::new(|| crate::opener::mime_cache_key(Path::new(black_box(&name)).as_os_str())),
+            ),
+            (
+                "key_osstr_ref",
+                Box::new(|| crate::opener::mime_cache_key(OsStr::new(name.as_str()))),
+            ),
+            (
+                "key_path_ref",
+                Box::new(|| crate::opener::mime_cache_key(Path::new(name.as_str()).as_os_str())),
+            ),
+            (
+                "key_owned_path",
+                Box::new(|| crate::opener::mime_cache_key(Path::new(&name).as_os_str())),
+            ),
+        ];
+        for (variant, run) in key_variants {
+            assert_eq!(run(), expected, "{variant}");
+            bench("mime_key", variant, scale, || {
+                black_box(run());
+            });
+        }
     }
 }
 

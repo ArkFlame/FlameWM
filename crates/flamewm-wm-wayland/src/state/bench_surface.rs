@@ -64,5 +64,54 @@ fn bench_surface_lookup() {
         harness::bench("surface_lookup", "btree", n, || {
             black_box(tree.get(&black_box(key)));
         });
+        // Every variant above and below finds the same window id.
+        let want = Some(n as u64 - 1);
+        assert_eq!(hash.get(&key).copied(), want);
+        let keys: Vec<u64> = list.iter().map(|e| e.1).collect();
+        assert_eq!(keys.binary_search(&key).ok().map(|at| list[at].0), want);
+        harness::bench("surface_lookup", "sorted_keys_binary_search", n, || {
+            black_box(
+                keys.binary_search(&black_box(key))
+                    .ok()
+                    .map(|at| list[at].0),
+            );
+        });
+        assert_eq!(
+            keys.iter().position(|&k| k == key).map(|at| list[at].0),
+            want
+        );
+        harness::bench("surface_lookup", "soa_position", n, || {
+            black_box(
+                keys.iter()
+                    .position(|&k| k == black_box(key))
+                    .map(|at| list[at].0),
+            );
+        });
+        assert_eq!(
+            list.get((key / 7919) as usize)
+                .filter(|e| e.1 == key)
+                .map(|e| e.0),
+            want
+        );
+        harness::bench("surface_lookup", "direct_index", n, || {
+            let key = black_box(key);
+            black_box(
+                list.get((key / 7919) as usize)
+                    .filter(|e| e.1 == key)
+                    .map(|e| e.0),
+            );
+        });
+        assert_eq!(
+            list.chunks(8)
+                .find_map(|c| c.iter().find(|e| e.1 == key))
+                .map(|e| e.0),
+            want
+        );
+        harness::bench("surface_lookup", "chunked_scan", n, || {
+            black_box(
+                list.chunks(8)
+                    .find_map(|c| c.iter().find(|e| e.1 == black_box(key))),
+            );
+        });
     }
 }

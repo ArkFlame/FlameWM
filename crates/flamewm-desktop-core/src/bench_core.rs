@@ -13,7 +13,7 @@ use crate::model::{
 use crate::persistence::LayoutStore;
 use crate::presentation::desktop_label_lines;
 use crate::selection::SelectionModel;
-use crate::watcher::{WatchEvent, WatchEventKind, reduce};
+use crate::watcher::{WatchBatch, WatchEvent, WatchEventKind, reduce};
 
 mod harness {
     include!(concat!(
@@ -859,5 +859,313 @@ fn bench_drop_reposition_variants() {
             }
             v
         });
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_placement_variants() {
+    let grid = GridConfig::compute(Rect::new(0, 0, 1920, 1080), 100);
+    let columns = grid.columns.max(0);
+    let rows = grid.rows.max(0);
+    let slots = columns as usize * rows as usize;
+    let nth = |index: usize| {
+        if index < slots {
+            Cell::new(index as i32 / rows, index as i32 % rows)
+        } else {
+            Cell::new(columns + (index - slots) as i32, 0)
+        }
+    };
+    for count in [64_usize, 512, 4096] {
+        let mut expected = BTreeSet::new();
+        let mut cursor = FreeCursor::default();
+        for _ in 0..count {
+            let cell = first_free_from(&expected, grid, &mut cursor);
+            expected.insert(cell);
+        }
+        macro_rules! placement {
+            ($name:expr, $body:expr) => {{
+                assert_eq!($body, expected, "{}", $name);
+                harness::bench("placement", $name, count, || {
+                    black_box($body);
+                });
+            }};
+        }
+        placement!(
+            "closed-form-collect",
+            (0..count).map(nth).collect::<BTreeSet<_>>()
+        );
+        placement!("closed-form-insert", {
+            let mut set = BTreeSet::new();
+            for index in 0..count {
+                set.insert(nth(black_box(index)));
+            }
+            set
+        });
+        placement!("vec-then-collect", {
+            let mut cells = Vec::with_capacity(count);
+            cells.extend((0..count).map(nth));
+            cells.into_iter().collect::<BTreeSet<_>>()
+        });
+        placement!("nested-column-row", {
+            (0..columns)
+                .flat_map(|column| (0..rows).map(move |row| Cell::new(column, row)))
+                .chain((columns..).map(|column| Cell::new(column, 0)))
+                .take(count)
+                .collect::<BTreeSet<_>>()
+        });
+        placement!("hashset-probe", {
+            let mut taken = HashSet::with_capacity(count);
+            let mut next = 0;
+            while taken.len() < count {
+                taken.insert(nth(next));
+                next += 1;
+            }
+            taken.into_iter().collect::<BTreeSet<_>>()
+        });
+        placement!("bitmap-first-zero", {
+            let mut used = vec![false; slots];
+            let mut set = BTreeSet::new();
+            let mut at = 0;
+            for index in 0..count {
+                while at < slots && used[at] {
+                    at += 1;
+                }
+                if at < slots {
+                    used[at] = true;
+                    set.insert(nth(at));
+                } else {
+                    set.insert(nth(index));
+                }
+            }
+            set
+        });
+        placement!("btreemap-keys", {
+            (0..count)
+                .map(|index| (nth(index), ()))
+                .collect::<BTreeMap<_, _>>()
+                .into_keys()
+                .collect::<BTreeSet<_>>()
+        });
+        placement!("reverse-insert", {
+            let mut set = BTreeSet::new();
+            for index in (0..count).rev() {
+                set.insert(nth(index));
+            }
+            set
+        });
+    }
+}
+
+trait PendingMoves<'a> {
+    fn len(&self) -> usize;
+    fn insert(&mut self, cookie: u32, path: &'a PathBuf);
+    fn remove(&mut self, cookie: u32) -> Option<&'a PathBuf>;
+    /// Leftover paths in ascending cookie order.
+    fn drain(self) -> Vec<&'a PathBuf>;
+}
+
+impl<'a> PendingMoves<'a> for BTreeMap<u32, &'a PathBuf> {
+    fn len(&self) -> usize {
+        BTreeMap::len(self)
+    }
+    fn insert(&mut self, cookie: u32, path: &'a PathBuf) {
+        BTreeMap::insert(self, cookie, path);
+    }
+    fn remove(&mut self, cookie: u32) -> Option<&'a PathBuf> {
+        BTreeMap::remove(self, &cookie)
+    }
+    fn drain(self) -> Vec<&'a PathBuf> {
+        self.into_values().collect()
+    }
+}
+
+impl<'a> PendingMoves<'a> for HashMap<u32, &'a PathBuf> {
+    fn len(&self) -> usize {
+        HashMap::len(self)
+    }
+    fn insert(&mut self, cookie: u32, path: &'a PathBuf) {
+        HashMap::insert(self, cookie, path);
+    }
+    fn remove(&mut self, cookie: u32) -> Option<&'a PathBuf> {
+        HashMap::remove(self, &cookie)
+    }
+    fn drain(self) -> Vec<&'a PathBuf> {
+        let mut left: Vec<_> = self.into_iter().collect();
+        left.sort_unstable_by_key(|entry| entry.0);
+        left.into_iter().map(|entry| entry.1).collect()
+    }
+}
+
+/// Unsorted list, sorted only when drained.
+#[derive(Default)]
+struct LinearMoves<'a>(Vec<(u32, &'a PathBuf)>);
+
+impl<'a> PendingMoves<'a> for LinearMoves<'a> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn insert(&mut self, cookie: u32, path: &'a PathBuf) {
+        match self.0.iter_mut().find(|entry| entry.0 == cookie) {
+            Some(entry) => entry.1 = path,
+            None => self.0.push((cookie, path)),
+        }
+    }
+    fn remove(&mut self, cookie: u32) -> Option<&'a PathBuf> {
+        let at = self.0.iter().position(|entry| entry.0 == cookie)?;
+        Some(self.0.swap_remove(at).1)
+    }
+    fn drain(mut self) -> Vec<&'a PathBuf> {
+        self.0.sort_unstable_by_key(|entry| entry.0);
+        self.0.into_iter().map(|entry| entry.1).collect()
+    }
+}
+
+#[derive(Default)]
+struct SortedMoves<'a>(Vec<(u32, &'a PathBuf)>);
+
+impl<'a> PendingMoves<'a> for SortedMoves<'a> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn insert(&mut self, cookie: u32, path: &'a PathBuf) {
+        match self.0.binary_search_by_key(&cookie, |entry| entry.0) {
+            Ok(at) => self.0[at].1 = path,
+            Err(at) => self.0.insert(at, (cookie, path)),
+        }
+    }
+    fn remove(&mut self, cookie: u32) -> Option<&'a PathBuf> {
+        let at = self.0.binary_search_by_key(&cookie, |entry| entry.0).ok()?;
+        Some(self.0.remove(at).1)
+    }
+    fn drain(self) -> Vec<&'a PathBuf> {
+        self.0.into_iter().map(|entry| entry.1).collect()
+    }
+}
+
+fn reduce_with<'a>(
+    events: &'a [WatchEvent],
+    mut moves: impl PendingMoves<'a>,
+    mut batch: WatchBatch,
+) -> WatchBatch {
+    fn touch(batch: &mut WatchBatch, path: &PathBuf) {
+        if batch.touched.len() >= 128 {
+            batch.requires_rescan = true;
+        } else {
+            batch.touched.push(path.clone());
+        }
+    }
+    for event in events {
+        match event.kind {
+            WatchEventKind::Overflow => batch.requires_rescan = true,
+            WatchEventKind::Invalidated => {
+                batch.requires_rescan = true;
+                batch.watcher_invalidated = true;
+            }
+            WatchEventKind::MoveFrom if event.cookie != 0 => {
+                if moves.len() >= 128 {
+                    batch.requires_rescan = true;
+                } else {
+                    moves.insert(event.cookie, &event.path);
+                }
+            }
+            WatchEventKind::MoveTo if event.cookie != 0 => {
+                if let Some(old) = moves.remove(event.cookie) {
+                    batch.renames.push((old.clone(), event.path.clone()));
+                } else {
+                    touch(&mut batch, &event.path);
+                }
+            }
+            _ => touch(&mut batch, &event.path),
+        }
+    }
+    for path in moves.drain() {
+        touch(&mut batch, path);
+    }
+    batch
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_watch_reduce_variants() {
+    for count in [32_usize, 2000] {
+        let events = (0..count)
+            .map(|index| WatchEvent {
+                kind: match index % 4 {
+                    0 => WatchEventKind::MoveFrom,
+                    1 => WatchEventKind::MoveTo,
+                    2 => WatchEventKind::Create,
+                    _ => WatchEventKind::Modify,
+                },
+                path: PathBuf::from(path_of(index)),
+                cookie: if index % 4 < 2 {
+                    (index / 4) as u32 + 1
+                } else {
+                    0
+                },
+            })
+            .collect::<Vec<_>>();
+        let events = events.as_slice();
+        let expected = reduce(events);
+        macro_rules! watch {
+            ($name:expr, $body:expr) => {{
+                assert_eq!($body, expected, "{}", $name);
+                harness::bench("watch-reduce", $name, count, || {
+                    black_box($body);
+                });
+            }};
+        }
+        watch!(
+            "borrowed-btreemap",
+            reduce_with(black_box(events), BTreeMap::new(), WatchBatch::default())
+        );
+        watch!(
+            "borrowed-hashmap",
+            reduce_with(black_box(events), HashMap::new(), WatchBatch::default())
+        );
+        watch!(
+            "linear-vec-moves",
+            reduce_with(
+                black_box(events),
+                LinearMoves::default(),
+                WatchBatch::default()
+            )
+        );
+        watch!(
+            "sorted-vec-moves",
+            reduce_with(
+                black_box(events),
+                SortedMoves::default(),
+                WatchBatch::default()
+            )
+        );
+        watch!(
+            "presized-hashmap",
+            reduce_with(
+                black_box(events),
+                HashMap::with_capacity(128),
+                WatchBatch::default()
+            )
+        );
+        watch!(
+            "presized-batch",
+            reduce_with(
+                black_box(events),
+                BTreeMap::new(),
+                WatchBatch {
+                    renames: Vec::with_capacity(events.len() / 4),
+                    touched: Vec::with_capacity(128),
+                    ..WatchBatch::default()
+                }
+            )
+        );
+        watch!(
+            "presized-linear",
+            reduce_with(
+                black_box(events),
+                LinearMoves(Vec::with_capacity(128)),
+                WatchBatch::default()
+            )
+        );
     }
 }

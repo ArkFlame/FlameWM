@@ -145,6 +145,7 @@ fn bench_output_clip() {
                 }
             }
         });
+        clip_variants(&strips, count);
     }
 }
 
@@ -593,6 +594,257 @@ fn bench_region_ops() {
         }
         harness::bench("region_ops", "current", count, || {
             black_box(region_ops(black_box(&strips), None, true));
+        });
+        region_op_variants(&strips, count);
+    }
+}
+
+/// Other builders of the successful, flushed region plan; `regions` is not empty.
+fn region_op_variants(regions: &[PixelRegion], count: usize) {
+    fn triple(r: PixelRegion) -> [RegionOp; 3] {
+        [
+            RegionOp::SetClip(r),
+            RegionOp::RestoreBackdrop(r),
+            RegionOp::PaintCommands(r),
+        ]
+    }
+    const HEAD: [RegionOp; 2] = [RegionOp::SetClearColour, RegionOp::ResetGcClip];
+    const RESET: [RegionOp; 2] = [RegionOp::ResetDestinationClip, RegionOp::ResetGcClip];
+    type Build = fn(&[PixelRegion]) -> Vec<RegionOp>;
+    let variants: [(&str, Build); 9] = [
+        ("iterator_chain", |r| {
+            HEAD.into_iter()
+                .chain(r.iter().copied().map(RegionOp::Fill))
+                .chain(r.iter().copied().flat_map(triple))
+                .chain(RESET)
+                .chain(r.iter().copied().map(RegionOp::Copy))
+                .chain([RegionOp::Flush])
+                .collect()
+        }),
+        ("push_loops_unreserved", |r| {
+            let mut ops = Vec::new();
+            for op in HEAD {
+                ops.push(op);
+            }
+            for &region in r {
+                ops.push(RegionOp::Fill(region));
+            }
+            for &region in r {
+                for op in triple(region) {
+                    ops.push(op);
+                }
+            }
+            for op in RESET {
+                ops.push(op);
+            }
+            for &region in r {
+                ops.push(RegionOp::Copy(region));
+            }
+            ops.push(RegionOp::Flush);
+            ops
+        }),
+        ("extend_triples", |r| {
+            let mut ops = Vec::with_capacity(5 * r.len() + 5);
+            ops.extend_from_slice(&HEAD);
+            ops.extend(r.iter().copied().map(RegionOp::Fill));
+            for &region in r {
+                ops.extend_from_slice(&triple(region));
+            }
+            ops.extend_from_slice(&RESET);
+            ops.extend(r.iter().copied().map(RegionOp::Copy));
+            ops.push(RegionOp::Flush);
+            ops
+        }),
+        ("prefilled_index_writes", |r| {
+            let n = r.len();
+            let mut ops = vec![RegionOp::Flush; 5 * n + 5];
+            ops[..2].copy_from_slice(&HEAD);
+            for (i, &region) in r.iter().enumerate() {
+                ops[2 + i] = RegionOp::Fill(region);
+                ops[2 + n + 3 * i..5 + n + 3 * i].copy_from_slice(&triple(region));
+                ops[4 + 4 * n + i] = RegionOp::Copy(region);
+            }
+            ops[2 + 4 * n..4 + 4 * n].copy_from_slice(&RESET);
+            ops
+        }),
+        ("concat_sections", |r| {
+            let fills: Vec<RegionOp> = r.iter().copied().map(RegionOp::Fill).collect();
+            let paints: Vec<RegionOp> = r.iter().copied().flat_map(triple).collect();
+            let copies: Vec<RegionOp> = r.iter().copied().map(RegionOp::Copy).collect();
+            [
+                &HEAD[..],
+                &fills,
+                &paints,
+                &RESET,
+                &copies,
+                &[RegionOp::Flush],
+            ]
+            .concat()
+        }),
+        ("append_sections", |r| {
+            let mut ops = HEAD.to_vec();
+            ops.append(&mut r.iter().copied().map(RegionOp::Fill).collect());
+            ops.append(&mut r.iter().copied().flat_map(triple).collect());
+            ops.extend(RESET);
+            ops.append(&mut r.iter().copied().map(RegionOp::Copy).collect());
+            ops.push(RegionOp::Flush);
+            ops
+        }),
+        ("vec_deque_both_ends", |r| {
+            let mut ops = std::collections::VecDeque::with_capacity(5 * r.len() + 5);
+            ops.extend(r.iter().copied().flat_map(triple));
+            for &region in r.iter().rev() {
+                ops.push_front(RegionOp::Fill(region));
+            }
+            for op in HEAD.into_iter().rev() {
+                ops.push_front(op);
+            }
+            ops.extend(RESET);
+            ops.extend(r.iter().copied().map(RegionOp::Copy));
+            ops.push_back(RegionOp::Flush);
+            ops.into()
+        }),
+        ("from_fn_by_position", |r| {
+            let n = r.len();
+            (0..5 * n + 5)
+                .map(|i| {
+                    if i < 2 {
+                        HEAD[i]
+                    } else if i < 2 + n {
+                        RegionOp::Fill(r[i - 2])
+                    } else if i < 2 + 4 * n {
+                        let at = i - 2 - n;
+                        triple(r[at / 3])[at % 3]
+                    } else if i < 4 + 4 * n {
+                        RESET[i - 2 - 4 * n]
+                    } else if i < 4 + 5 * n {
+                        RegionOp::Copy(r[i - 4 - 4 * n])
+                    } else {
+                        RegionOp::Flush
+                    }
+                })
+                .collect()
+        }),
+        ("chunked_regions", |r| {
+            let mut ops = Vec::with_capacity(5 * r.len() + 5);
+            ops.extend(HEAD);
+            for chunk in r.chunks(16) {
+                ops.extend(chunk.iter().copied().map(RegionOp::Fill));
+            }
+            for chunk in r.chunks(16) {
+                ops.extend(chunk.iter().copied().flat_map(triple));
+            }
+            ops.extend(RESET);
+            for chunk in r.chunks(16) {
+                ops.extend(chunk.iter().copied().map(RegionOp::Copy));
+            }
+            ops.push(RegionOp::Flush);
+            ops
+        }),
+    ];
+    for (name, build) in variants {
+        assert_eq!(build(regions), region_ops(regions, None, true), "{name}");
+        harness::bench("region_ops", name, count, || {
+            black_box(build(black_box(regions)));
+        });
+    }
+}
+
+type Wire = Option<(i16, i16, u16, u16)>;
+type Clip = fn(PixelRegion, (u32, u32)) -> Wire;
+
+fn wire(region: PixelRegion, surface: (u32, u32)) -> Wire {
+    wire_clip_rect(region, surface).map(|r| (r.x, r.y, r.width, r.height))
+}
+
+fn far(surface: u32) -> i64 {
+    i64::from(surface).min(i64::from(i16::MAX))
+}
+
+fn boxed(x0: i64, y0: i64, x1: i64, y1: i64) -> Wire {
+    (x1 > x0 && y1 > y0).then(|| (x0 as i16, y0 as i16, (x1 - x0) as u16, (y1 - y0) as u16))
+}
+
+/// Per-rect clipping arithmetic over both surfaces, each checked against [`wire_clip_rect`].
+fn clip_variants(strips: &[PixelRegion], count: usize) {
+    let surfaces = [VIEWPORT, (1920, 1080)];
+    let variants: [(&str, Clip); 8] = [
+        ("clamp_edges", |r, s| {
+            let (w, h) = (far(s.0), far(s.1));
+            let (x, y) = (i64::from(r.x), i64::from(r.y));
+            boxed(
+                x.clamp(0, w),
+                y.clamp(0, h),
+                (x + i64::from(r.width)).clamp(0, w),
+                (y + i64::from(r.height)).clamp(0, h),
+            )
+        }),
+        ("edge_arrays", |r, s| {
+            let [x0, y0, x1, y1] = edges(r);
+            boxed(x0.max(0), y0.max(0), x1.min(far(s.0)), y1.min(far(s.1)))
+        }),
+        ("early_reject", |r, s| {
+            let [x0, y0, x1, y1] = edges(r);
+            if x1 <= 0 || y1 <= 0 || x0 >= far(s.0) || y0 >= far(s.1) {
+                return None;
+            }
+            boxed(x0.max(0), y0.max(0), x1.min(far(s.0)), y1.min(far(s.1)))
+        }),
+        ("pixel_region_intersect", |r, s| {
+            let [x0, y0, x1, y1] = edges(r);
+            let low = [x0, y0].map(|v| v.max(0));
+            let high = [x1.min(far(s.0)), y1.min(far(s.1))];
+            boxed(low[0], low[1], high[0], high[1])
+        }),
+        ("per_axis_span", |r, s| {
+            let span = |start: i32, length: u32, limit: u32| {
+                let low = i64::from(start).max(0);
+                let high = (i64::from(start) + i64::from(length)).min(far(limit));
+                (high > low).then(|| (low as i16, (high - low) as u16))
+            };
+            let (x, width) = span(r.x, r.width, s.0)?;
+            let (y, height) = span(r.y, r.height, s.1)?;
+            Some((x, y, width, height))
+        }),
+        ("signed_lengths", |r, s| {
+            let [x0, y0, x1, y1] = edges(r);
+            let (x, y) = (x0.max(0), y0.max(0));
+            let width = x1.min(far(s.0)) - x;
+            let height = y1.min(far(s.1)) - y;
+            (width.min(height) > 0).then(|| (x as i16, y as i16, width as u16, height as u16))
+        }),
+        ("saturating_i32", |r, s| {
+            let limit = |v: u32| i32::try_from(far(v)).unwrap_or(i32::MAX);
+            let x0 = r.x.max(0);
+            let y0 = r.y.max(0);
+            let x1 = r.x.saturating_add_unsigned(r.width).min(limit(s.0));
+            let y1 = r.y.saturating_add_unsigned(r.height).min(limit(s.1));
+            boxed(x0.into(), y0.into(), x1.into(), y1.into())
+        }),
+        ("min_max_fold", |r, s| {
+            let [x0, y0, x1, y1] = edges(r);
+            let [left, top] = [x0, y0].map(|v| [v, 0].into_iter().fold(v, i64::max));
+            let right = [x1, i64::from(s.0), i64::from(i16::MAX)]
+                .into_iter()
+                .fold(x1, i64::min);
+            let bottom = [y1, i64::from(s.1), i64::from(i16::MAX)]
+                .into_iter()
+                .fold(y1, i64::min);
+            boxed(left, top, right, bottom)
+        }),
+    ];
+    for (name, clip) in variants {
+        for surface in surfaces {
+            for &region in strips {
+                assert_eq!(clip(region, surface), wire(region, surface), "{name}");
+            }
+        }
+        harness::bench("output_clip", name, count, || {
+            for surface in surfaces {
+                for region in black_box(strips) {
+                    black_box(clip(*region, surface));
+                }
+            }
         });
     }
 }

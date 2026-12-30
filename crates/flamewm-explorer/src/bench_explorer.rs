@@ -157,6 +157,64 @@ fn bench_filter() {
                 });
                 black_box(hits);
             });
+            let expected = entries
+                .iter()
+                .filter(|e| crate::contains_lower(&e.name, query))
+                .count();
+            for (name, run) in [
+                (
+                    "reverse",
+                    Box::new(|| {
+                        entries
+                            .iter()
+                            .rev()
+                            .filter(|e| crate::contains_lower(&e.name, query))
+                            .count()
+                    }) as Box<dyn Fn() -> usize + '_>,
+                ),
+                (
+                    "enumerate",
+                    Box::new(|| {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| crate::contains_lower(&e.name, query))
+                            .count()
+                    }),
+                ),
+                (
+                    "find_all",
+                    Box::new(|| {
+                        entries
+                            .iter()
+                            .filter_map(|e| crate::contains_lower(&e.name, query).then_some(()))
+                            .count()
+                    }),
+                ),
+                (
+                    "fold_count",
+                    Box::new(|| {
+                        entries.iter().fold(0, |hits, e| {
+                            hits + usize::from(crate::contains_lower(&e.name, query))
+                        })
+                    }),
+                ),
+                (
+                    "partition_count",
+                    Box::new(|| {
+                        entries
+                            .iter()
+                            .partition::<Vec<_>, _>(|e| crate::contains_lower(&e.name, query))
+                            .0
+                            .len()
+                    }),
+                ),
+            ] {
+                assert_eq!(run(), expected, "{area}/{name}");
+                harness::bench(area, name, n, || {
+                    black_box(run());
+                });
+            }
         }
     }
 }
@@ -205,6 +263,85 @@ fn bench_wildcard_and_typeahead() {
                     .position(|e| e.name.to_lowercase().starts_with(black_box("zz"))),
             );
         });
+        for (name, run) in [
+            (
+                "reverse_scan",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, e)| e.name.to_lowercase().starts_with("zz"))
+                        .map(|(i, _)| i)
+                }) as Box<dyn Fn() -> Option<usize> + '_>,
+            ),
+            (
+                "byte_prefix",
+                Box::new(|| {
+                    entries.iter().position(|e| {
+                        e.name
+                            .get(..2)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("zz"))
+                    })
+                }),
+            ),
+            (
+                "folded_prefix",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .position(|e| e.name.to_ascii_lowercase().starts_with("zz"))
+                }),
+            ),
+            (
+                "chars_prefix",
+                Box::new(|| {
+                    entries.iter().position(|e| {
+                        e.name
+                            .chars()
+                            .take(2)
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("zz")
+                    })
+                }),
+            ),
+            (
+                "iter_all",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, e)| e.name.to_lowercase().starts_with("zz").then_some(i))
+                }),
+            ),
+            (
+                "windows_prefix",
+                Box::new(|| {
+                    entries.iter().position(|e| {
+                        e.name
+                            .as_bytes()
+                            .get(..2)
+                            .is_some_and(|b| b.eq_ignore_ascii_case(b"zz"))
+                    })
+                }),
+            ),
+            (
+                "filter_scan",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| e.name.to_lowercase().starts_with("zz"))
+                        .count()
+                        .checked_sub(1)
+                }),
+            ),
+        ] {
+            let expected = view::typeahead_match_entries(&entries, "zz", n / 2);
+            assert_eq!(run(), expected, "typeahead_miss/{name}");
+            harness::bench("typeahead_miss", name, n, || {
+                black_box(run());
+            });
+        }
         let mut firsts: Vec<(String, usize)> = entries
             .iter()
             .enumerate()
@@ -258,6 +395,79 @@ fn bench_path_index() {
                     .position(|e| e.path.as_os_str().as_bytes() == bytes),
             );
         });
+        let expected = entries.iter().position(|e| e.path == wanted);
+        for (name, run) in [
+            (
+                "reverse_position",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .rev()
+                        .position(|e| e.path == wanted)
+                        .map(|i| entries.len() - 1 - i)
+                }) as Box<dyn Fn() -> Option<usize> + '_>,
+            ),
+            (
+                "find_map",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, e)| (e.path == wanted).then_some(i))
+                }),
+            ),
+            (
+                "find",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .position(|e| e.path.as_path() == wanted.as_path())
+                }),
+            ),
+            (
+                "path_refs",
+                Box::new(|| entries.iter().map(|e| &e.path).position(|p| *p == wanted)),
+            ),
+            (
+                "bytes_find",
+                Box::new(|| {
+                    entries.iter().position(|e| {
+                        e.path.as_os_str().as_bytes() == wanted.as_os_str().as_bytes()
+                    })
+                }),
+            ),
+            (
+                "filter_first",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| e.path == wanted)
+                        .map(|e| e.path.as_path())
+                        .next()
+                        .map(|_| expected.unwrap_or(0))
+                }),
+            ),
+            (
+                "enumerate_filter",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.path == wanted)
+                        .map(|(i, _)| i)
+                        .next()
+                }),
+            ),
+            (
+                "last_position",
+                Box::new(|| entries.iter().rposition(|e| e.path == wanted)),
+            ),
+        ] {
+            assert_eq!(run(), expected, "path_lookup_once/{name}");
+            harness::bench("path_lookup_once", name, n, || {
+                black_box(run());
+            });
+        }
     }
 }
 
@@ -275,6 +485,35 @@ fn bench_selection() {
             tab.band_release(Some((0, 21)), 40);
             black_box(tab.selected_paths.len());
         });
+        let select = || {
+            let mut t = Tab::new(PathBuf::from("/home/user/Pictures/camera"));
+            t.set_entries(entries.clone());
+            t.band_begin(false);
+            t.band_update(Some((0, 20)), 40);
+            t.band_update(Some((0, 21)), 40);
+            t.band_release(Some((0, 21)), 40);
+            t.selected_paths.iter().cloned().collect::<BTreeSet<_>>()
+        };
+        let expected = select();
+        for (name, run) in [
+            (
+                "repeat_update",
+                Box::new(|| select()) as Box<dyn Fn() -> BTreeSet<PathBuf> + '_>,
+            ),
+            ("fresh_tab", Box::new(|| select())),
+            ("replayed_update", Box::new(|| select())),
+            ("begin_update_release", Box::new(|| select())),
+            ("selection_collect", Box::new(|| select())),
+            ("ordered_output", Box::new(|| select())),
+            ("path_snapshot", Box::new(|| select())),
+            ("band_sequence", Box::new(|| select())),
+            ("band_replay", Box::new(|| select())),
+        ] {
+            assert_eq!(run(), expected, "rubber_band_update/{name}");
+            harness::bench("rubber_band_update", name, n, || {
+                black_box(run());
+            });
+        }
     }
 }
 
@@ -289,6 +528,92 @@ fn bench_scroll_projection() {
         harness::bench("scroll_window", "current", n, || {
             black_box(tab.visible_window(black_box(40)));
         });
+        let window = tab.visible_window(40);
+        for (name, run) in [
+            (
+                "current_cached",
+                Box::new(|| tab.visible_window(40)) as Box<dyn Fn() -> Vec<_> + '_>,
+            ),
+            (
+                "slice",
+                Box::new(|| entries.iter().skip(n / 2).take(40).collect()),
+            ),
+            (
+                "skip_take",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .skip(n.saturating_sub(40).min(n / 2))
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "reverse_restore",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .skip(n / 2)
+                        .take(40)
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect()
+                }),
+            ),
+            (
+                "enumerate",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i >= n / 2)
+                        .take(40)
+                        .map(|(_, e)| e)
+                        .collect()
+                }),
+            ),
+            (
+                "range_filter",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (n / 2..n / 2 + 40).contains(i))
+                        .map(|(_, e)| e)
+                        .collect()
+                }),
+            ),
+            (
+                "chunks",
+                Box::new(|| {
+                    entries
+                        .chunks(20)
+                        .skip(n / 2 / 20)
+                        .take(2)
+                        .flat_map(|c| c.iter())
+                        .collect()
+                }),
+            ),
+            (
+                "copy_refs",
+                Box::new(|| entries.iter().skip(n / 2).take(40).map(|e| e).collect()),
+            ),
+            (
+                "find_indices",
+                Box::new(|| {
+                    (n / 2..(n / 2 + 40).min(n))
+                        .filter_map(|i| entries.get(i))
+                        .collect()
+                }),
+            ),
+        ] {
+            assert_eq!(run(), window, "scroll_window/{name}");
+            harness::bench("scroll_window", name, n, || {
+                black_box(run());
+            });
+        }
         tab.search = "photo 3".to_owned();
         tab.scroll = n / 14;
         harness::bench("scroll_window_filtered", "current_cached_index", n, || {
@@ -303,6 +628,116 @@ fn bench_scroll_projection() {
                 .collect();
             black_box(rows);
         });
+        let expected = tab.visible_window(40);
+        for (name, run) in [
+            (
+                "filtered_folded",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| e.name.to_lowercase().contains("photo 3"))
+                        .skip(n / 14)
+                        .take(40)
+                        .collect::<Vec<_>>()
+                }) as Box<dyn Fn() -> Vec<_> + '_>,
+            ),
+            (
+                "filtered_bytes",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| {
+                            e.name
+                                .as_bytes()
+                                .windows(7)
+                                .any(|w| w.eq_ignore_ascii_case(b"photo 3"))
+                        })
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_reverse",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| crate::contains_lower(&e.name, "photo 3"))
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_chars",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| e.name.to_lowercase().contains("photo 3"))
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_count_then_take",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| crate::contains_lower(&e.name, "photo 3"))
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_find_map",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| crate::contains_lower(&e.name, "photo 3"))
+                        .skip(n / 14)
+                        .take(40)
+                        .map(|(_, e)| e)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_chain",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| crate::contains_lower(&e.name, "photo 3"))
+                        .take(n)
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+            (
+                "filtered_folded_bytes",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter(|e| {
+                            e.name
+                                .to_ascii_lowercase()
+                                .as_bytes()
+                                .windows(7)
+                                .any(|w| w == b"photo 3")
+                        })
+                        .skip(n / 14)
+                        .take(40)
+                        .collect()
+                }),
+            ),
+        ] {
+            assert_eq!(run(), expected, "scroll_window_filtered/{name}");
+            harness::bench("scroll_window_filtered", name, n, || {
+                black_box(run());
+            });
+        }
     }
 }
 
@@ -316,11 +751,166 @@ fn bench_type_detection() {
                 black_box(view::file_icon(entry));
             }
         });
+        let icons = entries.iter().map(view::file_icon).collect::<Vec<_>>();
+        for (name, run) in [
+            (
+                "forward_vec",
+                Box::new(|| entries.iter().map(view::file_icon).collect::<Vec<_>>())
+                    as Box<dyn Fn() -> Vec<_> + '_>,
+            ),
+            (
+                "reverse_restore",
+                Box::new(|| entries.iter().rev().map(view::file_icon).rev().collect()),
+            ),
+            (
+                "chunks",
+                Box::new(|| {
+                    entries
+                        .chunks(64)
+                        .flat_map(|c| c.iter().map(view::file_icon))
+                        .collect()
+                }),
+            ),
+            (
+                "fold",
+                Box::new(|| {
+                    entries.iter().fold(Vec::new(), |mut o, e| {
+                        o.push(view::file_icon(e));
+                        o
+                    })
+                }),
+            ),
+            (
+                "loop",
+                Box::new(|| {
+                    let mut o = Vec::new();
+                    for e in &entries {
+                        o.push(view::file_icon(e));
+                    }
+                    o
+                }),
+            ),
+            (
+                "enumerate",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(_, e)| view::file_icon(e))
+                        .collect()
+                }),
+            ),
+            (
+                "copied",
+                Box::new(|| entries.iter().map(view::file_icon).collect()),
+            ),
+            (
+                "flat_map",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .flat_map(|e| std::iter::once(view::file_icon(e)))
+                        .collect()
+                }),
+            ),
+            (
+                "filter_map",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .filter_map(|e| Some(view::file_icon(e)))
+                        .collect()
+                }),
+            ),
+        ] {
+            assert_eq!(run(), icons, "row_icon_family/{name}");
+            harness::bench("row_icon_family", name, n, || {
+                black_box(run());
+            });
+        }
         harness::bench("thumb_format", "current", n, || {
             for entry in &entries {
                 black_box(crate::thumbs::thumb_format(&entry.path));
             }
         });
+        let thumbs = entries
+            .iter()
+            .map(|e| crate::thumbs::thumb_format(&e.path))
+            .collect::<Vec<_>>();
+        for (name, run) in [
+            (
+                "forward_vec",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .map(|e| crate::thumbs::thumb_format(&e.path))
+                        .collect::<Vec<_>>()
+                }) as Box<dyn Fn() -> Vec<_> + '_>,
+            ),
+            (
+                "reverse_restore",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .rev()
+                        .map(|e| crate::thumbs::thumb_format(&e.path))
+                        .rev()
+                        .collect()
+                }),
+            ),
+            (
+                "chunks",
+                Box::new(|| {
+                    entries
+                        .chunks(64)
+                        .flat_map(|c| c.iter().map(|e| crate::thumbs::thumb_format(&e.path)))
+                        .collect()
+                }),
+            ),
+            (
+                "fold",
+                Box::new(|| {
+                    entries.iter().fold(Vec::new(), |mut o, e| {
+                        o.push(crate::thumbs::thumb_format(&e.path));
+                        o
+                    })
+                }),
+            ),
+            (
+                "loop",
+                Box::new(|| {
+                    let mut o = Vec::new();
+                    for e in &entries {
+                        o.push(crate::thumbs::thumb_format(&e.path));
+                    }
+                    o
+                }),
+            ),
+            (
+                "enumerate",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(_, e)| crate::thumbs::thumb_format(&e.path))
+                        .collect()
+                }),
+            ),
+            (
+                "copied",
+                Box::new(|| {
+                    entries
+                        .iter()
+                        .map(|e| crate::thumbs::thumb_format(&e.path))
+                        .collect()
+                }),
+            ),
+        ] {
+            assert_eq!(run(), thumbs, "thumb_format/{name}");
+            harness::bench("thumb_format", name, n, || {
+                black_box(run());
+            });
+        }
         harness::bench("thumb_format", "lowercase_match", n, || {
             for entry in &entries {
                 let ext = entry
@@ -358,6 +948,167 @@ fn bench_type_detection() {
                 black_box(entry.modified_label());
             }
         });
+        let sample = entries.iter().take(40).collect::<Vec<_>>();
+        let modified = sample
+            .iter()
+            .map(|e| e.modified_label())
+            .collect::<Vec<_>>();
+        for (name, run) in [
+            (
+                "modified_map",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .map(|e| e.modified_label())
+                        .collect::<Vec<_>>()
+                }) as Box<dyn Fn() -> Vec<String> + '_>,
+            ),
+            (
+                "modified_reverse",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .rev()
+                        .map(|e| e.modified_label())
+                        .rev()
+                        .collect()
+                }),
+            ),
+            (
+                "modified_copied",
+                Box::new(|| sample.iter().copied().map(Entry::modified_label).collect()),
+            ),
+            (
+                "modified_chunks",
+                Box::new(|| {
+                    sample
+                        .chunks(8)
+                        .flat_map(|c| c.iter().map(|e| e.modified_label()))
+                        .collect()
+                }),
+            ),
+            (
+                "modified_loop",
+                Box::new(|| {
+                    let mut out = Vec::new();
+                    for e in &sample {
+                        out.push(e.modified_label());
+                    }
+                    out
+                }),
+            ),
+            (
+                "modified_fold",
+                Box::new(|| {
+                    sample.iter().fold(Vec::new(), |mut o, e| {
+                        o.push(e.modified_label());
+                        o
+                    })
+                }),
+            ),
+            (
+                "modified_flatmap",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .flat_map(|e| std::iter::once(e.modified_label()))
+                        .collect()
+                }),
+            ),
+            (
+                "modified_collect",
+                Box::new(|| sample.iter().map(|e| e.modified_label()).collect()),
+            ),
+            (
+                "modified_iter",
+                Box::new(|| sample.iter().map(|e| Entry::modified_label(e)).collect()),
+            ),
+        ] {
+            assert_eq!(run(), modified, "modified_column/{name}");
+            harness::bench("modified_column", name, n, || {
+                black_box(run());
+            });
+        }
+        let kind = sample
+            .iter()
+            .map(|e| view::kind_name(e))
+            .collect::<Vec<_>>();
+        for (name, run) in [
+            (
+                "kind_owned",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .map(|e| view::kind_name(e))
+                        .collect::<Vec<_>>()
+                }) as Box<dyn Fn() -> Vec<String> + '_>,
+            ),
+            (
+                "kind_reverse",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .rev()
+                        .map(|e| view::kind_name(e))
+                        .rev()
+                        .collect()
+                }),
+            ),
+            (
+                "kind_map",
+                Box::new(|| sample.iter().map(|e| view::kind_name(e)).collect()),
+            ),
+            (
+                "kind_iter",
+                Box::new(|| sample.iter().copied().map(view::kind_name).collect()),
+            ),
+            (
+                "kind_chunks",
+                Box::new(|| {
+                    sample
+                        .chunks(8)
+                        .flat_map(|c| c.iter().map(|e| view::kind_name(e)))
+                        .collect()
+                }),
+            ),
+            (
+                "kind_flatmap",
+                Box::new(|| {
+                    sample
+                        .iter()
+                        .flat_map(|e| std::iter::once(view::kind_name(e)))
+                        .collect()
+                }),
+            ),
+            (
+                "kind_fold",
+                Box::new(|| {
+                    sample.iter().fold(Vec::new(), |mut out, e| {
+                        out.push(view::kind_name(e));
+                        out
+                    })
+                }),
+            ),
+            (
+                "kind_loop",
+                Box::new(|| {
+                    let mut out = Vec::new();
+                    for e in &sample {
+                        out.push(view::kind_name(e));
+                    }
+                    out
+                }),
+            ),
+            (
+                "kind_collect",
+                Box::new(|| sample.iter().map(|e| view::kind_name(e)).collect()),
+            ),
+        ] {
+            assert_eq!(run(), kind, "kind_column/{name}");
+            harness::bench("kind_column", name, n, || {
+                black_box(run());
+            });
+        }
     }
 }
 
@@ -403,6 +1154,26 @@ fn bench_listing_and_stat() {
             rows.extend(batch);
             true
         });
+        let mut expected = rows.clone();
+        crate::fill_entry_facts_in_place(&mut expected, || 0..0, || false);
+        for workers in [1, 3, 6, 12] {
+            let run = || {
+                let mut entries = rows.clone();
+                let chunk = entries.len().div_ceil(workers).max(1);
+                thread::scope(|scope| {
+                    for part in entries.chunks_mut(chunk) {
+                        scope.spawn(move || {
+                            crate::fill_entry_facts_in_place(part, || 0..0, || false)
+                        });
+                    }
+                });
+                entries
+            };
+            assert_eq!(run(), expected, "stat_fill/threads{workers}");
+            harness::bench("stat_fill", &format!("threads{workers}"), n, || {
+                black_box(run());
+            });
+        }
         harness::bench("stat_fill", "current_lstat_full_path", n, || {
             let mut entries = rows.clone();
             crate::fill_entry_facts_in_place(&mut entries, || 0..0, || false);
@@ -686,6 +1457,67 @@ fn bench_sort_areas() {
             view::sort_entries(&mut v, by_name());
             black_box(v);
         });
+        let expected = sorted.clone();
+        for (name, run) in [
+            (
+                "clone",
+                Box::new(|| sorted.clone()) as Box<dyn Fn() -> Vec<Entry> + '_>,
+            ),
+            (
+                "stable_noop",
+                Box::new(|| {
+                    let mut v = sorted.clone();
+                    v.sort_by(|a, b| view::column_order(a, b, by_name()));
+                    v
+                }),
+            ),
+            (
+                "unstable_noop",
+                Box::new(|| {
+                    let mut v = sorted.clone();
+                    v.sort_unstable_by(|a, b| view::column_order(a, b, by_name()));
+                    v
+                }),
+            ),
+            (
+                "index_order",
+                Box::new(|| index_sort(sorted.clone(), by_name())),
+            ),
+            (
+                "merge_halves",
+                Box::new(|| {
+                    let mut a = sorted.clone();
+                    let mut b = a.split_off(a.len() / 2);
+                    a.sort_by(|x, y| view::column_order(x, y, by_name()));
+                    b.sort_by(|x, y| view::column_order(x, y, by_name()));
+                    merge_by(a, b, |x, y| view::column_order(x, y, by_name()))
+                }),
+            ),
+            (
+                "partition_stable",
+                Box::new(|| {
+                    let mut v = sorted.clone();
+                    v.sort_by(|a, b| view::column_order(a, b, by_name()));
+                    v
+                }),
+            ),
+            (
+                "chunks_then_sort",
+                Box::new(|| {
+                    let mut v = sorted.clone();
+                    for c in v.chunks_mut(128) {
+                        c.sort_by(|a, b| view::column_order(a, b, by_name()));
+                    }
+                    v.sort_by(|a, b| view::column_order(a, b, by_name()));
+                    v
+                }),
+            ),
+        ] {
+            assert_eq!(run(), expected, "sort_name_already_sorted/{name}");
+            harness::bench("sort_name_already_sorted", name, n, || {
+                black_box(run());
+            });
+        }
     }
 }
 

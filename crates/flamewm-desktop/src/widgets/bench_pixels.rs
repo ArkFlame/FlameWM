@@ -524,3 +524,125 @@ fn bench_analog_face_variants() {
         });
     }
 }
+
+/// The pixel byte offsets `history_pixels` writes for one series, in write order.
+fn history_offsets(width: u32, height: u32, values: &VecDeque<u8>, mut visit: impl FnMut(usize)) {
+    let count = values.len();
+    let max_x = (width - 1) as f32;
+    let max_y = (height - 1) as f32;
+    let points = values.iter().enumerate().map(|(index, value)| {
+        let x = if count == 1 {
+            max_x
+        } else {
+            (index + HISTORY_LEN - count) as f32 * max_x / (HISTORY_LEN - 1) as f32
+        };
+        (x, max_y - f32::from((*value).min(100)) / 100.0 * max_y)
+    });
+    let mut previous: Option<(f32, f32)> = None;
+    for (x1, y1) in points {
+        if let Some((x0, y0)) = previous {
+            let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as u32;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let x = (x0 + (x1 - x0) * t).round() as u32;
+                let y = (y0 + (y1 - y0) * t).round() as u32;
+                visit(((y.min(height - 1) * width + x.min(width - 1)) * 4) as usize);
+            }
+        }
+        previous = Some((x1, y1));
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_history_graph_variants() {
+    let values = (0..HISTORY_LEN)
+        .map(|index| (index * 37 % 101) as u8)
+        .collect::<VecDeque<_>>();
+    let color = Rgb::new(239, 64, 72);
+    let rgba = [color.red, color.green, color.blue, 255];
+    for (width, height) in [(180_u32, 60_u32), (720, 240)] {
+        let series = [(&values, color), (&values, color)];
+        let expected = history_pixels(width, height, &series);
+        let len = (width * height * 4) as usize;
+        let scale = width as usize;
+        variant!("history-graph", "slice-copy", scale, expected, {
+            let mut pixels = vec![0_u8; len];
+            for (values, _) in black_box(&series) {
+                history_offsets(width, height, values, |at| {
+                    pixels[at..at + 4].copy_from_slice(&rgba);
+                });
+            }
+            pixels
+        });
+        variant!("history-graph", "offsets-then-write", scale, expected, {
+            let mut offsets = Vec::new();
+            for (values, _) in black_box(&series) {
+                history_offsets(width, height, values, |at| offsets.push(at));
+            }
+            let mut pixels = vec![0_u8; len];
+            for at in offsets {
+                pixels[at..at + 4].copy_from_slice(&rgba);
+            }
+            pixels
+        });
+        variant!("history-graph", "dedup-consecutive", scale, expected, {
+            let mut pixels = vec![0_u8; len];
+            for (values, _) in black_box(&series) {
+                let mut last = usize::MAX;
+                history_offsets(width, height, values, |at| {
+                    if at != last {
+                        pixels[at..at + 4].copy_from_slice(&rgba);
+                        last = at;
+                    }
+                });
+            }
+            pixels
+        });
+        variant!("history-graph", "word-canvas", scale, expected, {
+            let mut words = vec![0_u32; len / 4];
+            let word = u32::from_ne_bytes(rgba);
+            for (values, _) in black_box(&series) {
+                history_offsets(width, height, values, |at| words[at / 4] = word);
+            }
+            words
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<u8>>()
+        });
+        variant!("history-graph", "mask-then-expand", scale, expected, {
+            let mut mask = vec![false; len / 4];
+            for (values, _) in black_box(&series) {
+                history_offsets(width, height, values, |at| mask[at / 4] = true);
+            }
+            let mut pixels = vec![0_u8; len];
+            for (pixel, on) in pixels.chunks_exact_mut(4).zip(mask) {
+                if on {
+                    pixel.copy_from_slice(&rgba);
+                }
+            }
+            pixels
+        });
+        variant!("history-graph", "identical-series-once", scale, expected, {
+            let mut pixels = vec![0_u8; len];
+            let [first, second] = black_box(&series);
+            let repeat = first.0 == second.0;
+            for (values, _) in std::iter::once(first).chain((!repeat).then_some(second)) {
+                history_offsets(width, height, values, |at| {
+                    pixels[at..at + 4].copy_from_slice(&rgba);
+                });
+            }
+            pixels
+        });
+        variant!("history-graph", "resize-buffer", scale, expected, {
+            let mut pixels = Vec::new();
+            pixels.resize(len, 0_u8);
+            for (values, _) in black_box(&series) {
+                history_offsets(width, height, values, |at| {
+                    pixels[at..at + 4].copy_from_slice(&rgba);
+                });
+            }
+            pixels
+        });
+    }
+}

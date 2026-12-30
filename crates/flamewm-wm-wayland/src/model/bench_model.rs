@@ -27,6 +27,306 @@ fn model(count: usize) -> WindowModel {
     model
 }
 
+fn chunked_get(windows: &[Managed], id: WindowId) -> Option<&Managed> {
+    windows
+        .rchunks(8)
+        .find_map(|chunk| chunk.iter().find(|w| w.id == id))
+}
+
+fn loop_get(windows: &[Managed], id: WindowId) -> Option<&Managed> {
+    for window in windows {
+        if window.id == id {
+            return Some(window);
+        }
+    }
+    None
+}
+
+type Reorder = fn(&mut Vec<Managed>, WindowId);
+
+/// Moves the window `id` to the top of the stack.
+const TO_TOP: [(&str, Reorder); 7] = [
+    ("rposition_rotate", |w, id| {
+        if let Some(at) = w.iter().rposition(|x| x.id == id) {
+            w[at..].rotate_left(1);
+        }
+    }),
+    ("position_rotate", |w, id| {
+        if let Some(at) = w.iter().position(|x| x.id == id) {
+            w[at..].rotate_left(1);
+        }
+    }),
+    ("top_check_first", |w, id| {
+        if w.last().is_some_and(|x| x.id != id)
+            && let Some(at) = w.iter().rposition(|x| x.id == id)
+        {
+            w[at..].rotate_left(1);
+        }
+    }),
+    ("split_off_append", |w, id| {
+        if let Some(at) = w.iter().rposition(|x| x.id == id) {
+            let mut above = w.split_off(at + 1);
+            let window = w.pop();
+            w.append(&mut above);
+            w.extend(window);
+        }
+    }),
+    ("bubble_swaps", |w, id| {
+        if let Some(at) = w.iter().rposition(|x| x.id == id) {
+            for i in at..w.len() - 1 {
+                w.swap(i, i + 1);
+            }
+        }
+    }),
+    ("sort_by_is_target", |w, id| w.sort_by_key(|x| x.id == id)),
+    ("drain_extend", |w, id| {
+        if let Some(at) = w.iter().rposition(|x| x.id == id) {
+            let window: Vec<Managed> = w.drain(at..=at).collect();
+            w.extend(window);
+        }
+    }),
+];
+
+/// Moves the second window from the top above the top one.
+const RAISE_SECOND: [(&str, fn(&mut Vec<Managed>)); 6] = [
+    ("pop_pop_push", |w| {
+        if let (Some(top), Some(second)) = (w.pop(), w.pop()) {
+            w.push(top);
+            w.push(second);
+        }
+    }),
+    ("swap_remove_push", |w| {
+        let window = w.swap_remove(w.len() - 2);
+        w.push(window);
+    }),
+    ("pop_then_insert", |w| {
+        if let Some(top) = w.pop() {
+            w.insert(w.len() - 1, top);
+        }
+    }),
+    ("split_off_append", |w| {
+        let mut top = w.split_off(w.len() - 1);
+        let second = w.pop();
+        w.append(&mut top);
+        w.extend(second);
+    }),
+    ("tail_reverse", |w| {
+        let at = w.len() - 2;
+        w[at..].reverse();
+    }),
+    ("last_chunk_swap", |w| {
+        if let Some(tail) = w.last_chunk_mut::<2>() {
+            tail.swap(0, 1);
+        }
+    }),
+];
+
+type Toggle = fn(&mut Vec<Managed>);
+
+/// Hides every window and shows it again, leaving the stack as it was.
+const HIDE_SHOW: [(&str, Toggle); 8] = [
+    ("two_passes", |w| {
+        for x in w.iter_mut() {
+            x.minimized = true;
+        }
+        black_box(&mut *w);
+        for x in w.iter_mut() {
+            x.minimized = false;
+        }
+    }),
+    ("for_each", |w| {
+        w.iter_mut().for_each(|x| x.minimized = true);
+        black_box(&mut *w);
+        w.iter_mut().for_each(|x| x.minimized = false);
+    }),
+    ("hidden_ids_rescan", |w| {
+        let mut hidden = Vec::new();
+        for x in w.iter_mut() {
+            x.minimized = true;
+            hidden.push(x.id);
+        }
+        for id in black_box(hidden) {
+            if let Some(x) = w.iter_mut().find(|x| x.id == id) {
+                x.minimized = false;
+            }
+        }
+    }),
+    ("hidden_ids_hash", |w| {
+        let hidden: std::collections::HashSet<WindowId> = w
+            .iter_mut()
+            .map(|x| {
+                x.minimized = true;
+                x.id
+            })
+            .collect();
+        for x in w.iter_mut() {
+            if black_box(&hidden).contains(&x.id) {
+                x.minimized = false;
+            }
+        }
+    }),
+    ("hidden_indices", |w| {
+        let hidden: Vec<usize> = (0..w.len()).collect();
+        for &at in &hidden {
+            w[at].minimized = true;
+        }
+        for at in black_box(hidden) {
+            w[at].minimized = false;
+        }
+    }),
+    ("chunks8", |w| {
+        for chunk in w.chunks_mut(8) {
+            chunk.iter_mut().for_each(|x| x.minimized = true);
+        }
+        black_box(&mut *w);
+        for chunk in w.chunks_mut(8) {
+            chunk.iter_mut().for_each(|x| x.minimized = false);
+        }
+    }),
+    ("take_and_rebuild", |w| {
+        let mut hidden: Vec<Managed> = std::mem::take(w);
+        for x in &mut hidden {
+            x.minimized = true;
+        }
+        w.extend(black_box(hidden).into_iter().map(|mut x| {
+            x.minimized = false;
+            x
+        }));
+    }),
+    ("reverse_passes", |w| {
+        for x in w.iter_mut().rev() {
+            x.minimized = true;
+        }
+        black_box(&mut *w);
+        for x in w.iter_mut().rev() {
+            x.minimized = false;
+        }
+    }),
+];
+
+type TopId = fn(&WindowModel) -> Option<WindowId>;
+
+fn visible(model: &WindowModel, window: &Managed) -> bool {
+    window.workspace == model.current && !window.minimized
+}
+
+/// Topmost visible window of the current workspace.
+const TOP_ID: [(&str, TopId); 7] = [
+    ("rfind", |m| {
+        m.windows.iter().rfind(|w| visible(m, w)).map(|w| w.id)
+    }),
+    ("rev_find_map", |m| {
+        m.windows
+            .iter()
+            .rev()
+            .find_map(|w| visible(m, w).then_some(w.id))
+    }),
+    ("rposition_index", |m| {
+        m.windows
+            .iter()
+            .rposition(|w| visible(m, w))
+            .map(|at| m.windows[at].id)
+    }),
+    ("filter_next_back", |m| {
+        m.windows
+            .iter()
+            .filter(|w| visible(m, w))
+            .next_back()
+            .map(|w| w.id)
+    }),
+    ("forward_fold", |m| {
+        m.windows
+            .iter()
+            .fold(None, |top, w| if visible(m, w) { Some(w.id) } else { top })
+    }),
+    ("index_loop", |m| {
+        let mut at = m.windows.len();
+        while at > 0 {
+            at -= 1;
+            if visible(m, &m.windows[at]) {
+                return Some(m.windows[at].id);
+            }
+        }
+        None
+    }),
+    ("rchunks8", |m| {
+        m.windows
+            .rchunks(8)
+            .find_map(|chunk| chunk.iter().rfind(|w| visible(m, w)).map(|w| w.id))
+    }),
+];
+
+type Commit = fn(&mut WindowModel, WindowId) -> Option<Hit>;
+
+const NO_MIN: (i32, i32) = (0, 0);
+
+fn pointer(model: &WindowModel) -> Option<Hit> {
+    model.hit(black_box(700.0), black_box(400.0))
+}
+
+/// A commit that leaves the size limit unchanged, plus one pointer motion.
+const COMMIT_MOTION: [(&str, Commit); 8] = [
+    ("compare_then_linear_hit", |m, top| {
+        black_box(m.set_client_min(top, NO_MIN));
+        m.hit_linear(black_box(700.0), black_box(400.0))
+    }),
+    ("caller_compares", |m, top| {
+        if m.get(top).is_some_and(|w| w.client_min != NO_MIN) {
+            m.set_client_min(top, NO_MIN);
+        }
+        pointer(m)
+    }),
+    ("forward_scan_compare", |m, top| {
+        if m.windows
+            .iter()
+            .find(|w| w.id == top)
+            .is_some_and(|w| w.client_min != NO_MIN)
+        {
+            m.set_client_min(top, NO_MIN);
+        }
+        pointer(m)
+    }),
+    ("top_window_compare", |m, top| {
+        if m.windows
+            .last()
+            .is_some_and(|w| w.id != top || w.client_min != NO_MIN)
+        {
+            m.set_client_min(top, NO_MIN);
+        }
+        pointer(m)
+    }),
+    ("any_changed", |m, top| {
+        if m.windows
+            .iter()
+            .any(|w| w.id == top && w.client_min != NO_MIN)
+        {
+            m.set_client_min(top, NO_MIN);
+        }
+        pointer(m)
+    }),
+    ("motion_before_commit", |m, top| {
+        let hit = pointer(m);
+        black_box(m.set_client_min(top, NO_MIN));
+        hit
+    }),
+    ("index_compare", |m, top| {
+        let at = m.windows.iter().rposition(|w| w.id == top);
+        if at.is_some_and(|at| m.windows[at].client_min != NO_MIN) {
+            m.set_client_min(top, NO_MIN);
+        }
+        pointer(m)
+    }),
+    ("visible_walk_hit", |m, top| {
+        black_box(m.set_client_min(top, NO_MIN));
+        let (px, py) = (black_box(700.0), black_box(400.0));
+        m.windows
+            .iter()
+            .rev()
+            .filter(|w| visible(m, w))
+            .find_map(|w| m.hit_window(w, px, py))
+    }),
+];
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_lookup_by_id() {
@@ -59,6 +359,51 @@ fn bench_lookup_by_id() {
                 );
             });
         }
+        let ids: Vec<WindowId> = model.windows.iter().map(|w| w.id).collect();
+        let tree: std::collections::BTreeMap<WindowId, usize> =
+            map.iter().map(|(&id, &at)| (id, at)).collect();
+        for id in [top, 1] {
+            let want = model.get(id);
+            assert_eq!(model.windows.iter().rfind(|w| w.id == id), want);
+            assert_eq!(
+                ids.iter()
+                    .position(|&x| x == id)
+                    .map(|at| &model.windows[at]),
+                want
+            );
+            assert_eq!(tree.get(&id).map(|&at| &model.windows[at]), want);
+            assert_eq!(
+                model.windows.get(id as usize - 1).filter(|w| w.id == id),
+                want
+            );
+            assert_eq!(chunked_get(&model.windows, id), want);
+            assert_eq!(loop_get(&model.windows, id), want);
+        }
+        for (area, id) in [("lookup_top", top), ("lookup_bottom", 1)] {
+            harness::bench(area, "rfind", n, || {
+                black_box(model.windows.iter().rfind(|w| w.id == black_box(id)));
+            });
+            harness::bench(area, "soa_id_position", n, || {
+                black_box(
+                    ids.iter()
+                        .position(|&x| x == black_box(id))
+                        .map(|at| &model.windows[at]),
+                );
+            });
+            harness::bench(area, "btree_index", n, || {
+                black_box(tree.get(&black_box(id)).map(|&at| &model.windows[at]));
+            });
+            harness::bench(area, "dense_direct_index", n, || {
+                let id = black_box(id);
+                black_box(model.windows.get(id as usize - 1).filter(|w| w.id == id));
+            });
+            harness::bench(area, "chunked_scan", n, || {
+                black_box(chunked_get(&model.windows, black_box(id)));
+            });
+            harness::bench(area, "for_loop", n, || {
+                black_box(loop_get(&model.windows, black_box(id)));
+            });
+        }
     }
 }
 
@@ -78,6 +423,14 @@ fn bench_commit_limit_sync() {
             black_box(old.get_mut(top).map(|w| w.client_min));
             black_box(old.hit(black_box(700.0), black_box(400.0)));
         });
+        for (name, commit) in COMMIT_MOTION {
+            let mut fresh = model(n);
+            let want = fresh.hit(700.0, 400.0);
+            assert_eq!(commit(&mut fresh, top), want, "{name}");
+            harness::bench("commit_then_motion", name, n, || {
+                black_box(commit(&mut fresh, black_box(top)));
+            });
+        }
     }
 }
 
@@ -97,6 +450,115 @@ fn bench_pointer_motion() {
                 step = step.wrapping_add(1) % 64;
                 black_box(model.hit_linear(x + f64::from(step), y));
             });
+            let boxes = reach_boxes(&model);
+            let (x_edges, x_lists) = slabs(&boxes, 0);
+            let (y_edges, y_lists) = slabs(&boxes, 1);
+            let model = &model;
+            let hit_rank = |rank: usize, px: f64, py: f64| {
+                model.hit_window(&model.windows[boxes[rank].0], px, py)
+            };
+            let variants: Vec<(&str, HitFn<'_>)> = vec![
+                (
+                    "walk_box_prefilter",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        model
+                            .windows
+                            .iter()
+                            .rev()
+                            .filter(|w| w.workspace == model.current && !w.minimized)
+                            .filter(|w| in_box(&reach_box(model, w), x, y))
+                            .find_map(|w| model.hit_window(w, px, py))
+                    }),
+                ),
+                (
+                    "cached_boxes",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        (0..boxes.len())
+                            .filter(|&rank| in_box(&boxes[rank].1, x, y))
+                            .find_map(|rank| hit_rank(rank, px, py))
+                    }),
+                ),
+                (
+                    "visible_walk",
+                    Box::new(|px: f64, py: f64| {
+                        (0..boxes.len()).find_map(|rank| hit_rank(rank, px, py))
+                    }),
+                ),
+                (
+                    "for_loop_boxes",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        for (at, b) in &boxes {
+                            if in_box(b, x, y)
+                                && let Some(hit) = model.hit_window(&model.windows[*at], px, py)
+                            {
+                                return Some(hit);
+                            }
+                        }
+                        None
+                    }),
+                ),
+                (
+                    "x_slabs",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        x_lists[slab_at(&x_edges, x)?]
+                            .iter()
+                            .filter(|&&rank| in_box(&boxes[rank].1, x, y))
+                            .find_map(|&rank| hit_rank(rank, px, py))
+                    }),
+                ),
+                (
+                    "y_bands",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        y_lists[slab_at(&y_edges, y)?]
+                            .iter()
+                            .filter(|&&rank| in_box(&boxes[rank].1, x, y))
+                            .find_map(|&rank| hit_rank(rank, px, py))
+                    }),
+                ),
+                (
+                    "shorter_slab_axis",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        let column = &x_lists[slab_at(&x_edges, x)?];
+                        let row = &y_lists[slab_at(&y_edges, y)?];
+                        let list = if column.len() <= row.len() {
+                            column
+                        } else {
+                            row
+                        };
+                        list.iter()
+                            .filter(|&&rank| in_box(&boxes[rank].1, x, y))
+                            .find_map(|&rank| hit_rank(rank, px, py))
+                    }),
+                ),
+                (
+                    "slab_intersection",
+                    Box::new(|px: f64, py: f64| -> Option<Hit> {
+                        let (x, y) = floored(px, py);
+                        let column = &x_lists[slab_at(&x_edges, x)?];
+                        let row = &y_lists[slab_at(&y_edges, y)?];
+                        column
+                            .iter()
+                            .filter(|rank| row.binary_search(rank).is_ok())
+                            .find_map(|&rank| hit_rank(rank, px, py))
+                    }),
+                ),
+            ];
+            for (name, hit) in &variants {
+                for dx in 0..64 {
+                    let px = x + f64::from(dx);
+                    assert_eq!(hit(px, y), model.hit(px, y), "{name}");
+                }
+                harness::bench(area, name, n, || {
+                    step = step.wrapping_add(1) % 64;
+                    black_box(hit(x + f64::from(step), y));
+                });
+            }
         }
     }
 }
@@ -136,6 +598,18 @@ fn bench_workspace_switch() {
             model.switch_workspace(target);
             black_box(lists[target].first());
         });
+        for (name, top_id) in TOP_ID {
+            for ws in [0, 1] {
+                model.switch_workspace(ws);
+                let want = model.visible_top_first_iter().next();
+                assert_eq!(top_id(&model), want, "{name}");
+            }
+            harness::bench("workspace_switch", name, n, || {
+                target ^= 1;
+                model.switch_workspace(target);
+                black_box(top_id(&model));
+            });
+        }
     }
 }
 
@@ -181,6 +655,17 @@ fn bench_window_open_close() {
             });
             windows.extend(removed);
         });
+        for (name, to_top) in TO_TOP {
+            let mut stack = model(n).windows;
+            let mut want = stack.clone();
+            want[..].rotate_left(1);
+            to_top(&mut stack, 1);
+            assert_eq!(stack, want, "{name}");
+            harness::bench("close_top", name, n, || {
+                to_top(&mut stack, black_box(n as WindowId));
+                black_box(&mut stack);
+            });
+        }
     }
 }
 
@@ -206,6 +691,18 @@ fn bench_raise() {
             let len = ids.len();
             ids.swap(len - 2, len - 1);
         });
+        for (name, raise) in RAISE_SECOND {
+            let mut stack = model(n).windows;
+            let mut want = stack.clone();
+            let at = want.len() - 2;
+            want[at..].rotate_left(1);
+            raise(&mut stack);
+            assert_eq!(stack, want, "{name}");
+            harness::bench("raise_second", name, n, || {
+                raise(&mut stack);
+                black_box(&mut stack);
+            });
+        }
     }
 }
 
@@ -229,6 +726,16 @@ fn bench_show_desktop() {
             }
             windows.reverse();
         });
+        for (name, toggle) in HIDE_SHOW {
+            let mut stack = model(n).windows;
+            let want = stack.clone();
+            toggle(&mut stack);
+            assert_eq!(stack, want, "{name}");
+            harness::bench("show_desktop", name, n, || {
+                toggle(&mut stack);
+                black_box(&mut stack);
+            });
+        }
     }
 }
 

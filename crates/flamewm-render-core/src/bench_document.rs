@@ -189,6 +189,308 @@ fn bench_node_lookup() {
                 black_box(nodes.iter().position(|n| n.id == black_box(id.as_str())));
             }
         });
+        let mut pairs: Vec<(&str, u32)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (&*n.id, i as u32))
+            .collect();
+        pairs.sort_unstable();
+        let tree: std::collections::BTreeMap<&str, u32> = pairs.iter().copied().collect();
+        let mut by_len: Vec<Vec<(&str, u32)>> = Vec::new();
+        for &(id, index) in &pairs {
+            if by_len.len() <= id.len() {
+                by_len.resize(id.len() + 1, Vec::new());
+            }
+            by_len[id.len()].push((id, index));
+        }
+        let searched = |id: &str| {
+            pairs
+                .binary_search_by(|pair| pair.0.cmp(id))
+                .ok()
+                .map(|at| pairs[at].1)
+        };
+        let partitioned = |id: &str| {
+            pairs
+                .get(pairs.partition_point(|pair| pair.0 < id))
+                .filter(|pair| pair.0 == id)
+                .map(|pair| pair.1)
+        };
+        let in_tree = |id: &str| tree.get(id).copied();
+        let bucketed = |id: &str| {
+            by_len.get(id.len()).and_then(|bucket| {
+                bucket
+                    .binary_search_by(|pair| pair.0.cmp(id))
+                    .ok()
+                    .map(|at| bucket[at].1)
+            })
+        };
+        // Fixture ids are `row{n}` at node index `n + 2`.
+        let suffix = |id: &str| {
+            id.strip_prefix("row")
+                .and_then(|n| n.parse::<u32>().ok())
+                .map(|n| n + 2)
+        };
+        let reverse = |id: &str| nodes.iter().rposition(|n| &*n.id == id).map(|at| at as u32);
+        let variants: [(&str, &dyn Fn(&str) -> Option<u32>); 6] = [
+            ("sorted_pairs_search", &searched),
+            ("sorted_pairs_partition", &partitioned),
+            ("btree_map", &in_tree),
+            ("length_buckets", &bucketed),
+            ("parse_suffix", &suffix),
+            ("linear_reverse", &reverse),
+        ];
+        for (name, variant) in variants {
+            for id in &ids {
+                assert_eq!(variant(id), document.node_by_id(id), "{name} {id}");
+            }
+            harness::bench("node_lookup", name, rows as usize, || {
+                for id in &ids {
+                    black_box(variant(black_box(id.as_str())));
+                }
+            });
+        }
+    }
+}
+
+fn visibility_variants(document: &RuntimeDocument, scale: usize) {
+    let nodes = &document.document.nodes;
+    let count = nodes.len() as u32;
+    let parent = |index: u32| nodes[index as usize].parent;
+    let own = |index: u32| document.is_visible(index);
+    let expected: Vec<bool> = (0..count)
+        .map(|index| document.is_effectively_visible(index))
+        .collect();
+    let recursive = || -> Vec<bool> {
+        fn walk(document: &RuntimeDocument, index: u32) -> bool {
+            document.is_visible(index)
+                && document.document.nodes[index as usize]
+                    .parent
+                    .is_none_or(|up| walk(document, up))
+        }
+        (0..count).map(|index| walk(document, index)).collect()
+    };
+    let successors = || -> Vec<bool> {
+        (0..count)
+            .map(|index| std::iter::successors(Some(index), |&at| parent(at)).all(own))
+            .collect()
+    };
+    // Parents precede their children in this fixture.
+    let parent_order = || -> Vec<bool> {
+        let mut seen: Vec<bool> = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let above = parent(index).is_none_or(|up| seen[up as usize]);
+            seen.push(above && own(index));
+        }
+        seen
+    };
+    let bitset = || -> Vec<bool> {
+        let mut bits = vec![0_u64; count.div_ceil(64) as usize];
+        for index in 0..count {
+            let above = parent(index).is_none_or(|up| bits[up as usize / 64] >> (up % 64) & 1 == 1);
+            if above && own(index) {
+                bits[index as usize / 64] |= 1 << (index % 64);
+            }
+        }
+        (0..count)
+            .map(|index| bits[index as usize / 64] >> (index % 64) & 1 == 1)
+            .collect()
+    };
+    let vec_memo = || -> Vec<bool> {
+        let mut memo: Vec<Option<bool>> = vec![None; count as usize];
+        let mut path = Vec::new();
+        (0..count)
+            .map(|index| {
+                let mut at = index;
+                let value = loop {
+                    if let Some(known) = memo[at as usize] {
+                        break known;
+                    }
+                    if !own(at) {
+                        break false;
+                    }
+                    path.push(at);
+                    match parent(at) {
+                        Some(up) => at = up,
+                        None => break true,
+                    }
+                };
+                memo[at as usize] = Some(value);
+                for passed in path.drain(..) {
+                    memo[passed as usize] = Some(value);
+                }
+                value
+            })
+            .collect()
+    };
+    let tree_dfs = || -> Vec<bool> {
+        let mut out = vec![false; count as usize];
+        let mut stack = vec![(0_u32, true)];
+        while let Some((index, above)) = stack.pop() {
+            let node = &nodes[index as usize];
+            let value = above && own(index);
+            out[index as usize] = value;
+            if let Some(next) = node.next_sibling {
+                stack.push((next, above));
+            }
+            if let Some(child) = node.first_child {
+                stack.push((child, value));
+            }
+        }
+        out
+    };
+    let hidden_list = || -> Vec<bool> {
+        let hidden: Vec<u32> = (0..count).filter(|&index| !own(index)).collect();
+        (0..count)
+            .map(|index| {
+                !std::iter::successors(Some(index), |&at| parent(at))
+                    .any(|at| hidden.binary_search(&at).is_ok())
+            })
+            .collect()
+    };
+    let btree_memo = || -> Vec<bool> {
+        let mut memo = std::collections::BTreeMap::new();
+        (0..count)
+            .map(|index| {
+                let above = parent(index).is_none_or(|up| memo.get(&up) == Some(&true));
+                let value = above && own(index);
+                memo.insert(index, value);
+                value
+            })
+            .collect()
+    };
+    let variants: [(&str, &dyn Fn() -> Vec<bool>); 8] = [
+        ("recursive", &recursive),
+        ("successors", &successors),
+        ("parent_order_table", &parent_order),
+        ("parent_order_bitset", &bitset),
+        ("vec_memo", &vec_memo),
+        ("tree_dfs", &tree_dfs),
+        ("hidden_list", &hidden_list),
+        ("btree_memo", &btree_memo),
+    ];
+    for (name, variant) in variants {
+        assert_eq!(variant(), expected, "{name}");
+        harness::bench("visibility", name, scale, || {
+            black_box(variant());
+        });
+    }
+}
+
+/// Ways of handing the retained command list to a frame.
+fn retained_variants(built: &[PaintCommand], scale: usize) {
+    macro_rules! retained {
+        ($name:literal, $make:expr) => {{
+            let make = $make;
+            assert!(make()[..] == built[..], $name);
+            harness::bench("paint_commands", $name, scale, || {
+                black_box(make());
+            });
+        }};
+    }
+    retained!("iter_cloned_collect", || built
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>());
+    retained!("push_preallocated", || {
+        let mut out = Vec::with_capacity(built.len());
+        for command in built {
+            out.push(command.clone());
+        }
+        out
+    });
+    retained!("concat_chunks", || built
+        .chunks(64)
+        .collect::<Vec<_>>()
+        .concat());
+    let shared: std::sync::Arc<[PaintCommand]> = built.into();
+    retained!("arc_share", || std::sync::Arc::clone(&shared));
+    let counted = std::rc::Rc::new(built.to_vec());
+    retained!("rc_share", || std::rc::Rc::clone(&counted));
+    retained!("cow_borrow", || std::borrow::Cow::Borrowed(&built[..]));
+    let mut extended = Vec::new();
+    harness::bench("paint_commands", "extend_reused", scale, || {
+        extended.clear();
+        extended.extend_from_slice(built);
+        black_box(&extended);
+    });
+    assert!(extended == built, "extend_reused");
+    let mut refilled = built.to_vec();
+    harness::bench("paint_commands", "clone_from_in_place", scale, || {
+        for (to, from) in refilled.iter_mut().zip(built) {
+            to.clone_from(from);
+        }
+        black_box(&refilled);
+    });
+    assert!(refilled == built, "clone_from_in_place");
+}
+
+type Snap = fn(&[PaintCommand], &mut Vec<PaintCommand>);
+
+fn snap_one(command: &mut PaintCommand) {
+    lower::snap_commands_in_place(std::slice::from_mut(command), 1.25);
+}
+
+fn snap_variants(built: &[PaintCommand], snapped: &[PaintCommand], scale: usize) {
+    let variants: [(&str, Snap); 8] = [
+        ("reused_clone_from", |from, out| {
+            out.truncate(0);
+            out.extend_from_slice(from);
+            lower::snap_commands_in_place(out, 1.25);
+        }),
+        ("map_collect", |from, out| {
+            *out = from
+                .iter()
+                .cloned()
+                .map(|mut command| {
+                    snap_one(&mut command);
+                    command
+                })
+                .collect();
+        }),
+        ("push_each", |from, out| {
+            out.clear();
+            for command in from {
+                let mut command = command.clone();
+                snap_one(&mut command);
+                out.push(command);
+            }
+        }),
+        ("copy_all_then_each", |from, out| {
+            *out = from.to_vec();
+            out.iter_mut().for_each(snap_one);
+        }),
+        ("chunked_copy_snap", |from, out| {
+            out.clear();
+            for chunk in from.chunks(32) {
+                let start = out.len();
+                out.extend_from_slice(chunk);
+                lower::snap_commands_in_place(&mut out[start..], 1.25);
+            }
+        }),
+        ("reverse_order", |from, out| {
+            *out = from.to_vec();
+            out.iter_mut().rev().for_each(snap_one);
+        }),
+        ("boxed_slice", |from, out| {
+            let mut boxed: Box<[PaintCommand]> = from.into();
+            lower::snap_commands_in_place(&mut boxed, 1.25);
+            *out = boxed.into_vec();
+        }),
+        ("vec_deque", |from, out| {
+            let mut queue: std::collections::VecDeque<PaintCommand> =
+                from.iter().cloned().collect();
+            lower::snap_commands_in_place(queue.make_contiguous(), 1.25);
+            *out = queue.into();
+        }),
+    ];
+    for (name, snap) in variants {
+        let mut out = Vec::new();
+        snap(built, &mut out);
+        assert!(out == snapped, "{name}");
+        harness::bench("paint_lower", name, scale, || {
+            snap(black_box(built), &mut out);
+            black_box(&out);
+        });
     }
 }
 
@@ -231,6 +533,9 @@ fn bench_paint_commands() {
                 black_box(document.is_effectively_visible_memo(index, &mut memo));
             }
         });
+        visibility_variants(&document, scale);
+        retained_variants(&built, scale);
+        snap_variants(&built, &snapped, scale);
     }
 }
 

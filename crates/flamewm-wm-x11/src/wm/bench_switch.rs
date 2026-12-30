@@ -748,3 +748,203 @@ fn bench_restack_plan_variants() {
         }
     }
 }
+
+fn shown(clients: &HashMap<Window, u32>, window: Window) -> bool {
+    window != x11rb::NONE && clients.get(&window) == Some(&0)
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_next_focus_variants() {
+    for n in [8_u32, 64, 512] {
+        let clients = clients(n);
+        let order: Vec<Window> = (1..=n).collect();
+        let tree: BTreeMap<Window, u32> = clients.iter().map(|(&w, &s)| (w, s)).collect();
+        let by_id: Vec<u32> = (0..=n).map(|w| w % WORKSPACES).collect();
+        let set: HashSet<Window> = order
+            .iter()
+            .copied()
+            .filter(|&w| shown(&clients, w))
+            .collect();
+        let sorted: Vec<Window> = tree
+            .iter()
+            .filter(|&(_, &s)| s == 0)
+            .map(|(&w, _)| w)
+            .collect();
+        let expected = pick_focus_candidate(order.iter().copied(), x11rb::NONE, |window| {
+            candidate(&clients, window, 0)
+        });
+        let mut variants: Vec<(&str, Box<dyn Fn(&[Window]) -> Option<Window> + '_>)> = Vec::new();
+        variants.push((
+            "for_loop",
+            Box::new(|order: &[Window]| {
+                for &w in order {
+                    if shown(&clients, w) {
+                        return Some(w);
+                    }
+                }
+                None
+            }),
+        ));
+        variants.push((
+            "position",
+            Box::new(|order: &[Window]| {
+                order
+                    .iter()
+                    .position(|&w| shown(&clients, w))
+                    .map(|at| order[at])
+            }),
+        ));
+        variants.push((
+            "min_over_map",
+            Box::new(|_: &[Window]| {
+                clients
+                    .iter()
+                    .filter(|&(_, &s)| s == 0)
+                    .map(|(&w, _)| w)
+                    .min()
+            }),
+        ));
+        variants.push((
+            "btreemap",
+            Box::new(|order: &[Window]| order.iter().copied().find(|w| tree.get(w) == Some(&0))),
+        ));
+        variants.push((
+            "dense_vec",
+            Box::new(|order: &[Window]| order.iter().copied().find(|&w| by_id[w as usize] == 0)),
+        ));
+        variants.push((
+            "visible_set",
+            Box::new(|order: &[Window]| order.iter().copied().find(|w| set.contains(w))),
+        ));
+        variants.push((
+            "sorted_search",
+            Box::new(|order: &[Window]| {
+                order
+                    .iter()
+                    .copied()
+                    .find(|w| sorted.binary_search(w).is_ok())
+            }),
+        ));
+        variants.push((
+            "chunked",
+            Box::new(|order: &[Window]| {
+                order
+                    .chunks(8)
+                    .find_map(|chunk| chunk.iter().copied().find(|&w| shown(&clients, w)))
+            }),
+        ));
+        for (name, pick) in variants {
+            assert_eq!(pick(&order), expected, "{name} {n}");
+            harness::bench("next-focus", name, n as usize, || {
+                black_box(pick(black_box(&order)));
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_switch_visibility_variants() {
+    for n in [8_u32, 64, 512] {
+        let clients = clients(n);
+        let pairs: Vec<(Window, u32)> = (1..=n).map(|w| (w, w % WORKSPACES)).collect();
+        let tree: BTreeMap<Window, u32> = pairs.iter().copied().collect();
+        let ids: Vec<Window> = pairs.iter().map(|p| p.0).collect();
+        let spaces: Vec<u32> = pairs.iter().map(|p| p.1).collect();
+        let lists: Vec<Vec<Window>> = (0..WORKSPACES)
+            .map(|ws| pairs.iter().filter(|p| p.1 == ws).map(|p| p.0).collect())
+            .collect();
+        fn delta(window: Window, workspace: u32) -> Option<(Window, bool)> {
+            frame_visibility_delta(workspace == 0, workspace == black_box(1))
+                .map(|map| (window, map))
+        }
+        let mut expected: Vec<(Window, bool)> =
+            clients.iter().filter_map(|(&w, &s)| delta(w, s)).collect();
+        expected.sort_unstable();
+        let mut variants: Vec<(&str, Box<dyn Fn() -> Vec<(Window, bool)> + '_>)> = Vec::new();
+        variants.push((
+            "for_presized",
+            Box::new(|| -> Vec<(Window, bool)> {
+                let mut out = Vec::with_capacity(clients.len());
+                for (&w, &s) in &clients {
+                    out.extend(delta(w, s));
+                }
+                out
+            }),
+        ));
+        variants.push((
+            "pair_vec",
+            Box::new(|| -> Vec<(Window, bool)> {
+                pairs.iter().filter_map(|&(w, s)| delta(w, s)).collect()
+            }),
+        ));
+        variants.push((
+            "btreemap",
+            Box::new(|| -> Vec<(Window, bool)> {
+                tree.iter().filter_map(|(&w, &s)| delta(w, s)).collect()
+            }),
+        ));
+        variants.push((
+            "struct_of_arrays",
+            Box::new(|| -> Vec<(Window, bool)> {
+                ids.iter()
+                    .zip(&spaces)
+                    .filter_map(|(&w, &s)| delta(w, s))
+                    .collect()
+            }),
+        ));
+        variants.push((
+            "workspace_lists",
+            Box::new(|| -> Vec<(Window, bool)> {
+                let target = black_box(1_usize);
+                lists[0]
+                    .iter()
+                    .map(|&w| (w, false))
+                    .chain(lists[target].iter().map(|&w| (w, true)))
+                    .collect()
+            }),
+        ));
+        variants.push((
+            "unmap_then_map",
+            Box::new(|| -> Vec<(Window, bool)> {
+                let target = black_box(1);
+                let mut out: Vec<(Window, bool)> = pairs
+                    .iter()
+                    .filter(|p| p.1 == 0)
+                    .map(|p| (p.0, false))
+                    .collect();
+                out.extend(pairs.iter().filter(|p| p.1 == target).map(|p| (p.0, true)));
+                out
+            }),
+        ));
+        variants.push((
+            "fold",
+            Box::new(|| -> Vec<(Window, bool)> {
+                clients.iter().fold(Vec::new(), |mut out, (&w, &s)| {
+                    out.extend(delta(w, s));
+                    out
+                })
+            }),
+        ));
+        variants.push((
+            "filter_then_map",
+            Box::new(|| -> Vec<(Window, bool)> {
+                let target = black_box(1);
+                clients
+                    .iter()
+                    .filter(|&(_, &s)| s == 0 || s == target)
+                    .map(|(&w, &s)| (w, s == target))
+                    .collect()
+            }),
+        ));
+        for (name, run) in variants {
+            let mut got = run();
+            got.sort_unstable();
+            assert_eq!(got, expected, "{name} {n}");
+            harness::bench("switch-visibility", name, n as usize, || {
+                black_box(run());
+            });
+        }
+    }
+}

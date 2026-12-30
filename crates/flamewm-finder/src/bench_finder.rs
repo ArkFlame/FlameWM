@@ -697,3 +697,588 @@ fn bench_finder_index_build() {
         }
     }
 }
+
+type Ranges = fn(&str, &[String]) -> Vec<(usize, usize)>;
+
+fn live(terms: &[String]) -> impl Iterator<Item = &str> {
+    terms.iter().map(String::as_str).filter(|t| !t.is_empty())
+}
+
+/// Every non-overlapping occurrence of every term, unsorted.
+fn hits(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let lower = name.to_ascii_lowercase();
+    live(terms)
+        .flat_map(|term| {
+            lower
+                .match_indices(term)
+                .map(|(at, found)| (at, at + found.len()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn merge(sorted: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in sorted {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+fn mask_runs(len: usize, is_set: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for at in 0..=len {
+        let set = at < len && is_set(at);
+        match (start, set) {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                out.push((from, at));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ranges_match_sort(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut all = hits(name, terms);
+    all.sort_unstable();
+    merge(all)
+}
+
+fn ranges_bool_mask(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut mask = vec![false; name.len()];
+    for (start, end) in hits(name, terms) {
+        mask[start..end].fill(true);
+    }
+    mask_runs(name.len(), |at| mask[at])
+}
+
+/// Names of at most 64 bytes.
+fn ranges_bit_mask(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mask = hits(name, terms)
+        .into_iter()
+        .fold(0u64, |mask, (start, end)| {
+            mask | ((u64::MAX >> (64 - (end - start))) << start)
+        });
+    mask_runs(name.len(), |at| mask >> at & 1 == 1)
+}
+
+fn ranges_diff_array(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut diff = vec![0i32; name.len() + 1];
+    for (start, end) in hits(name, terms) {
+        diff[start] += 1;
+        diff[end] -= 1;
+    }
+    let mut depth = 0;
+    let covered: Vec<bool> = diff
+        .iter()
+        .map(|step| {
+            depth += step;
+            depth > 0
+        })
+        .collect();
+    mask_runs(name.len(), |at| covered[at])
+}
+
+fn ranges_btree(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut map = BTreeMap::new();
+    for (start, end) in hits(name, terms) {
+        let kept = map.entry(start).or_insert(end);
+        *kept = end.max(*kept);
+    }
+    merge(map)
+}
+
+fn ranges_heap(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut heap: BinaryHeap<_> = hits(name, terms).into_iter().map(Reverse).collect();
+    merge(std::iter::from_fn(|| heap.pop().map(|hit| hit.0)))
+}
+
+fn ranges_window_scan(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    for term in live(terms) {
+        let mut next = 0;
+        for (at, window) in name.as_bytes().windows(term.len()).enumerate() {
+            if at >= next && window.eq_ignore_ascii_case(term.as_bytes()) {
+                next = at + term.len();
+                all.push((at, next));
+            }
+        }
+    }
+    all.sort_unstable();
+    merge(all)
+}
+
+fn ranges_sorted_insert(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for hit in hits(name, terms) {
+        let at = all.partition_point(|kept| *kept < hit);
+        all.insert(at, hit);
+    }
+    merge(all)
+}
+
+fn ranges_event_sweep(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut events: Vec<(usize, i32)> = hits(name, terms)
+        .into_iter()
+        .flat_map(|(start, end)| [(start, -1), (end, 1)])
+        .collect();
+    // Opens sort before closes at the same position, so touching ranges join.
+    events.sort_unstable();
+    let (mut depth, mut from) = (0, 0);
+    let mut out = Vec::new();
+    for (at, kind) in events {
+        if kind < 0 {
+            if depth == 0 {
+                from = at;
+            }
+            depth += 1;
+        } else {
+            depth -= 1;
+            if depth == 0 {
+                out.push((from, at));
+            }
+        }
+    }
+    out
+}
+
+fn ranges_absorb(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let mut set: Vec<(usize, usize)> = Vec::new();
+    for (mut start, mut end) in hits(name, terms) {
+        set.retain(|&(s, e)| {
+            let touches = s <= end && start <= e;
+            if touches {
+                start = start.min(s);
+                end = end.max(e);
+            }
+            !touches
+        });
+        set.push((start, end));
+    }
+    set.sort_unstable();
+    set
+}
+
+const RANGES: [(&str, Ranges); 10] = [
+    ("match_sort", ranges_match_sort),
+    ("bool_mask", ranges_bool_mask),
+    ("bit_mask", ranges_bit_mask),
+    ("diff_array", ranges_diff_array),
+    ("btree", ranges_btree),
+    ("heap", ranges_heap),
+    ("window_scan", ranges_window_scan),
+    ("sorted_insert", ranges_sorted_insert),
+    ("event_sweep", ranges_event_sweep),
+    ("absorb", ranges_absorb),
+];
+
+/// Splits `name` at `ranges` into at most six pieces, folding the rest into the last.
+fn pieces(name: &str, ranges: &[(usize, usize)]) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(start, end) in ranges {
+        if start > at {
+            out.push((name[at..start].to_owned(), false));
+        }
+        out.push((name[start..end].to_owned(), true));
+        at = end;
+    }
+    if at < name.len() {
+        out.push((name[at..].to_owned(), false));
+    }
+    if out.len() > 6 {
+        let rest: String = out.drain(5..).map(|piece| piece.0).collect();
+        out.push((rest, false));
+    }
+    out
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_finder_highlight_variants() {
+    let terms = vec!["inv".to_owned(), "2026".to_owned()];
+    let cases: [(&str, &[&str]); 5] = [
+        ("Invoice-2026-final-invoice-copy.pdf", &["inv", "2026"]),
+        ("aaaaa-inv.txt", &["aa", "a-i"]),
+        ("abababab", &["ab", "ba", ""]),
+        ("plain", &["zz"]),
+        ("", &["a"]),
+    ];
+    for (name, words) in cases {
+        let words: Vec<String> = words.iter().map(|&w| w.to_owned()).collect();
+        let (mut lower, mut ranges, mut tail) = (String::new(), Vec::new(), String::new());
+        let mut out = [Segment::EMPTY; 6];
+        let count = search::segments_into(
+            name,
+            &words,
+            &mut out,
+            &mut lower,
+            &mut ranges,
+            &mut tail,
+            6,
+        );
+        let current: Vec<(String, bool)> = out[..count]
+            .iter()
+            .map(|segment| (segment.text.to_owned(), segment.hit))
+            .collect();
+        for (label, find) in RANGES {
+            assert_eq!(pieces(name, &find(name, &words)), current, "{label} {name}");
+        }
+    }
+    let name = cases[0].0;
+    for (label, find) in RANGES {
+        harness::bench("finder_highlight", label, 1, || {
+            black_box(pieces(name, &find(black_box(name), &terms)));
+        });
+    }
+}
+
+type Parsed = (Vec<String>, Vec<String>, Option<String>);
+type Parse = fn(&str, &str) -> Parsed;
+
+fn scope_of(folder: &str, home: &str) -> Option<String> {
+    let folder = match folder.strip_prefix('~') {
+        Some(rest) if home == "/" => format!("/{}", rest.trim_start_matches('/')),
+        Some(rest) => format!("{}{rest}", home.trim_end_matches('/')),
+        None => folder.to_owned(),
+    };
+    let trimmed = folder.trim_end_matches('/');
+    if !trimmed.is_empty() {
+        Some(trimmed.to_owned())
+    } else if folder.is_empty() {
+        None
+    } else {
+        Some("/".to_owned())
+    }
+}
+
+fn keyword<'a>(token: &'a str, word: &str) -> Option<&'a str> {
+    let (head, tail) = token.as_bytes().split_at_checked(word.len())?;
+    head.eq_ignore_ascii_case(word.as_bytes())
+        .then(|| &token[token.len() - tail.len()..])
+}
+
+fn feed(mut parsed: Parsed, token: &str, home: &str) -> Parsed {
+    if let Some(ext) = keyword(token, "type:") {
+        let ext = ext.trim_start_matches('.');
+        if !ext.is_empty() {
+            parsed.1.push(ext.to_lowercase());
+        }
+    } else if let Some(folder) = keyword(token, "in:") {
+        if let Some(scope) = scope_of(folder, home) {
+            parsed.2 = Some(scope);
+        }
+    } else if !token.is_empty() {
+        parsed.0.push(token.to_lowercase());
+    }
+    parsed
+}
+
+fn parse_fold(input: &str, home: &str) -> Parsed {
+    input
+        .split_whitespace()
+        .fold(Parsed::default(), |parsed, token| feed(parsed, token, home))
+}
+
+fn parse_split_predicate(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    for token in input.split(char::is_whitespace).filter(|t| !t.is_empty()) {
+        parsed = feed(parsed, token, home);
+    }
+    parsed
+}
+
+fn parse_char_indices(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    let mut start = 0;
+    for (at, ch) in input.char_indices() {
+        if ch.is_whitespace() {
+            parsed = feed(parsed, &input[start..at], home);
+            start = at + ch.len_utf8();
+        }
+    }
+    feed(parsed, &input[start..], home)
+}
+
+fn parse_find_loop(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    let mut rest = input.trim_start();
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        parsed = feed(parsed, &rest[..end], home);
+        rest = rest[end..].trim_start();
+    }
+    parsed
+}
+
+fn parse_reverse(input: &str, home: &str) -> Parsed {
+    let tokens: Vec<&str> = input.split_whitespace().rev().collect();
+    tokens
+        .iter()
+        .rev()
+        .fold(Parsed::default(), |parsed, token| feed(parsed, token, home))
+}
+
+fn parse_char_buffer(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    let mut token = String::new();
+    for ch in input.chars().chain([' ']) {
+        if ch.is_whitespace() {
+            parsed = feed(parsed, &token, home);
+            token.clear();
+        } else {
+            token.push(ch);
+        }
+    }
+    parsed
+}
+
+fn parse_three_passes(input: &str, home: &str) -> Parsed {
+    let tokens = || input.split_whitespace();
+    let terms = tokens()
+        .filter(|t| keyword(t, "type:").is_none() && keyword(t, "in:").is_none())
+        .map(str::to_lowercase)
+        .collect();
+    let types = tokens()
+        .filter_map(|t| keyword(t, "type:"))
+        .map(|ext| ext.trim_start_matches('.').to_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let scope = tokens()
+        .rev()
+        .filter_map(|t| keyword(t, "in:"))
+        .find_map(|folder| scope_of(folder, home));
+    (terms, types, scope)
+}
+
+fn parse_partition(input: &str, home: &str) -> Parsed {
+    let (filters, terms): (Vec<&str>, Vec<&str>) = input
+        .split_whitespace()
+        .partition(|t| keyword(t, "type:").is_some() || keyword(t, "in:").is_some());
+    let mut parsed = filters
+        .into_iter()
+        .fold(Parsed::default(), |parsed, token| feed(parsed, token, home));
+    parsed.0 = terms.into_iter().map(str::to_lowercase).collect();
+    parsed
+}
+
+fn parse_split_colon(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    for token in input.split_whitespace() {
+        match token.split_once(':') {
+            Some((head, ext)) if head.eq_ignore_ascii_case("type") => {
+                let ext = ext.trim_start_matches('.');
+                if !ext.is_empty() {
+                    parsed.1.push(ext.to_lowercase());
+                }
+            }
+            Some((head, folder)) if head.eq_ignore_ascii_case("in") => {
+                parsed.2 = scope_of(folder, home).or(parsed.2);
+            }
+            _ => parsed.0.push(token.to_lowercase()),
+        }
+    }
+    parsed
+}
+
+fn parse_lower_classify(input: &str, home: &str) -> Parsed {
+    let mut parsed = Parsed::default();
+    for token in input.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(ext) = lower.strip_prefix("type:") {
+            let ext = token[token.len() - ext.len()..].trim_start_matches('.');
+            if !ext.is_empty() {
+                parsed.1.push(ext.to_lowercase());
+            }
+        } else if let Some(folder) = lower.strip_prefix("in:") {
+            parsed.2 = scope_of(&token[token.len() - folder.len()..], home).or(parsed.2);
+        } else {
+            parsed.0.push(token.to_lowercase());
+        }
+    }
+    parsed
+}
+
+const PARSES: [(&str, Parse); 10] = [
+    ("fold", parse_fold),
+    ("split_predicate", parse_split_predicate),
+    ("char_indices", parse_char_indices),
+    ("find_loop", parse_find_loop),
+    ("reverse", parse_reverse),
+    ("char_buffer", parse_char_buffer),
+    ("three_passes", parse_three_passes),
+    ("partition", parse_partition),
+    ("split_colon", parse_split_colon),
+    ("lower_classify", parse_lower_classify),
+];
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_finder_query_parse_variants() {
+    let cases = [
+        "",
+        "report",
+        "report 2026 type:pdf in:~/Documents",
+        "  TYPE:.PDF\tIn:/// in: type: Ünïcode  in:~",
+        "in:/a/ in:b type:..tar.gz x:y",
+    ];
+    for home in ["/home/user", "/"] {
+        for text in cases {
+            let current = Query::parse(text, home);
+            let current: Parsed = (current.terms, current.types, current.scope);
+            for (name, parse) in PARSES {
+                assert_eq!(parse(text, home), current, "{name} {text:?}");
+            }
+        }
+    }
+    for (scale, text) in [(1, cases[1]), (4, cases[2])] {
+        for (name, parse) in PARSES {
+            harness::bench("finder_query_parse", name, scale, || {
+                black_box(parse(black_box(text), "/home/user"));
+            });
+        }
+    }
+}
+
+/// `(path, modified, size)` to the concatenated parent, age and size of one row.
+type RowText = fn(&str, i64, u64) -> String;
+
+const HOME: &str = "/home/user";
+
+fn parent(path: &str) -> String {
+    format::parent_for_display(path, HOME)
+}
+
+fn age(modified: i64) -> String {
+    format::relative_time(modified, NOW)
+}
+
+fn row_format(path: &str, modified: i64, size: u64) -> String {
+    format!("{}{}{}", parent(path), age(modified), format::bytes(size))
+}
+
+fn row_concat(path: &str, modified: i64, size: u64) -> String {
+    [parent(path), age(modified), format::bytes(size)].concat()
+}
+
+fn row_add(path: &str, modified: i64, size: u64) -> String {
+    parent(path) + &age(modified) + &format::bytes(size)
+}
+
+fn row_presized(path: &str, modified: i64, size: u64) -> String {
+    let mut out = String::with_capacity(path.len() + 24);
+    format::parent_for_display_into(path, HOME, &mut out);
+    format::relative_time_into(modified, NOW, &mut out);
+    format::bytes_into(size, &mut out);
+    out
+}
+
+fn row_strip_prefix(path: &str, modified: i64, size: u64) -> String {
+    let dir = path.rfind('/').map_or("", |at| &path[..at]);
+    let mut out = match dir.strip_prefix(HOME) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ if dir.is_empty() => "/".to_owned(),
+        _ => dir.to_owned(),
+    };
+    format::relative_time_into(modified, NOW, &mut out);
+    format::bytes_into(size, &mut out);
+    out
+}
+
+fn row_insert_front(path: &str, modified: i64, size: u64) -> String {
+    let mut out = format::bytes(size);
+    out.insert_str(0, &age(modified));
+    out.insert_str(0, &parent(path));
+    out
+}
+
+fn row_chars(path: &str, modified: i64, size: u64) -> String {
+    parent(path)
+        .chars()
+        .chain(age(modified).chars())
+        .chain(format::bytes(size).chars())
+        .collect()
+}
+
+fn row_bytes(path: &str, modified: i64, size: u64) -> String {
+    let mut out = parent(path).into_bytes();
+    out.extend_from_slice(age(modified).as_bytes());
+    out.extend_from_slice(format::bytes(size).as_bytes());
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn row_display(path: &str, modified: i64, size: u64) -> String {
+    struct Text<'a>(&'a str, i64, u64);
+    impl std::fmt::Display for Text<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&parent(self.0))?;
+            f.write_str(&age(self.1))?;
+            f.write_str(&format::bytes(self.2))
+        }
+    }
+    Text(path, modified, size).to_string()
+}
+
+fn row_thread_buffer(path: &str, modified: i64, size: u64) -> String {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    BUFFER.with_borrow_mut(|out| {
+        out.clear();
+        format::parent_for_display_into(path, HOME, out);
+        format::relative_time_into(modified, NOW, out);
+        format::bytes_into(size, out);
+        out.clone()
+    })
+}
+
+const ROW_TEXTS: [(&str, RowText); 10] = [
+    ("format", row_format),
+    ("concat", row_concat),
+    ("add", row_add),
+    ("presized", row_presized),
+    ("strip_prefix", row_strip_prefix),
+    ("insert_front", row_insert_front),
+    ("chars", row_chars),
+    ("bytes", row_bytes),
+    ("display", row_display),
+    ("thread_buffer", row_thread_buffer),
+];
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_finder_row_text_variants() {
+    let path = "/home/user/projects/flamewm/src/search.rs";
+    for path in [
+        path,
+        "/home/user/a",
+        "/home/username/a",
+        "/a",
+        "a",
+        "/etc/x/y",
+    ] {
+        for modified in [0, NOW, NOW - 7200, NOW - 90 * 86_400, 86_400] {
+            for size in [0, 512, 1536, 1_234_567, u64::MAX] {
+                let mut current = String::new();
+                format::parent_for_display_into(path, HOME, &mut current);
+                format::relative_time_into(modified, NOW, &mut current);
+                format::bytes_into(size, &mut current);
+                for (name, row) in ROW_TEXTS {
+                    assert_eq!(row(path, modified, size), current, "{name} {path}");
+                }
+            }
+        }
+    }
+    for (name, row) in ROW_TEXTS {
+        harness::bench("finder_row_text", name, 1, || {
+            black_box(row(black_box(path), NOW - 7200, black_box(1_234_567)));
+        });
+    }
+}
