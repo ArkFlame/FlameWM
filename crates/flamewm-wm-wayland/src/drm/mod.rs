@@ -149,9 +149,10 @@ use smithay::reexports::drm::control::{
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{DeviceFd, Physical, Point, Size, Transform};
 use smithay::wayland::compositor::{
-    BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes, with_states,
+    RectangleKind, RegionAttributes, SurfaceAttributes, with_states,
 };
 
 use crate::Stage;
@@ -182,6 +183,8 @@ mod events;
 use events::*;
 mod fence_tracker;
 use fence_tracker::{Decision, FencePoll, FenceToken, FenceTracker, is_terminal};
+#[cfg(test)]
+mod bench_game_frame;
 mod commit_errno;
 mod edid;
 mod failed_scanout;
@@ -660,21 +663,22 @@ fn surface_opaque(state: &State, id: crate::model::WindowId) -> bool {
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
     };
+    // The committed buffer lives in the renderer state: `on_commit_buffer_handler` takes it out of
+    // `SurfaceAttributes`, so reading it there at paint time always found none.
     // Read before `with_states`: both lock the surface's data, so they must not nest.
-    let surface_size =
-        with_renderer_surface_state(&surface, |renderer| renderer.surface_size()).flatten();
-    let (buffer_alpha, covers) = with_states(&surface, |states| {
+    let (surface_size, buffer_alpha) = with_renderer_surface_state(&surface, |renderer| {
+        let alpha = renderer
+            .buffer()
+            .and_then(|buffer| buffer_has_alpha(buffer));
+        (renderer.surface_size(), alpha)
+    })
+    .unwrap_or((None, None));
+    let covers = with_states(&surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        let current = guard.current();
-        let buffer_alpha = match &current.buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => buffer_has_alpha(buffer),
-            _ => None,
-        };
-        let covers = match (current.opaque_region.as_ref(), surface_size) {
+        match (guard.current().opaque_region.as_ref(), surface_size) {
             (Some(region), Some(size)) => region_covers(region, size.w, size.h),
             _ => false,
-        };
-        (buffer_alpha, covers)
+        }
     });
     state.model.get(id).is_some_and(|window| {
         opaque_candidate(buffer_alpha, covers, window.material.0, window.material.1)
@@ -1100,15 +1104,13 @@ fn scanout_key(
 ) -> Option<failed_scanout::ScanoutKey> {
     let top = top?;
     let surface = state.window_wl_surface(top.id)?;
-    let buffer = with_states(&surface, |states| {
-        let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        match &guard.current().buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => Some(u64::from(
-                smithay::reexports::wayland_server::Resource::id(buffer).protocol_id(),
-            )),
-            _ => None,
-        }
-    })?;
+    let buffer = with_renderer_surface_state(&surface, |renderer| {
+        let buffer: &WlBuffer = renderer.buffer()?;
+        Some(u64::from(
+            smithay::reexports::wayland_server::Resource::id(buffer).protocol_id(),
+        ))
+    })
+    .flatten()?;
     Some(failed_scanout::ScanoutKey {
         surface: u64::from(
             smithay::reexports::wayland_server::Resource::id(&surface).protocol_id(),
@@ -1147,7 +1149,7 @@ fn scanout_candidate(
     cursor_path: crate::cursor::CursorPath,
 ) -> (ScanoutEligibility, Option<failed_scanout::ScanoutKey>) {
     let top = crate::scene::fullscreen_top_on(state, output);
-    let output_rect = state.output_rect_on(&output.name());
+    let output_rect = state.output_rect_of_handle(output);
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
     // inside `unoccluded` (the scene walk), so they are reported false here to avoid double counting.
     let overlay_opt_in = crate::scanout_overlay_veto::overlay_scanout_opt_in();
@@ -3205,9 +3207,11 @@ impl Drm {
         for out in &mut self.surfaces {
             // A failed write stays failed until a rescan or resume resets the state: clearing it
             // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
-            let gain = state.output_brightness.gamma_gain(&out.output.name());
+            // One owned name per output per paint (`Output::name` clones a String).
+            let name = out.output.name();
+            let gain = state.output_brightness.gamma_gain(&name);
             // A held output has no warmth veil: its client's ramp is the tint, and it is in the table.
-            let held = state.gamma.holds_output(&out.output.name());
+            let held = state.gamma.holds_output(&name);
             out.blue_light_lut = held
                 || outputs::sync_blue_light(
                     &self.device,
@@ -3236,7 +3240,7 @@ impl Drm {
             // ramp replaces the built-in curve, so it never carries the brightness gain either.
             state
                 .output_brightness
-                .record_lut(&out.output.name(), out.blue_light_lut && !held);
+                .record_lut(&name, out.blue_light_lut && !held);
         }
         if veil_changed {
             // Invalidate cached scenes when an output changes between LUT and veil.
@@ -3810,7 +3814,14 @@ impl Drm {
             let run = scene.runs.iter().copied().find(|run| run.id == id)?;
             let range = render::absolute_run(run, scene.cursor_len);
             let mut replacement = Vec::with_capacity(range.len());
-            if !render::rebuild_window_client_run(state, &mut self.renderer, id, &mut replacement) {
+            if !render::rebuild_window_client_run(
+                state,
+                &mut self.renderer,
+                id,
+                &mut replacement,
+                // Same rule as the full walk, so both emit the same wrappers.
+                range.start == 0,
+            ) {
                 return None;
             }
             (replacement.len() == range.len()).then_some((range, replacement))

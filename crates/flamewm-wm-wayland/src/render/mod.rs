@@ -1146,8 +1146,8 @@ struct ClientRunProjection {
 }
 
 /// Append a managed window's client elements and return the corner radii for its backdrop.
-/// The full walk and the game fast path share this implementation. The fast path passes
-/// `nothing_above: false`, which keeps the translucent wrapper.
+/// The full walk and the game fast path share this implementation; both pass `nothing_above` for a run
+/// that opens the element list, so the fullscreen root keeps the same (un)wrapped form in both.
 fn managed_client_run_into(
     state: &State,
     id: crate::model::WindowId,
@@ -1220,18 +1220,17 @@ pub(crate) fn rebuild_window_client_run(
     renderer: &mut GlowRenderer,
     id: crate::model::WindowId,
     out: &mut Vec<Elem>,
+    nothing_above: bool,
 ) -> bool {
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
     };
     let mut decorations = state.decorations.borrow_mut();
-    // The fast path does not know the run's absolute position in the cached list, so it keeps the
-    // wrapper (`false`). Pixels are identical either way; only the scanout eligibility differs.
     let scale = state.output_scale();
     let projection = ClientRunProjection {
         scale,
         visible: client_backdrop_rect(state.output_rect(), scale),
-        nothing_above: false,
+        nothing_above,
     };
     managed_client_run_into(
         state,
