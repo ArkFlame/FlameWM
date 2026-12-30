@@ -105,13 +105,19 @@ impl ShellLoop {
             matches!(state.kind, flamewm_shell::ContextMenuKind::Task(_))
                 && state.revision != self.shell.snapshot().panels.revision
         });
-        // An open Start menu holds keyboard focus; left open across a switch it keeps the
-        // destination window from receiving keys.
-        if workspace_change_dismisses(
-            changed.workspaces,
-            self.context_menu.is_some(),
-            self.surfaces.is_start_group_open(),
-        ) || task_menu_inert
+        // Start, the launcher, the clipboard and the status popups hold keyboard focus; left open
+        // across a switch they keep the destination window from receiving keys.
+        let workspaces = self.shell.snapshot().workspaces.as_ref();
+        let active = workspaces.map(|workspaces| workspaces.active_index);
+        // `changed.workspaces` also covers window counts; only a new active desktop dismisses.
+        let switched = std::mem::replace(&mut self.popup_workspace, active) != active;
+        let popup_open = self.context_menu.is_some()
+            || self.surfaces.is_start_group_open()
+            || self.surfaces.is_launcher_open()
+            || self.surfaces.is_clipboard_open()
+            || self.surfaces.is_media_open()
+            || self.surfaces.is_usage_open();
+        if workspace_change_dismisses(changed.workspaces && switched, popup_open) || task_menu_inert
         {
             if let Err(error) = self.close_transients(runtime) {
                 flamewm_api::diag_eprintln!(
@@ -884,8 +890,8 @@ impl ShellLoop {
 }
 
 /// Whether a workspace change must close the open popups.
-fn workspace_change_dismisses(changed: bool, context_menu: bool, start_open: bool) -> bool {
-    changed && (context_menu || start_open)
+fn workspace_change_dismisses(switched: bool, popup_open: bool) -> bool {
+    switched && popup_open
 }
 
 #[cfg(test)]
@@ -941,10 +947,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_change_closes_an_open_start_or_context_menu() {
-        assert!(super::workspace_change_dismisses(true, false, true));
-        assert!(super::workspace_change_dismisses(true, true, false));
-        assert!(!super::workspace_change_dismisses(true, false, false));
-        assert!(!super::workspace_change_dismisses(false, true, true));
+    fn workspace_switch_closes_an_open_popup() {
+        assert!(super::workspace_change_dismisses(true, true));
+        assert!(!super::workspace_change_dismisses(true, false));
+        assert!(!super::workspace_change_dismisses(false, true));
     }
 }

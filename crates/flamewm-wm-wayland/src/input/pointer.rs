@@ -1996,6 +1996,8 @@ impl State {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        // Super+scroll is a chord: the Super release after it must not open Start.
+        self.super_tap = false;
         // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
         let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
         let frame = STEP_RESIDUAL.with(|residual| {

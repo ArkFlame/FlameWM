@@ -27,6 +27,8 @@ const GE_GENERIC_EVENT: u8 = 35;
 const LOOKUP_LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 const XI_RAW_KEY_PRESS: u16 = 13;
 const XI_RAW_KEY_RELEASE: u16 = 14;
+/// Raw button and wheel presses. They turn a held Super into a chord (Super+scroll, Super+click).
+const XI_RAW_BUTTON_PRESS: u16 = 15;
 /// Raw pointer motion; delivered to the root whatever window covers the pointer.
 pub(crate) const XI_RAW_MOTION: u16 = 17;
 const XI_ALL_MASTER_DEVICES: u16 = 1;
@@ -46,6 +48,14 @@ pub(crate) fn is_raw_motion(bytes: &[u8], opcode: u8) -> bool {
         && bytes[0] & 0x7f == GE_GENERIC_EVENT
         && bytes[1] == opcode
         && u16::from_ne_bytes([bytes[8], bytes[9]]) == XI_RAW_MOTION
+}
+
+/// True for an `XInput2` `XIRawButtonPress` `GenericEvent` from the `XInput` `opcode`.
+pub(crate) fn is_raw_button_press(bytes: &[u8], opcode: u8) -> bool {
+    bytes.len() >= 10
+        && bytes[0] & 0x7f == GE_GENERIC_EVENT
+        && bytes[1] == opcode
+        && u16::from_ne_bytes([bytes[8], bytes[9]]) == XI_RAW_BUTTON_PRESS
 }
 
 /// Horizontal delta and server time of an `XIRawMotion` record. `None` for other records, and for
@@ -499,7 +509,9 @@ impl<C: Connection> Wm<'_, C> {
     /// motion when `motion` (hot corners or shake-to-locate need it). `XISelectEvents` replaces the mask per client, so every caller sends
     /// the full set.
     pub(super) fn send_root_xi_select(&self, opcode: u8, motion: bool) -> Result<(), ReplyError> {
-        let mut mask = (1u32 << XI_RAW_KEY_PRESS) | (1u32 << XI_RAW_KEY_RELEASE);
+        let mut mask = (1u32 << XI_RAW_KEY_PRESS)
+            | (1u32 << XI_RAW_KEY_RELEASE)
+            | (1u32 << XI_RAW_BUTTON_PRESS);
         if motion {
             mask |= 1u32 << XI_RAW_MOTION;
         }
@@ -526,6 +538,13 @@ impl<C: Connection> Wm<'_, C> {
         };
         if crate::pointer_input::is_hierarchy_event(bytes, opcode) {
             crate::pointer_input::note_devices_changed();
+            return Ok(());
+        }
+        if is_raw_button_press(bytes, opcode) {
+            // No passive grab covers Super+scroll or Super+click in a client, so without this the
+            // Super release after them would open Start.
+            let outcome = self.super_tap.press_other();
+            self.apply_super_tap(outcome);
             return Ok(());
         }
         if is_raw_motion(bytes, opcode) {
@@ -796,6 +815,18 @@ mod tests {
             "XI_KeyPress is not raw"
         );
         assert_eq!(parse_raw_key(&press[..10], 131), None, "short record");
+    }
+
+    #[test]
+    fn raw_button_press_is_recognised_for_the_super_tap() {
+        let press = record(XI_RAW_BUTTON_PRESS, 4, 1, 131);
+        assert!(is_raw_button_press(&press, 131));
+        assert!(!is_raw_button_press(&press, 132), "other extension opcode");
+        assert!(!is_raw_button_press(
+            &record(XI_RAW_KEY_PRESS, 4, 1, 131),
+            131
+        ));
+        assert!(!is_raw_button_press(&press[..8], 131), "short record");
     }
 
     #[test]
