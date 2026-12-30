@@ -433,9 +433,9 @@ fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 /// Cross-device fallback: copy to a hidden partial beside the target, fsync, publish with
 /// no-replace, then remove the source. The source survives any failure before its removal.
 fn copy_then_commit(source: &Path, folder: &Path, target: &Path) -> Result<(), RenameFailure> {
-    static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    static PARTIAL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     // A fixed-length hidden name: a 255-byte download name plus a suffix would exceed NAME_MAX.
-    let sequence = PARTIAL_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let sequence = PARTIAL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let partial = folder.join(format!(
         ".flamewm-{}-{sequence}.partial",
         std::process::id()

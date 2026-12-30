@@ -100,6 +100,7 @@ ui/
 @exec scripts/build-cpak
 @exec scripts/build-dist
 @exec scripts/bench-memory
+@exec scripts/bench-areas
 @exec tools/bench_mem.sh
 @exec tools/bench_flamewm_session_memory.py
 @exec tools/test_bench_flamewm_session_memory.py
