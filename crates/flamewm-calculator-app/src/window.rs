@@ -3,7 +3,7 @@
 //! waits for the bus.
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use flamewm_ui_core::glass;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     UiActionEvent, UiActionPhase, UiColor, UiControllerEvent, UiDocumentAccess, UiKeyEvent,
-    UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity, decode_document,
+    UiKeyPhase, UiWindowConfig, UiWindowRole, X11WindowIdentity, decode_document, drain_wake_pipe,
     project_appearance_tokens, run_with_controller_events_role_and_two_readable_fds,
 };
 
@@ -204,22 +204,6 @@ impl App {
     }
 }
 
-/// Reads the wake socket until it is empty. Its bytes only say that the settings worker answered;
-/// end of file means the worker has finished, so the socket is retired.
-fn drain_wake(reader: &mut UnixStream) -> UiWakeDrain {
-    let mut buffer = [0_u8; 16];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return UiWakeDrain::Retire,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return UiWakeDrain::Keep;
-            }
-            Err(_) => return UiWakeDrain::Retire,
-        }
-    }
-}
-
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), String> {
     let mut document = decode_document(UI)?.with_keyboard_focus();
@@ -265,7 +249,7 @@ pub fn run() -> Result<(), String> {
         },
         UiWindowRole::Normal,
         fd,
-        move || drain_wake(&mut reader),
+        move || drain_wake_pipe(&mut reader),
         None,
         move |event, doc| event_window.borrow_mut().event(event, doc),
         move |doc| wake_window.borrow_mut().wake(doc),

@@ -115,17 +115,11 @@ fn signature(s: &str) -> Result<Signature<'static>, String> {
 
 /// `file://` URI for an absolute path, percent-encoding everything outside the unreserved set and `/`.
 pub fn file_uri(path: &Path) -> String {
-    use std::fmt::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri
+    format!(
+        "file://{}",
+        flamewm_api::uri::percent_encode_path(path.as_os_str().as_bytes())
+    )
 }
 
 /// `$HOME/Pictures/Screenshots`, the portal's conventional screenshot folder.

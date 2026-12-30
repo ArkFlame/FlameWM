@@ -11,7 +11,7 @@ use app::Application;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -24,7 +24,7 @@ use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
 use flamewm_ui_x11::{
     UiControllerEvent, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity,
-    decode_document, run_with_controller_events_role_and_two_readable_fds,
+    decode_document, drain_wake_pipe, run_with_controller_events_role_and_two_readable_fds,
 };
 
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-task-manager.rwr"));
@@ -1093,25 +1093,10 @@ pub fn run() -> Result<(), String> {
         },
         UiWindowRole::Normal,
         fd,
-        move || {
-            let mut buffer = [0_u8; 128];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => return UiWakeDrain::Retire,
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        // No dedupe state is cleared here: the pending
-                        // sleeper releases its slot itself, just before
-                        // writing its byte (see `schedule_retry_wake`),
-                        // so a stale non-sleeper byte in this batch
-                        // cannot clear the dedupe early and let this
-                        // drain spawn a duplicate sleeper.
-                        return UiWakeDrain::Keep;
-                    }
-                    Err(_) => return UiWakeDrain::Retire,
-                }
-            }
-        },
+        // Draining clears no retry dedupe state: the pending sleeper releases its slot itself,
+        // just before writing its byte (see `schedule_retry_wake`), so a stale byte cannot
+        // clear the dedupe early and spawn a duplicate sleeper.
+        move || drain_wake_pipe(&mut reader),
         settings,
         move |event, doc| {
             let mut app = event_window.borrow_mut();

@@ -17,7 +17,7 @@ mod voice_setup;
 mod voice_setup_ui;
 
 use host::{
-    Bus, Msg, Unsaved, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir,
+    Bus, Msg, Unsaved, api_key_setting, fallback_models, flag, nonblocking_pair, state_dir,
     turn_job, window_backdrop,
 };
 use voice_setup::{apply_defaults, default_voice_dir, ready_model};
@@ -49,8 +49,8 @@ use flamewm_control_dbus::initial_settings;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     RawPress, RawPressWatch, UiActionEvent, UiActionPhase, UiColor, UiControllerEvent,
-    UiDocumentAccess, UiKeyEvent, UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole,
-    X11WindowIdentity, decode_document, run_with_controller_events_role_two_readable_and_presses,
+    UiDocumentAccess, UiKeyEvent, UiKeyPhase, UiWindowConfig, UiWindowRole, X11WindowIdentity,
+    decode_document, drain_wake_pipe, run_with_controller_events_role_two_readable_and_presses,
 };
 
 use model::{History, KeyCmd, MenuRow, SLOTS};
@@ -1241,7 +1241,7 @@ fn show(
         config,
         role,
         fd,
-        move || drain(&mut wake_reader),
+        move || drain_wake_pipe(&mut wake_reader),
         None,
         press_watch,
         move |press: &RawPress, _doc: &mut flamewm_ui_x11::UiDocumentView<'_>| match popover_rects {

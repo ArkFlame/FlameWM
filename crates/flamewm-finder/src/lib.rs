@@ -24,7 +24,7 @@ mod watch;
 
 use std::cell::{Cell, RefCell};
 use std::env;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     RawPressWatch, UiActionEvent, UiActionPhase, UiColor, UiControllerEvent, UiDocumentAccess,
     UiKeyEvent, UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, WindowGeometrySlot,
-    X11WindowIdentity, decode_document,
+    X11WindowIdentity, decode_document, drain_wake_pipe,
     run_with_controller_events_role_with_presses_and_reactor_geometry,
 };
 
@@ -316,21 +316,6 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
         ),
         opacity_percent,
         blur_percent,
-    }
-}
-
-/// Drains a wake pipe. The pipe carries only "something changed" bytes, so the data is discarded.
-fn drain(reader: &mut UnixStream) -> UiWakeDrain {
-    let mut buffer = [0_u8; 64];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return UiWakeDrain::Retire,
-            Ok(_) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return UiWakeDrain::Keep;
-            }
-            Err(_) => return UiWakeDrain::Retire,
-        }
     }
 }
 
@@ -647,7 +632,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     placeholder_deadline.set(placeholder_due_at.get());
     let _index_registration = reactor
         .register_raw_fd_with_action(index_reader.as_raw_fd(), Interest::READ, move |_, _| {
-            match drain(&mut index_reader) {
+            match drain_wake_pipe(&mut index_reader) {
                 UiWakeDrain::Keep => FdAction::Continue,
                 UiWakeDrain::Retire => FdAction::Remove,
             }
@@ -655,7 +640,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         .map_err(|error| error.to_string())?;
     let _preview_registration = reactor
         .register_raw_fd_with_action(preview_reader.as_raw_fd(), Interest::READ, move |_, _| {
-            match drain(&mut preview_reader) {
+            match drain_wake_pipe(&mut preview_reader) {
                 UiWakeDrain::Keep => FdAction::Continue,
                 UiWakeDrain::Retire => FdAction::Remove,
             }
@@ -663,7 +648,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         .map_err(|error| error.to_string())?;
     let _rank_registration = reactor
         .register_raw_fd_with_action(rank_reader.as_raw_fd(), Interest::READ, move |_, _| {
-            match drain(&mut rank_reader) {
+            match drain_wake_pipe(&mut rank_reader) {
                 UiWakeDrain::Keep => FdAction::Continue,
                 UiWakeDrain::Retire => FdAction::Remove,
             }

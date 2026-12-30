@@ -191,7 +191,7 @@ impl Palette {
     fn from_hex_list(list: &str) -> Option<Self> {
         let values: Vec<u32> = list
             .split_whitespace()
-            .map(|token| u32::from_str_radix(token, 16).ok())
+            .map(flamewm_api::color::parse_hex_u32)
             .collect::<Option<_>>()?;
         if values.len() != 20 {
             return None;

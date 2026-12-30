@@ -5,7 +5,7 @@
 //! same pattern as `.vendor/smithay-master/src/desktop/wayland/popup/mod.rs`.
 
 use super::*;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bounded backoff for a transient chat failure. A turn waits at most the sum of these delays,
@@ -227,21 +227,6 @@ fn cancellable_sleep(delay: Duration, cancel: &CancelToken) {
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(delay);
-}
-
-/// Drains the wake pipe. It carries only "something changed" bytes, so the data is discarded.
-pub(crate) fn drain(reader: &mut UnixStream) -> UiWakeDrain {
-    let mut buffer = [0_u8; 64];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return UiWakeDrain::Retire,
-            Ok(_) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return UiWakeDrain::Keep;
-            }
-            Err(_) => return UiWakeDrain::Retire,
-        }
-    }
 }
 
 pub(crate) fn nonblocking_pair() -> Result<(UnixStream, UnixStream), String> {
