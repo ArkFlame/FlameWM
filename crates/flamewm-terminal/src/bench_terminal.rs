@@ -1,20 +1,22 @@
 //! Benchmarks of the terminal hot paths: output parsing, repaint, keystroke encoding, width lookup, search, link
 //! detection and command suggestion. Variants live here; `current` calls production code.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::hint::black_box;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use flamewm_ui_x11::{UiKeyEvent, UiKeyPhase};
 
 use crate::keys::{self, Mods};
-use crate::links::links_in;
+use crate::links::{Link, links_in};
 use crate::parser::{Parser, Perform};
-use crate::screen::{Screen, char_width};
-use crate::search::{Search, find_in, line_chars};
+use crate::screen::{Line, Screen, char_width};
+use crate::search::{Match, Search, find_in, line_chars};
 use crate::suggest::Trie;
 use crate::themes::builtin_themes;
-use crate::view::{GridOptions, RunCache, grid_runs};
+use crate::view::{GridOptions, Run, RunCache, grid_runs};
 
 mod harness {
     include!(concat!(
@@ -106,6 +108,7 @@ fn feed_variants(area: &str, line: &str) {
             }
         });
         let mut no_history = Screen::new(200, 50, 0);
+        more_feeds(area, scale, &data);
         bench(area, "no_scrollback", scale, || {
             no_history.begin_batch();
             parser.advance(black_box(&data), &mut no_history);
@@ -181,6 +184,7 @@ fn bench_repaint() {
                 black_box(grid_runs(&screen, &palette, &options));
             });
         }
+        more_paints(cols, rows);
         let (_, mut screen) = filled(cols, rows);
         let mut cache = RunCache::default();
         bench("term_idle_repaint", "current", cells, || {
@@ -241,6 +245,7 @@ fn bench_char_width() {
         for scale in [1, 1000] {
             let text: Vec<char> = sample.repeat(scale).chars().collect();
             let area = format!("term_char_width_{name}");
+            more_widths(&area, &text, &table);
             bench(&area, "current", text.len(), || {
                 black_box(text.iter().map(|&c| char_width(c)).sum::<usize>());
             });
@@ -315,6 +320,7 @@ fn bench_search() {
         bench("term_search", "predecoded_chars", history, || {
             black_box(find_in(&lines, "crates", false).len());
         });
+        more_search(history, &screen, &lines);
         let strings: Vec<String> = lines.iter().map(|l| l.iter().collect()).collect();
         bench("term_search", "predecoded_strings", history, || {
             let hits: usize = strings
@@ -355,6 +361,7 @@ fn bench_links() {
             bench(&area, "plus_lowercase_copy", cols, || {
                 black_box(links_lowercase_copy(black_box(&row)));
             });
+            more_links(&area, &row);
             bench(&area, "scheme_colon_prefilter", cols, || {
                 if row.windows(3).any(|w| w == [':', '/', '/']) {
                     black_box(links_in(black_box(&row)));
@@ -380,10 +387,11 @@ fn bench_suggest() {
         let mut sorted = BTreeMap::new();
         for (seq, (text, uses)) in commands.iter().enumerate() {
             trie.add(text, *uses, seq as u64);
-            sorted.insert(text.clone(), *uses);
+            sorted.insert(text.clone(), (*uses, seq));
         }
         for (name, prefix) in [("short", "g"), ("long", "git commit -m change-9")] {
             let area = format!("term_suggest_{name}");
+            more_suggest(&area, &commands, &trie, prefix);
             bench(&area, "current_trie", count, || {
                 black_box(trie.best_extension(black_box(prefix)));
             });
@@ -400,9 +408,719 @@ fn bench_suggest() {
                     sorted
                         .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
                         .take_while(|(t, _)| t.starts_with(prefix))
-                        .max_by_key(|(_, uses)| **uses),
+                        .max_by_key(|(_, rank)| **rank),
                 );
             });
         }
     }
+}
+
+/// Every stored line and the cursor: what two feeding strategies must agree on.
+fn snapshot(screen: &Screen) -> (Vec<Option<Line>>, (usize, usize)) {
+    let lines = (0..screen.total_lines())
+        .map(|i| screen.line_abs(i).map(Cow::into_owned))
+        .collect();
+    (lines, screen.cursor())
+}
+
+enum Op {
+    Print(char),
+    Ascii(Vec<u8>),
+    Execute(u8),
+    Csi(Option<u8>, Vec<Vec<u16>>, Vec<u8>, u8),
+    Esc(Vec<u8>, u8),
+    Osc(Vec<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct Record(Vec<Op>);
+
+impl Perform for Record {
+    fn print(&mut self, c: char) {
+        self.0.push(Op::Print(c));
+    }
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        self.0.push(Op::Ascii(bytes.to_vec()));
+    }
+    fn execute(&mut self, byte: u8) {
+        self.0.push(Op::Execute(byte));
+    }
+    fn csi(&mut self, prefix: Option<u8>, params: &[Vec<u16>], inter: &[u8], action: u8) {
+        self.0
+            .push(Op::Csi(prefix, params.to_vec(), inter.to_vec(), action));
+    }
+    fn esc(&mut self, inter: &[u8], final_byte: u8) {
+        self.0.push(Op::Esc(inter.to_vec(), final_byte));
+    }
+    fn osc(&mut self, segments: &[Vec<u8>]) {
+        self.0.push(Op::Osc(segments.to_vec()));
+    }
+}
+
+/// Forwards every call through a trait object.
+struct Dynamic<'a>(&'a mut dyn Perform);
+
+impl Perform for Dynamic<'_> {
+    fn print(&mut self, c: char) {
+        self.0.print(c);
+    }
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        self.0.print_ascii(bytes);
+    }
+    fn execute(&mut self, byte: u8) {
+        self.0.execute(byte);
+    }
+    fn csi(&mut self, prefix: Option<u8>, params: &[Vec<u16>], inter: &[u8], action: u8) {
+        self.0.csi(prefix, params, inter, action);
+    }
+    fn esc(&mut self, inter: &[u8], final_byte: u8) {
+        self.0.esc(inter, final_byte);
+    }
+    fn osc(&mut self, segments: &[Vec<u8>]) {
+        self.0.osc(segments);
+    }
+}
+
+type Feed = fn(&mut Parser, &mut Screen, &[u8]);
+
+fn more_feeds(area: &str, scale: usize, data: &[u8]) {
+    let feeds: [(&str, Feed); 5] = [
+        ("line_at_a_time", |parser, screen, data| {
+            for part in data.split_inclusive(|&b| b == b'\n') {
+                parser.advance(part, screen);
+            }
+        }),
+        ("split_on_escape", |parser, screen, data| {
+            for part in data.split_inclusive(|&b| b == 0x1b) {
+                parser.advance(part, screen);
+            }
+        }),
+        ("copied_buffer", |parser, screen, data| {
+            parser.advance(&black_box(data.to_vec()), screen);
+        }),
+        ("dyn_dispatch", |parser, screen, data| {
+            parser.advance(data, &mut Dynamic(screen));
+        }),
+        ("record_then_replay", |parser, screen, data| {
+            let mut record = Record::default();
+            parser.advance(data, &mut record);
+            for op in &record.0 {
+                match op {
+                    Op::Print(c) => screen.print(*c),
+                    Op::Ascii(bytes) => screen.print_ascii(bytes),
+                    Op::Execute(byte) => screen.execute(*byte),
+                    Op::Csi(prefix, params, inter, action) => {
+                        screen.csi(*prefix, params, inter, *action);
+                    }
+                    Op::Esc(inter, final_byte) => screen.esc(inter, *final_byte),
+                    Op::Osc(segments) => screen.osc(segments),
+                }
+            }
+        }),
+    ];
+    let mut reference = Screen::new(200, 50, 1000);
+    Parser::new().advance(data, &mut reference);
+    let expected = snapshot(&reference);
+    for (name, feed) in feeds {
+        let mut checked = Screen::new(200, 50, 1000);
+        feed(&mut Parser::new(), &mut checked, data);
+        assert!(snapshot(&checked) == expected, "{name}");
+        let mut parser = Parser::new();
+        let mut screen = Screen::new(200, 50, 1000);
+        bench(area, name, scale, || {
+            screen.begin_batch();
+            feed(&mut parser, &mut screen, black_box(data));
+        });
+    }
+}
+
+/// Checks a repaint strategy against `grid_runs` for a few frames, then times it.
+fn paint<T>(
+    name: &str,
+    (cols, rows): (usize, usize),
+    mut frame: impl FnMut(&mut Screen) -> T,
+    runs_of: impl Fn(&T) -> Vec<Vec<Run>>,
+) {
+    let palette = builtin_themes()[0].palette.clone();
+    let options = options();
+    for (area, input) in [
+        ("term_echo_repaint", ["x\x08", "y\x08"]),
+        (
+            "term_scroll_repaint",
+            ["one more line\r\n", "and another\r\n"],
+        ),
+    ] {
+        let (mut parser, mut screen) = filled(cols, rows);
+        for turn in 0..4 {
+            parser.advance(input[turn & 1].as_bytes(), &mut screen);
+            let out = frame(&mut screen);
+            assert_eq!(
+                runs_of(&out),
+                grid_runs(&screen, &palette, &options),
+                "{name}"
+            );
+        }
+        let mut turn = 0;
+        bench(area, name, cols * rows, || {
+            turn ^= 1;
+            parser.advance(input[turn].as_bytes(), &mut screen);
+            black_box(frame(&mut screen));
+        });
+    }
+}
+
+fn to_vecs(rows: &[Arc<[Run]>]) -> Vec<Vec<Run>> {
+    rows.iter().map(|row| row.to_vec()).collect()
+}
+
+fn more_paints(cols: usize, rows: usize) {
+    let size = (cols, rows);
+    let palette = builtin_themes()[0].palette.clone();
+    let options = options();
+    paint(
+        "arc_rows_from_grid_runs",
+        size,
+        |screen| {
+            grid_runs(screen, &palette, &options)
+                .into_iter()
+                .map(Arc::from)
+                .collect::<Vec<Arc<[Run]>>>()
+        },
+        |out| to_vecs(out),
+    );
+    let mut kept: Vec<Arc<[Run]>> = Vec::new();
+    paint(
+        "diff_keep_previous_arcs",
+        size,
+        |screen| {
+            let fresh = grid_runs(screen, &palette, &options);
+            kept = fresh
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| match kept.get(i) {
+                    Some(old) if old[..] == row[..] => Arc::clone(old),
+                    _ => Arc::from(row),
+                })
+                .collect();
+            kept.clone()
+        },
+        |out| to_vecs(out),
+    );
+    paint(
+        "flat_runs_with_ends",
+        size,
+        |screen| {
+            let mut flat = Vec::new();
+            let mut ends = Vec::new();
+            for mut row in grid_runs(screen, &palette, &options) {
+                flat.append(&mut row);
+                ends.push(flat.len());
+            }
+            (flat, ends)
+        },
+        |(flat, ends)| {
+            let mut start = 0;
+            ends.iter()
+                .map(|&end| {
+                    let row = flat[start..end].to_vec();
+                    start = end;
+                    row
+                })
+                .collect()
+        },
+    );
+    let mut cache = RunCache::default();
+    paint(
+        "cache_then_owned_copy",
+        size,
+        |screen| to_vecs(cache.update(screen, &palette, &options)),
+        Clone::clone,
+    );
+    let mut cache = RunCache::default();
+    let mut previous: Vec<Arc<[Run]>> = Vec::new();
+    paint(
+        "cache_with_changed_row_list",
+        size,
+        |screen| {
+            let now = cache.update(screen, &palette, &options).to_vec();
+            let changed: Vec<usize> = (0..now.len())
+                .filter(|&i| previous.get(i).is_none_or(|old| !Arc::ptr_eq(old, &now[i])))
+                .collect();
+            previous.clone_from(&now);
+            (now, changed)
+        },
+        |(now, _)| to_vecs(now),
+    );
+    let underline = GridOptions {
+        cursor_shape: crate::screen::CursorShape::Underline,
+        ..options.clone()
+    };
+    let mut cache = RunCache::default();
+    paint(
+        "cache_cursor_shape_flip",
+        size,
+        |screen| {
+            cache.update(screen, &palette, &underline);
+            cache.update(screen, &palette, &options).to_vec()
+        },
+        |out| to_vecs(out),
+    );
+    let mut other = palette.clone();
+    other.foreground ^= 1;
+    let mut cache = RunCache::default();
+    paint(
+        "cache_theme_flip",
+        size,
+        |screen| {
+            cache.update(screen, &other, &options);
+            cache.update(screen, &palette, &options).to_vec()
+        },
+        |out| to_vecs(out),
+    );
+    let mut cache = RunCache::default();
+    paint(
+        "cache_and_full_rebuild_compare",
+        size,
+        |screen| {
+            let full = grid_runs(screen, &palette, &options);
+            let cached = cache.update(screen, &palette, &options);
+            black_box(cached.iter().zip(&full).all(|(a, b)| a[..] == b[..]));
+            full
+        },
+        Clone::clone,
+    );
+}
+
+fn kmp(hay: &[char], needle: &[char], fail: &[usize], mut hit: impl FnMut(usize)) {
+    let mut matched = 0;
+    for (i, &c) in hay.iter().enumerate() {
+        while matched > 0 && needle[matched] != c {
+            matched = fail[matched - 1];
+        }
+        if needle[matched] == c {
+            matched += 1;
+        }
+        if matched == needle.len() {
+            hit(i + 1 - matched);
+            matched = 0;
+        }
+    }
+}
+
+fn hit(line: usize, col: usize) -> Match {
+    Match { line, col, len: 6 }
+}
+
+fn check_search(
+    name: &str,
+    history: usize,
+    expected: &[Match],
+    mut run: impl FnMut() -> Vec<Match>,
+) {
+    assert!(run() == expected, "{name}");
+    bench("term_search", name, history, || {
+        black_box(run());
+    });
+}
+
+fn more_search(history: usize, screen: &Screen, lines: &[Vec<char>]) {
+    const NEEDLE: &str = "crates";
+    let needle: Vec<char> = NEEDLE.chars().collect();
+    let expected = find_in(lines, NEEDLE, false);
+    let fold = |line: &[char]| -> Vec<char> { line.iter().map(char::to_ascii_lowercase).collect() };
+    check_search("char_windows", history, &expected, || {
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let folded = fold(line);
+            let mut col = 0;
+            while col + needle.len() <= folded.len() {
+                if folded[col..col + needle.len()] == needle[..] {
+                    out.push(hit(i, col));
+                    col += needle.len();
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        out
+    });
+    check_search("string_match_indices", history, &expected, || {
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let text: String = line.iter().map(char::to_ascii_lowercase).collect();
+            out.extend(text.match_indices(NEEDLE).map(|(col, _)| hit(i, col)));
+        }
+        out
+    });
+    let bytes: Vec<Vec<u8>> = lines
+        .iter()
+        .map(|l| l.iter().map(|&c| c as u8).collect())
+        .collect();
+    check_search("byte_horspool", history, &expected, || {
+        let pattern = NEEDLE.as_bytes();
+        let n = pattern.len();
+        let mut skip = [n; 256];
+        for (i, &b) in pattern[..n - 1].iter().enumerate() {
+            skip[usize::from(b)] = n - 1 - i;
+        }
+        let mut out = Vec::new();
+        for (i, line) in bytes.iter().enumerate() {
+            let mut col = 0;
+            while col + n <= line.len() {
+                if line[col..col + n].eq_ignore_ascii_case(pattern) {
+                    out.push(hit(i, col));
+                    col += n;
+                } else {
+                    col += skip[usize::from(line[col + n - 1].to_ascii_lowercase())];
+                }
+            }
+        }
+        out
+    });
+    check_search("kmp", history, &expected, || {
+        let mut fail = vec![0; needle.len()];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = fail[k - 1];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            kmp(&fold(line), &needle, &fail, |col| out.push(hit(i, col)));
+        }
+        out
+    });
+    check_search("joined_haystack", history, &expected, || {
+        let mut all = String::new();
+        let mut starts = Vec::with_capacity(lines.len());
+        for line in lines {
+            starts.push(all.len());
+            all.extend(line.iter().map(char::to_ascii_lowercase));
+            all.push('\n');
+        }
+        all.match_indices(NEEDLE)
+            .map(|(at, _)| {
+                let line = starts.partition_point(|&start| start <= at) - 1;
+                hit(line, at - starts[line])
+            })
+            .collect()
+    });
+    check_search("shift_and", history, &expected, || {
+        let mut masks = [0_u64; 128];
+        for (i, &c) in needle.iter().enumerate() {
+            masks[c as usize] |= 1 << i;
+        }
+        let done = 1_u64 << (needle.len() - 1);
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let mut state = 0_u64;
+            for (col, c) in line.iter().enumerate() {
+                let c = c.to_ascii_lowercase() as usize;
+                state = ((state << 1) | 1) & masks.get(c).copied().unwrap_or(0);
+                if state & done != 0 {
+                    out.push(hit(i, col + 1 - needle.len()));
+                    state = 0;
+                }
+            }
+        }
+        out
+    });
+    check_search("decode_into_reused_line", history, &expected, || {
+        let mut out = Vec::new();
+        let mut line = Line::new();
+        let mut folded = String::new();
+        for i in 0..screen.total_lines() {
+            if screen.line_abs_into(i, &mut line) {
+                folded.clear();
+                folded.extend(line.iter().map(|cell| cell.ch.to_ascii_lowercase()));
+                out.extend(folded.match_indices(NEEDLE).map(|(col, _)| hit(i, col)));
+            }
+        }
+        out
+    });
+}
+
+fn check_width(area: &str, name: &str, text: &[char], mut run: impl FnMut() -> usize) {
+    let expected: usize = text.iter().map(|&c| char_width(c)).sum();
+    assert_eq!(run(), expected, "{name}");
+    bench(area, name, text.len(), || {
+        black_box(run());
+    });
+}
+
+fn more_widths(area: &str, text: &[char], table: &[u8]) {
+    let wide = |c: char| {
+        table
+            .get(c as usize)
+            .map_or_else(|| char_width(c), |&w| usize::from(w))
+    };
+    check_width(area, "ascii_fast_branch", text, || {
+        text.iter()
+            .map(|&c| {
+                if (' '..='~').contains(&c) {
+                    1
+                } else {
+                    char_width(c)
+                }
+            })
+            .sum()
+    });
+    check_width(area, "run_length", text, || {
+        text.chunk_by(|a, b| a == b)
+            .map(|run| char_width(run[0]) * run.len())
+            .sum()
+    });
+    let mut memo = HashMap::new();
+    check_width(area, "hashmap_memo", text, || {
+        text.iter()
+            .map(|&c| *memo.entry(c).or_insert_with(|| char_width(c)))
+            .sum()
+    });
+    let mut tree = BTreeMap::new();
+    check_width(area, "btreemap_memo", text, || {
+        text.iter()
+            .map(|&c| *tree.entry(c).or_insert_with(|| char_width(c)))
+            .sum()
+    });
+    let mut direct = [('\0', char_width('\0')); 64];
+    check_width(area, "direct_mapped_cache", text, || {
+        text.iter()
+            .map(|&c| {
+                let slot = &mut direct[c as usize % 64];
+                if slot.0 != c {
+                    *slot = (c, char_width(c));
+                }
+                slot.1
+            })
+            .sum()
+    });
+    let mut ranges: Vec<(usize, u8)> = Vec::new();
+    for (i, &w) in table.iter().enumerate() {
+        if ranges.last().is_none_or(|&(_, last)| last != w) {
+            ranges.push((i, w));
+        }
+    }
+    check_width(area, "range_binary_search", text, || {
+        text.iter()
+            .map(|&c| {
+                if (c as usize) < table.len() {
+                    let at = ranges.partition_point(|&(start, _)| start <= c as usize);
+                    usize::from(ranges[at - 1].1)
+                } else {
+                    char_width(c)
+                }
+            })
+            .sum()
+    });
+    let mut pages: Vec<&[u8]> = Vec::new();
+    let mut index = Vec::new();
+    for page in table.chunks(256) {
+        let at = pages.iter().position(|p| *p == page).unwrap_or_else(|| {
+            pages.push(page);
+            pages.len() - 1
+        });
+        index.push(at);
+    }
+    check_width(area, "two_level_pages", text, || {
+        text.iter()
+            .map(|&c| match index.get(c as usize >> 8) {
+                Some(&page) => usize::from(pages[page][c as usize & 255]),
+                None => char_width(c),
+            })
+            .sum()
+    });
+    check_width(area, "ascii_chunks_of_8", text, || {
+        text.chunks(8)
+            .map(|chunk| {
+                if chunk.iter().all(|c| (' '..='~').contains(c)) {
+                    chunk.len()
+                } else {
+                    chunk.iter().map(|&c| wide(c)).sum()
+                }
+            })
+            .sum()
+    });
+}
+
+fn check_links(area: &str, name: &str, row: &[char], mut run: impl FnMut() -> Vec<Link>) {
+    assert_eq!(run(), links_in(row), "{name}");
+    bench(area, name, row.len(), || {
+        black_box(run());
+    });
+}
+
+/// `links_in` of `row[from..to]`, with the ranges moved back to row columns.
+fn links_at(row: &[char], from: usize, to: usize) -> impl Iterator<Item = Link> {
+    links_in(&row[from..to]).into_iter().map(move |link| Link {
+        start: link.start + from,
+        end: link.end + from,
+    })
+}
+
+fn separator(c: &char) -> bool {
+    c.is_whitespace() || matches!(c, '\0' | '<' | '>' | '"' | '`')
+}
+
+fn tokens(row: &[char], needs_colon: bool) -> Vec<Link> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for token in row.split(separator) {
+        if !needs_colon || token.contains(&':') {
+            out.extend(links_at(row, from, from + token.len()));
+        }
+        from += token.len() + 1;
+    }
+    out
+}
+
+fn more_links(area: &str, row: &[char]) {
+    let whole = |wanted: bool| if wanted { links_in(row) } else { Vec::new() };
+    check_links(area, "scheme_letter_prefilter", row, || {
+        whole(row.iter().any(|&c| matches!(c, 'h' | 'f' | 'H' | 'F')))
+    });
+    check_links(area, "colon_prefilter", row, || whole(row.contains(&':')));
+    check_links(area, "slash_pair_prefilter", row, || {
+        whole(row.windows(2).any(|w| w == ['/', '/']))
+    });
+    check_links(area, "per_token", row, || tokens(row, false));
+    check_links(area, "per_token_with_colon", row, || tokens(row, true));
+    check_links(area, "from_first_scheme_letter", row, || {
+        row.iter()
+            .position(|&c| matches!(c, 'h' | 'f' | 'H' | 'F'))
+            .map_or_else(Vec::new, |at| {
+                links_at(row, at.saturating_sub(1), row.len()).collect()
+            })
+    });
+    check_links(area, "colon_anchored", row, || {
+        let mut out: Vec<Link> = Vec::new();
+        for (colon, _) in row.iter().enumerate().filter(|&(_, &c)| c == ':') {
+            if out.last().is_some_and(|link| colon < link.end) {
+                continue;
+            }
+            // The longest scheme is five letters; one more cell keeps the boundary test.
+            let from = colon.saturating_sub(6);
+            let to = row[colon..]
+                .iter()
+                .position(separator)
+                .map_or(row.len(), |n| colon + n);
+            let done = out.last().map_or(0, |link| link.end);
+            out.extend(
+                links_at(row, from, to)
+                    .filter(|link| link.start >= done && (link.start..link.end).contains(&colon)),
+            );
+        }
+        out
+    });
+    let mut memo: HashMap<Vec<char>, Vec<Link>> = HashMap::new();
+    check_links(area, "memo_by_row", row, || match memo.get(row) {
+        Some(found) => found.clone(),
+        None => {
+            let found = links_in(row);
+            memo.insert(row.to_vec(), found.clone());
+            found
+        }
+    });
+}
+
+fn check_suggest<'a>(
+    area: &str,
+    name: &str,
+    count: usize,
+    expected: Option<&str>,
+    mut run: impl FnMut() -> Option<&'a str>,
+) {
+    assert_eq!(run(), expected, "{name}");
+    bench(area, name, count, || {
+        black_box(run());
+    });
+}
+
+fn more_suggest(area: &str, commands: &[(String, u64)], trie: &Trie, prefix: &str) {
+    let count = commands.len();
+    let expected = trie.best_extension(prefix);
+    let extends = |t: &str| t.len() > prefix.len() && t.starts_with(prefix);
+    // Rank is (uses, sequence): the sequence of a command is its index.
+    let ranked = || {
+        commands
+            .iter()
+            .enumerate()
+            .map(|(seq, (text, uses))| ((*uses, seq), text.as_str()))
+    };
+    check_suggest(area, "reverse_fold", count, expected, || {
+        let mut best: Option<(u64, &str)> = None;
+        for (text, uses) in commands.iter().rev() {
+            if best.is_none_or(|(u, _)| *uses > u) && extends(text) {
+                best = Some((*uses, text));
+            }
+        }
+        best.map(|(_, text)| text)
+    });
+    let mut by_rank: Vec<((u64, usize), &str)> = ranked().collect();
+    by_rank.sort_unstable_by(|a, b| b.cmp(a));
+    check_suggest(area, "rank_sorted_first_match", count, expected, || {
+        by_rank.iter().find(|(_, t)| extends(t)).map(|&(_, t)| t)
+    });
+    let mut by_text: Vec<(&str, (u64, usize))> = ranked().map(|(rank, t)| (t, rank)).collect();
+    by_text.sort_unstable();
+    check_suggest(area, "sorted_vec_binary_search", count, expected, || {
+        let from = by_text.partition_point(|(t, _)| *t <= prefix);
+        by_text[from..]
+            .iter()
+            .take_while(|(t, _)| t.starts_with(prefix))
+            .max_by_key(|(_, rank)| *rank)
+            .map(|&(t, _)| t)
+    });
+    let mut index: HashMap<&str, ((u64, usize), &str)> = HashMap::new();
+    for (rank, text) in ranked() {
+        for (end, _) in text.char_indices().skip(1) {
+            let slot = index.entry(&text[..end]).or_insert((rank, text));
+            if rank > slot.0 {
+                *slot = (rank, text);
+            }
+        }
+    }
+    check_suggest(area, "prefix_hashmap", count, expected, || {
+        index.get(prefix).map(|&(_, t)| t)
+    });
+    check_suggest(area, "collect_then_sort", count, expected, || {
+        let mut found: Vec<((u64, usize), &str)> = ranked().filter(|(_, t)| extends(t)).collect();
+        found.sort_unstable();
+        found.last().map(|&(_, t)| t)
+    });
+    check_suggest(area, "binary_heap", count, expected, || {
+        ranked()
+            .filter(|(_, t)| extends(t))
+            .collect::<BinaryHeap<_>>()
+            .peek()
+            .map(|&(_, t)| t)
+    });
+    check_suggest(area, "scoped_threads", count, expected, || {
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = commands
+                .chunks(count.div_ceil(4))
+                .enumerate()
+                .map(|(part, chunk)| {
+                    let base = part * count.div_ceil(4);
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (t, _))| t.len() > prefix.len() && t.starts_with(prefix))
+                            .map(|(i, (t, uses))| ((*uses, base + i), t.as_str()))
+                            .max()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .filter_map(|p| p.join().ok().flatten())
+                .max()
+                .map(|(_, t)| t)
+        })
+    });
 }

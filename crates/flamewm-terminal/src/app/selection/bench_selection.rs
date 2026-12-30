@@ -4,7 +4,7 @@ use std::hint::black_box;
 
 use super::{selection_text, word_bounds, word_bounds_cells};
 use crate::parser::Parser;
-use crate::screen::Screen;
+use crate::screen::{Line, Screen};
 use crate::view::Span;
 
 mod harness {
@@ -29,6 +29,7 @@ fn bench_copy_selection() {
         }
         let last = screen.total_lines() - 1;
         let span = Span::normalised((last + 1 - lines, 0), (last, 119));
+        more_copies(&screen, span, lines);
         bench("term_copy_selection", "current", lines, || {
             black_box(selection_text(&screen, span));
         });
@@ -55,6 +56,7 @@ fn bench_copy_selection() {
                 out.truncate(start + trimmed);
                 out.push('\n');
             }
+            out.pop();
             black_box(out);
         });
     }
@@ -111,4 +113,127 @@ fn one_style_history_lines_copy_the_same_text_as_their_cells() {
     }
     let span = Span::normalised((0, 0), (last, 9));
     assert_eq!(selection_text(&screen, span), expected);
+}
+
+fn check_copy(
+    screen: &Screen,
+    span: Span,
+    name: &str,
+    lines: usize,
+    mut run: impl FnMut() -> String,
+) {
+    assert!(run() == selection_text(screen, span), "{name}");
+    bench("term_copy_selection", name, lines, || {
+        black_box(run());
+    });
+}
+
+/// Line `index` appended to `out` without trailing blanks. The bench text has no wraps, marks or wide glyphs.
+fn push_row(screen: &Screen, index: usize, line: &mut Line, out: &mut String) {
+    if screen.line_abs_into(index, line) {
+        let end = line.iter().rposition(|c| c.ch != ' ').map_or(0, |i| i + 1);
+        out.extend(line[..end].iter().map(|c| c.ch));
+    }
+}
+
+fn row_string(screen: &Screen, index: usize) -> String {
+    let mut out = String::new();
+    push_row(screen, index, &mut Line::new(), &mut out);
+    out
+}
+
+fn more_copies(screen: &Screen, span: Span, lines: usize) {
+    let (from, to) = (span.start.0, span.end.0);
+    check_copy(screen, span, "reused_line_push", lines, || {
+        let mut out = String::new();
+        let mut line = Line::new();
+        for i in from..=to {
+            if i > from {
+                out.push('\n');
+            }
+            push_row(screen, i, &mut line, &mut out);
+        }
+        out
+    });
+    check_copy(screen, span, "cow_line_abs", lines, || {
+        let mut out = String::new();
+        for i in from..=to {
+            if i > from {
+                out.push('\n');
+            }
+            if let Some(line) = screen.line_abs(i) {
+                let end = line.iter().rposition(|c| c.ch != ' ').map_or(0, |i| i + 1);
+                out.extend(line[..end].iter().map(|c| c.ch));
+            }
+        }
+        out
+    });
+    check_copy(screen, span, "byte_buffer", lines, || {
+        let mut out = Vec::new();
+        let mut line = Line::new();
+        for i in from..=to {
+            if i > from {
+                out.push(b'\n');
+            }
+            if screen.line_abs_into(i, &mut line) {
+                let end = line.iter().rposition(|c| c.ch != ' ').map_or(0, |i| i + 1);
+                out.extend(line[..end].iter().map(|c| c.ch as u8));
+            }
+        }
+        String::from_utf8(out).unwrap_or_default()
+    });
+    check_copy(screen, span, "fold_strings", lines, || {
+        (from + 1..=to).fold(row_string(screen, from), |mut out, i| {
+            out.push('\n');
+            out + &row_string(screen, i)
+        })
+    });
+    check_copy(screen, span, "vec_concat", lines, || {
+        let mut parts = Vec::new();
+        for i in from..=to {
+            if i > from {
+                parts.push("\n".to_owned());
+            }
+            parts.push(row_string(screen, i));
+        }
+        parts.concat()
+    });
+    check_copy(screen, span, "blocks_of_256", lines, || {
+        let indices: Vec<usize> = (from..=to).collect();
+        let blocks: Vec<String> = indices
+            .chunks(256)
+            .map(|block| {
+                let rows: Vec<String> = block.iter().map(|&i| row_string(screen, i)).collect();
+                rows.join("\n")
+            })
+            .collect();
+        blocks.join("\n")
+    });
+    check_copy(screen, span, "reverse_then_flip", lines, || {
+        let mut reversed = String::new();
+        for i in (from..=to).rev() {
+            if i < to {
+                reversed.push('\n');
+            }
+            reversed.extend(row_string(screen, i).chars().rev());
+        }
+        reversed.chars().rev().collect()
+    });
+    check_copy(screen, span, "measure_then_fill", lines, || {
+        let mut line = Line::new();
+        let mut size = 0;
+        for i in from..=to {
+            if screen.line_abs_into(i, &mut line) {
+                size += line.len() + 1;
+            }
+        }
+        let mut out = String::with_capacity(size);
+        for i in from..=to {
+            if i > from {
+                out.push('\n');
+            }
+            push_row(screen, i, &mut line, &mut out);
+        }
+        out
+    });
 }
