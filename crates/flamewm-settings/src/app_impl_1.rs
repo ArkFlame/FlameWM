@@ -143,6 +143,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ),
             xdg_cache: std::cell::RefCell::new(xdg_cache::XdgCache::default()),
             selected_mime: [0; DEFAULTS_GROUP_SLOTS],
+            defaults_menu: None,
         }
     }
 

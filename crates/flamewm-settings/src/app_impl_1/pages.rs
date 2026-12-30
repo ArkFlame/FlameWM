@@ -21,6 +21,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// matches `sync_defaults_selectors`, so other pages pay nothing.
     fn normalize_selected_mimes(&mut self) {
         if self.client.ui().page != SettingsPage::Defaults {
+            self.defaults_menu = None;
             return;
         }
         let selectors = self.xdg_cache.borrow_mut().defaults_selectors();
@@ -73,14 +74,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             match selectors.get(slot) {
                 Some(Ok(group)) => {
                     let primary = group.mimes.first();
+                    let selected_row = selected_mime(&self.selected_mime, slot, group.mimes.len());
+                    // The dropdown trigger names the handler of the row its menu writes.
                     document.text(
                         &format!("defaults-value-{slot}"),
-                        primary.map_or_else(
+                        group.mimes.get(selected_row).map_or_else(
                             || "Unavailable".to_owned(),
                             |mime| mime_value_text(mime, group.none_installed),
                         ),
                     )?;
-                    let selected_row = selected_mime(&self.selected_mime, slot, group.mimes.len());
                     for mime_slot in 0..DEFAULTS_MIME_SLOTS {
                         let id = format!("defaults-type-{slot}-{mime_slot}");
                         if let Some(mime) = group.mimes.get(mime_slot) {
@@ -106,7 +108,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                 &mut *document,
                                 &id,
                                 mime_slot == selected_row,
-                                accent,
+                                // Quiet marker of the row the dropdown writes.
+                                UiColor { a: 0x26, ..accent },
                             )?;
                         } else {
                             document.visible(&id, false)?;
@@ -134,6 +137,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                                     "false"
                                 },
                             )?;
+                            highlight_segment(
+                                &mut *document,
+                                &id,
+                                selected_current == Some(choice.id.as_str()),
+                                UiColor {
+                                    a: flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+                                    ..accent
+                                },
+                            )?;
                         } else {
                             document.visible(&id, false)?;
                         }
@@ -154,6 +166,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                 }
             }
+            document.visible(
+                &format!("defaults-menu-{slot}"),
+                self.defaults_menu == Some(slot),
+            )?;
             let scope = cache.scope_preview(slot).map_or_else(String::new, |scope| {
                 format!(
                     "Applies to {}; leaves {}",

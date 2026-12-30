@@ -56,6 +56,8 @@ pub(crate) enum SettingsAction {
     StartupAddPicked,
     StartupCommandFocus,
     DefaultCycle(usize),
+    /// Opens or closes group `slot`'s application dropdown.
+    DefaultMenuToggle(usize),
     /// Confirms choice `choice` for group `slot`'s selected MIME type.
     DefaultMimeConfirm {
         slot: usize,
@@ -510,6 +512,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             return Err(format!("defaults row {slot} is out of range"));
         }
         return Ok(SettingsAction::DefaultCycle(slot));
+    }
+    if let Some(slot) = action.strip_prefix("settings.defaults.menu.") {
+        return Ok(SettingsAction::DefaultMenuToggle(defaults_slot(slot)?));
     }
     if let Some(rest) = action.strip_prefix("settings.defaults.mime.") {
         let (slot, choice) = rest

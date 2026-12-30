@@ -135,9 +135,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 result?;
             }
             SettingsAction::DefaultMimeConfirm { slot, choice } => {
+                self.defaults_menu = None;
                 let result = self.confirm_default_mime(slot, choice);
                 self.xdg_cache.borrow_mut().clear();
                 result?;
+            }
+            SettingsAction::DefaultMenuToggle(slot) => {
+                self.defaults_menu = (self.defaults_menu != Some(slot)).then_some(slot);
             }
             SettingsAction::DefaultMimeSelect { slot, mime_slot } => {
                 // Validate against the live selector now, so an out-of-range row is never stored

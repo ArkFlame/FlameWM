@@ -32,6 +32,10 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        root.join("ui/shared/menu.css").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         root.join("ui/base/base.css").display()
     );
     println!(
@@ -86,6 +90,13 @@ fn main() {
         staged_ui.join("base/tokens.css"),
     )
     .expect("stage token CSS");
+    // Dropdowns use the shared menu sheet.
+    fs::create_dir_all(staged_ui.join("shared")).expect("stage shared dir");
+    fs::copy(
+        root.join("ui/shared/menu.css"),
+        staged_ui.join("shared/menu.css"),
+    )
+    .expect("stage menu CSS");
     // The sidebar search uses the shared .pill-search class from components.css.
     fs::copy(
         root.join("ui/base/components.css"),

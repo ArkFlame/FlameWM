@@ -1,6 +1,7 @@
 //! Split from `lib.rs` (`nodes`); see crate docs.
 
 use super::*;
+use flamewm_ui_core::context_menu::{MENU_SELECT_EDGE_ALPHA, MENU_SELECT_WASH_ALPHA};
 
 /// Deletes a managed media copy no longer referenced by settings. Empty, unmanaged and
 /// already-missing paths are left alone; the store never deletes foreign files.
@@ -214,7 +215,22 @@ pub(crate) fn sync_accent_nodes(
     }
     document.color_variable("--accent", color)?;
     flamewm_ui_x11::project_on_accent_token(document, color)?;
-    document.color_variable("--accent-soft", UiColor { a: 0x38, ..color })
+    document.color_variable("--accent-soft", UiColor { a: 0x38, ..color })?;
+    // Shared menu selected row (Default Apps dropdown).
+    document.color_variable(
+        "--accent-select",
+        UiColor {
+            a: MENU_SELECT_WASH_ALPHA,
+            ..color
+        },
+    )?;
+    document.color_variable(
+        "--accent-select-edge",
+        UiColor {
+            a: MENU_SELECT_EDGE_ALPHA,
+            ..color
+        },
+    )
 }
 
 /// Window body glass (`GlassRegular`, the menu surface material), backdrop blur beneath it, and the
