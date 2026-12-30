@@ -69,6 +69,15 @@ fn trim_end(chars: &[char], start: usize, mut end: usize) -> usize {
 /// Every link on one row, in order. A scheme must not follow a letter, digit or `_`.
 #[must_use]
 pub fn links_in(row: &[char]) -> Vec<Link> {
+    // Every scheme holds a `:`, so a row without one has no link.
+    if !row.contains(&':') {
+        return Vec::new();
+    }
+    scan_links(row)
+}
+
+/// [`links_in`] without the `:` gate.
+pub(crate) fn scan_links(row: &[char]) -> Vec<Link> {
     let mut links = Vec::new();
     let mut col = 0;
     while col < row.len() {

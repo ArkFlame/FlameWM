@@ -50,6 +50,7 @@ pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
 }
 
 /// `text/uri-list` per RFC 2483: CRLF-terminated URIs.
+#[cfg(test)]
 pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
     let mut text = String::new();
     for path in paths {
@@ -73,6 +74,7 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
 }
 
 /// `x-special/gnome-copied-files`: an operation line followed by one URI per line.
+#[cfg(test)]
 pub fn gnome_files(op: FileOp, paths: &[PathBuf]) -> Vec<u8> {
     let mut text = String::from(op_word(op));
     for path in paths {
@@ -185,9 +187,22 @@ pub type Payloads = Vec<(&'static str, Arc<Secret>)>;
 
 /// Every file-clipboard target the owner advertises, in publication order.
 pub fn payloads(paths: &[PathBuf], op: FileOp) -> Payloads {
+    // Each path is percent-encoded once, into the URI list, and copied from there into the GNOME
+    // payload. The bytes equal `uri_list` and `gnome_files`.
+    let bound: usize = paths.iter().map(|p| p.as_os_str().len() + 9).sum();
+    let mut list = String::with_capacity(bound);
+    let mut gnome = String::with_capacity(bound + 4);
+    gnome.push_str(op_word(op));
+    for path in paths {
+        let start = list.len();
+        push_file_uri(&mut list, path);
+        gnome.push('\n');
+        gnome.push_str(&list[start..]);
+        list.push_str("\r\n");
+    }
     vec![
-        (URI_LIST, shared(uri_list(paths))),
-        (GNOME_FILES, shared(gnome_files(op, paths))),
+        (URI_LIST, shared(list.into_bytes())),
+        (GNOME_FILES, shared(gnome.into_bytes())),
         (KDE_CUT, shared(kde_cut(op).to_vec())),
         (TEXT_PLAIN, shared(text_plain(paths))),
     ]

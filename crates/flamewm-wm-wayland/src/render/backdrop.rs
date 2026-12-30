@@ -1158,6 +1158,10 @@ fn assemble_reduced(dims: (usize, usize), parts: &ReducedBytes) -> Result<Vec<u8
     {
         return Err("readback has an unexpected size".into());
     }
+    // With no leftover rows or columns the quarter image is the whole capture.
+    if (sw, sh) == (fw, fh) {
+        return Ok(parts.quarter.clone());
+    }
     let mut stored = vec![0u8; sw * sh * 4];
     for (row, source) in parts.quarter.chunks_exact(fw * 4).enumerate() {
         stored[row * sw * 4..][..fw * 4].copy_from_slice(source);

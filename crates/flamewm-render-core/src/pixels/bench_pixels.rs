@@ -263,6 +263,20 @@ fn image_threads4(dst: &mut [u8], src: &[u8]) {
     });
 }
 
+/// The block loop production used before: per-byte `i | 3` alpha lookups, no opaque copy.
+fn image_indexed_alpha(dst: &mut [u8], src: &[u8]) {
+    let (blocks, rest) = dst.as_chunks_mut::<32>();
+    let (source, source_rest) = src.as_chunks::<32>();
+    for (out, s) in blocks.iter_mut().zip(source) {
+        let inverse: [u16; 32] = std::array::from_fn(|i| u16::from(255 - s[i | 3]));
+        for i in 0..32 {
+            let t = u16::from(out[i]) * inverse[i] + 128;
+            out[i] = s[i].min(s[i | 3]) + ((t + (t >> 8)) >> 8) as u8;
+        }
+    }
+    blend_image_pixels(rest, source_rest);
+}
+
 /// Valid premultiplied pixels with every alpha class, for checking the variants.
 fn premultiplied_noise(pixels: usize) -> Vec<u8> {
     (0..pixels)
@@ -281,7 +295,8 @@ fn premultiplied_noise(pixels: usize) -> Vec<u8> {
 #[test]
 #[ignore = "benchmark"]
 fn bench_blend_image() {
-    let variants: [(&str, Blend); 12] = [
+    let variants: [(&str, Blend); 13] = [
+        ("indexed_alpha", image_indexed_alpha),
         ("current", blend_image_span),
         ("per_pixel_lanes", blend_image_pixels),
         ("scalar_round255", image_scalar),

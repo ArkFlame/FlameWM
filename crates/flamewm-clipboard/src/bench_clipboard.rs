@@ -337,7 +337,17 @@ fn encode_fold(paths: &[PathBuf]) -> [Vec<u8>; 4] {
     assemble(paths, list.into_bytes(), gnome.into_bytes())
 }
 
-const ENCODES: [(&str, Encode); 10] = [
+/// The production encoding before: each path percent-encoded once per payload.
+fn encode_two_passes(paths: &[PathBuf]) -> [Vec<u8>; 4] {
+    assemble(
+        paths,
+        codec::uri_list(paths),
+        codec::gnome_files(FileOp::Copy, paths),
+    )
+}
+
+const ENCODES: [(&str, Encode); 11] = [
+    ("two_passes", encode_two_passes),
     ("join", encode_join),
     ("direct_bytes", encode_direct),
     ("presized_encode_once", encode_presized),

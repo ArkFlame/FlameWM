@@ -399,6 +399,20 @@ pub fn wildcard_matches(pattern: &[char], name: &str) -> bool {
     // An ASCII name folds byte for byte, so it is matched in place; only other names need a buffer.
     if name.is_ascii() {
         let name = name.as_bytes();
+        // The literals after the last `*` or `?` must end the name; most names fail here.
+        let tail = pattern
+            .iter()
+            .rev()
+            .take_while(|&&c| c != '*' && c != '?')
+            .count();
+        let ends_alike = name.len() >= tail
+            && name[name.len() - tail..]
+                .iter()
+                .zip(&pattern[pattern.len() - tail..])
+                .all(|(&byte, &c)| char::from(byte.to_ascii_lowercase()) == c);
+        if !ends_alike {
+            return false;
+        }
         wildcard_at(pattern, name.len(), |at| {
             char::from(name[at].to_ascii_lowercase())
         })

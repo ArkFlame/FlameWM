@@ -434,6 +434,33 @@ fn block_average_column_sums(rgba: &mut [u8], width: usize, height: usize, block
     }
 }
 
+/// The production kernel before the first row of each band was copied down: every row filled per cell.
+fn block_average_fill_rows(rgba: &mut [u8], width: usize, height: usize, block: usize) {
+    let mut sums = vec![[0u32; 4]; width.div_ceil(block)];
+    let cell_bytes = block.min(width) * 4;
+    for by in (0..height).step_by(block) {
+        let ey = (by + block).min(height);
+        let band = &mut rgba[by * width * 4..ey * width * 4];
+        sums.fill([0; 4]);
+        for row in band.chunks_exact(width * 4) {
+            for (sum, cell) in sums.iter_mut().zip(row.chunks(cell_bytes)) {
+                for pixel in cell.as_chunks::<4>().0 {
+                    for (total, &channel) in sum.iter_mut().zip(pixel) {
+                        *total += u32::from(channel);
+                    }
+                }
+            }
+        }
+        for row in band.chunks_exact_mut(width * 4) {
+            for (sum, cell) in sums.iter().zip(row.chunks_mut(cell_bytes)) {
+                let count = (cell.len() / 4 * (ey - by)) as u32;
+                let mean = sum.map(|total| (total / count) as u8);
+                cell.as_chunks_mut::<4>().0.fill(mean);
+            }
+        }
+    }
+}
+
 type Pixelate = fn(&mut [u8], usize, usize, usize);
 
 /// Calls `visit` with every cell as `(x, y, width, height)`.
@@ -597,7 +624,8 @@ fn pixelate_column_prefix(rgba: &mut [u8], width: usize, height: usize, block: u
     }
 }
 
-const PIXELATES: [(&str, Pixelate); 9] = [
+const PIXELATES: [(&str, Pixelate); 10] = [
+    ("fill_rows", block_average_fill_rows),
     ("u64_sums", block_average_u64),
     ("band_row_sums", block_average_column_sums),
     ("per_cell", pixelate_per_cell),

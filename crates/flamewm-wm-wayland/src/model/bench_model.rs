@@ -1205,8 +1205,14 @@ fn bench_motion_over_empty() {
                 .find_map(|&(i, _)| at(i, px, py))
         };
         let variants: Vec<(&str, HitFn<'_>)> = vec![
-            ("current", Box::new(|px: f64, py: f64| -> Option<Hit> model.hit(px, py))),
-            ("linear_walk", Box::new(|px: f64, py: f64| -> Option<Hit> model.hit_linear(px, py))),
+            (
+                "current",
+                Box::new(|px: f64, py: f64| -> Option<Hit> { model.hit(px, py) }),
+            ),
+            (
+                "linear_walk",
+                Box::new(|px: f64, py: f64| -> Option<Hit> { model.hit_linear(px, py) }),
+            ),
             (
                 "walk_box_prefilter",
                 Box::new(|px: f64, py: f64| -> Option<Hit> {

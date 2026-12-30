@@ -142,26 +142,6 @@ fn bench_backdrop_reblur() {
                     *out = got;
                 }),
             ),
-            ("whole_image_then_cut", {
-                let mut scratch = BlurScratch::new();
-                let mut whole = Vec::new();
-                Box::new(move |out: &mut Vec<u8>| {
-                    whole.clear();
-                    let all = TileRect {
-                        x: 0,
-                        y: 0,
-                        w: sw,
-                        h: sh,
-                    };
-                    frost(&mut scratch, source, all, &mut whole);
-                    out.clear();
-                    for t in tiles {
-                        for row in t.y..t.y + t.h {
-                            out.extend_from_slice(&whole[(row * sw + t.x) * 4..][..t.w * 4]);
-                        }
-                    }
-                })
-            }),
             (
                 "fresh_scratch_per_call",
                 Box::new(move |out: &mut Vec<u8>| {

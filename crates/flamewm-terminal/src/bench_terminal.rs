@@ -987,6 +987,7 @@ fn more_links(area: &str, row: &[char]) {
     check_links(area, "slash_pair_prefilter", row, || {
         whole(row.windows(2).any(|w| w == ['/', '/']))
     });
+    check_links(area, "no_colon_gate", row, || crate::links::scan_links(row));
     check_links(area, "per_token", row, || tokens(row, false));
     check_links(area, "per_token_with_colon", row, || tokens(row, true));
     check_links(area, "from_first_scheme_letter", row, || {

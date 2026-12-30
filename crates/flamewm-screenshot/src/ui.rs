@@ -79,7 +79,8 @@ fn pack_rows(
         && source_stride != 0
         && stride >= source_stride
     {
-        let shift = u8::from(dim);
+        let shift = u32::from(dim);
+        let keep = (0xff_u32 >> shift) * 0x0001_0101;
         for (out, row) in buffer
             .chunks_exact_mut(stride)
             .zip(source.chunks_exact(source_stride))
@@ -90,7 +91,11 @@ fn pack_rows(
                 .iter_mut()
                 .zip(row.as_chunks::<4>().0)
             {
-                *dst = [src[2] >> shift, src[1] >> shift, src[0] >> shift, 0];
+                // Swizzled as one word, which vectorises; `keep` clears what a dimming shift
+                // carries in from the neighbouring channel.
+                let v = u32::from_le_bytes(*src);
+                let bgr = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+                *dst = ((bgr >> shift) & keep).to_le_bytes();
             }
         }
         return Ok(());
@@ -1137,31 +1142,31 @@ fn block_average(rgba: &mut [u8], width: usize, height: usize, block: usize) {
     if block == 0 || width == 0 || rgba.len() < width * height * 4 {
         return;
     }
-    // One band of cells at a time, read row by row so memory is walked in order.
+    // One band of cells at a time, one cell after another.
     // A cell of at most 4096 x 4096 pixels keeps every channel sum inside `u32`, which vectorises
     // about four times better than `u64`.
     let block = block.min(4096);
-    let mut sums = vec![[0u32; 4]; width.div_ceil(block)];
-    let cell_bytes = block.min(width) * 4;
+    let stride = width * 4;
     for by in (0..height).step_by(block) {
         let ey = (by + block).min(height);
-        let band = &mut rgba[by * width * 4..ey * width * 4];
-        sums.fill([0; 4]);
-        for row in band.chunks_exact(width * 4) {
-            for (sum, cell) in sums.iter_mut().zip(row.chunks(cell_bytes)) {
-                for pixel in cell.as_chunks::<4>().0 {
-                    for (total, &channel) in sum.iter_mut().zip(pixel) {
-                        *total += u32::from(channel);
+        let band = &mut rgba[by * stride..ey * stride];
+        let rows = ey - by;
+        for x in (0..width).step_by(block) {
+            let w = block.min(width - x);
+            let mut sum = [0u32; 4];
+            for row in band.chunks_exact(stride) {
+                for pixel in row[x * 4..][..w * 4].as_chunks::<4>().0 {
+                    for c in 0..4 {
+                        sum[c] += u32::from(pixel[c]);
                     }
                 }
             }
+            let mean = sum.map(|total| (total / (w * rows) as u32) as u8);
+            band[x * 4..][..w * 4].as_chunks_mut::<4>().0.fill(mean);
         }
-        for row in band.chunks_exact_mut(width * 4) {
-            for (sum, cell) in sums.iter().zip(row.chunks_mut(cell_bytes)) {
-                let count = (cell.len() / 4 * (ey - by)) as u32;
-                let mean = sum.map(|total| (total / count) as u8);
-                cell.as_chunks_mut::<4>().0.fill(mean);
-            }
+        // Every row of a band is the same, so the first one is copied down.
+        for row in 1..rows {
+            band.copy_within(..stride, row * stride);
         }
     }
 }

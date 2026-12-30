@@ -615,7 +615,7 @@ fn blend_mask_span_with(dst: &mut [u8], mask: &[u8], color: [u8; 4], alpha_of: O
     }
 }
 
-/// Eight pixels at a time with the inverse alpha widened first, so the loop vectorises; the tail runs
+/// Eight pixels at a time with each alpha spread over its pixel, so the loop vectorises; the tail runs
 /// per pixel. Premultiplied colour is clamped to its alpha, as in [`blend_image_pixels`].
 fn blend_image_span(dst: &mut [u8], rgba: &[u8]) {
     // A source shorter than `dst` ends the blend where it ends.
@@ -624,13 +624,29 @@ fn blend_image_span(dst: &mut [u8], rgba: &[u8]) {
     let (blocks, rest) = dst.as_chunks_mut::<32>();
     let (source, source_rest) = rgba.as_chunks::<32>();
     for (out, src) in blocks.iter_mut().zip(source) {
-        // `i | 3` is the alpha byte of the pixel holding byte `i`.
-        let inverse: [u16; 32] = std::array::from_fn(|i| u16::from(255 - src[i | 3]));
+        // Each pixel's alpha repeated over its four bytes, so the blend loop below indexes both
+        // arrays with plain `i` and vectorises.
+        let mut alpha = [0u8; 32];
+        let mut all = u8::MAX;
+        for (spread, pixel) in alpha
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            all &= pixel[3];
+            *spread = [pixel[3]; 4];
+        }
+        // An opaque block replaces the destination.
+        if all == u8::MAX {
+            *out = *src;
+            continue;
+        }
         for i in 0..32 {
             // `div255(channel * inverse)`; at most 65407, inside `u16`.
-            let t = u16::from(out[i]) * inverse[i] + 128;
+            let t = u16::from(out[i]) * u16::from(255 - alpha[i]) + 128;
             // At most `alpha + inverse == 255`.
-            out[i] = src[i].min(src[i | 3]) + ((t + (t >> 8)) >> 8) as u8;
+            out[i] = src[i].min(alpha[i]) + ((t + (t >> 8)) >> 8) as u8;
         }
     }
     blend_image_pixels(rest, source_rest);

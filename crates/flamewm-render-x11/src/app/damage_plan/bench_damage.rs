@@ -785,7 +785,7 @@ fn push_unique(regions: &mut Vec<PixelRegion>, bounds: PixelRegion) {
 #[test]
 #[ignore = "benchmark"]
 fn bench_command_diff() {
-    let variants: [(&str, Diff); 9] = [
+    let variants: [(&str, Diff); 8] = [
         ("regions_hashed", regions_hashed),
         ("iterator_try_fold", |o, n| {
             changed_pairs(o, n)
@@ -793,12 +793,6 @@ fn bench_command_diff() {
                     push_unique(&mut regions, changed_bounds(command)?);
                     Some(regions)
                 })
-                .map(disjoint_union)
-        }),
-        ("no_dedup", |o, n| {
-            changed_pairs(o, n)
-                .map(changed_bounds)
-                .collect::<Option<Vec<_>>>()
                 .map(disjoint_union)
         }),
         ("collect_then_dedup", |o, n| {
