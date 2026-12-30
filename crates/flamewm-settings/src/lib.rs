@@ -241,6 +241,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     /// Selected MIME row per Default Applications group. The template has one shared choice
     /// list per group, so the last clicked MIME row owns it.
     selected_mime: [usize; default_apps_page::GROUPS.len()],
+    /// Default Applications group whose dropdown is open.
+    defaults_menu: Option<usize>,
 }
 
 /// Typed API key text not yet saved, with the inline message for the last Enter.

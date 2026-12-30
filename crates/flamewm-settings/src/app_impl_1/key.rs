@@ -48,6 +48,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 return self.settle(document);
             }
         }
+        if event.phase == UiKeyPhase::Release
+            && event.key == "Escape"
+            && self.defaults_menu.take().is_some()
+        {
+            return self.settle(document);
+        }
         // Escape clears the sidebar search after following a filtered page as well as while typing.
         if event.phase == UiKeyPhase::Release
             && event.key == "Escape"
