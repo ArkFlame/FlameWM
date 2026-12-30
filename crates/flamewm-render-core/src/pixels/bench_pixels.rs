@@ -131,23 +131,189 @@ fn image_swar(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+type Blend = fn(&mut [u8], &[u8]);
+
+/// Exact `round(value / 255)` for `value <= 255 * 255`.
+fn round255(value: u32) -> u32 {
+    let t = value + 128;
+    (t + (t >> 8)) >> 8
+}
+
+fn image_scalar(dst: &mut [u8], src: &[u8]) {
+    for (pixel, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let inverse = 255 - u32::from(s[3]);
+        for c in 0..4 {
+            pixel[c] = s[c] + round255(u32::from(pixel[c]) * inverse) as u8;
+        }
+    }
+}
+
+fn image_float(dst: &mut [u8], src: &[u8]) {
+    for (pixel, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let inverse = f32::from(255 - s[3]);
+        for c in 0..4 {
+            pixel[c] = s[c] + (f32::from(pixel[c]) * inverse / 255.0).round() as u8;
+        }
+    }
+}
+
+fn image_lut(dst: &mut [u8], src: &[u8]) {
+    static TABLE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (0..=255_u32)
+            .flat_map(|inverse| (0..=255_u32).map(move |d| round255(d * inverse) as u8))
+            .collect()
+    });
+    let table: &[u8] = &TABLE;
+    for (pixel, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let row = &table[usize::from(255 - s[3]) * 256..][..256];
+        for c in 0..4 {
+            pixel[c] = s[c] + row[usize::from(pixel[c])];
+        }
+    }
+}
+
+/// All four channels of one pixel in the 16-bit lanes of one `u64`.
+fn image_u64_lanes(dst: &mut [u8], src: &[u8]) {
+    const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+    for (pixel, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let d = u64::from(u32::from_le_bytes(*pixel));
+        let spread = (d | (d << 24)) & LANES;
+        let t = spread * u64::from(255 - s[3]) + 0x0080_0080_0080_0080;
+        let t = ((t + ((t >> 8) & LANES)) >> 8) & LANES;
+        let under = (t | (t >> 24)) as u32;
+        *pixel = under.wrapping_add(u32::from_le_bytes(*s)).to_le_bytes();
+    }
+}
+
+fn image_alpha_branches(dst: &mut [u8], src: &[u8]) {
+    for (pixel, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        match s[3] {
+            0 => {}
+            255 => *pixel = *s,
+            _ => blend_image_span(pixel, s),
+        }
+    }
+}
+
+/// Whole runs of transparent, opaque or translucent pixels.
+fn image_alpha_runs(dst: &mut [u8], src: &[u8]) {
+    let class = |alpha: u8| match alpha {
+        0 => 0_u8,
+        255 => 2,
+        _ => 1,
+    };
+    let pixels = src.as_chunks::<4>().0;
+    let mut start = 0;
+    while start < pixels.len() {
+        let kind = class(pixels[start][3]);
+        let end = pixels[start..]
+            .iter()
+            .position(|p| class(p[3]) != kind)
+            .map_or(pixels.len(), |n| start + n);
+        let (from, to) = (start * 4, end * 4);
+        match kind {
+            0 => {}
+            2 => dst[from..to].copy_from_slice(&src[from..to]),
+            _ => blend_image_span(&mut dst[from..to], &src[from..to]),
+        }
+        start = end;
+    }
+}
+
+/// Eight pixels at a time with the inverse alpha widened first, for the auto-vectorizer.
+fn image_chunk32(dst: &mut [u8], src: &[u8]) {
+    let (blocks, rest) = dst.as_chunks_mut::<32>();
+    let (source, source_rest) = src.as_chunks::<32>();
+    for (out, s) in blocks.iter_mut().zip(source) {
+        let inverse: [u16; 32] = std::array::from_fn(|i| u16::from(255 - s[i | 3]));
+        for i in 0..32 {
+            let t = u16::from(out[i]) * inverse[i] + 128;
+            out[i] = s[i] + ((t + (t >> 8)) >> 8) as u8;
+        }
+    }
+    blend_image_span(rest, source_rest);
+}
+
+fn image_threads4(dst: &mut [u8], src: &[u8]) {
+    let part = (dst.len() / 4).div_ceil(4).max(1) * 4;
+    std::thread::scope(|scope| {
+        for (out, s) in dst.chunks_mut(part).zip(src.chunks(part)) {
+            scope.spawn(move || blend_image_span(out, s));
+        }
+    });
+}
+
+/// Valid premultiplied pixels with every alpha class, for checking the variants.
+fn premultiplied_noise(pixels: usize) -> Vec<u8> {
+    (0..pixels)
+        .flat_map(|i| {
+            let a = match i % 13 {
+                0..=2 => 0,
+                3..=6 => 255,
+                _ => (i * 37 % 256) as u8,
+            };
+            let channel = |k: usize| (i * k % (usize::from(a) + 1)) as u8;
+            [channel(7), channel(11), channel(29), a]
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_blend_image() {
+    let variants: [(&str, Blend); 11] = [
+        ("current", blend_image_span),
+        ("scalar_round255", image_scalar),
+        ("float", image_float),
+        ("lut64k", image_lut),
+        ("swar", image_swar),
+        ("u64_lanes", image_u64_lanes),
+        ("alpha_branches", image_alpha_branches),
+        ("alpha_runs", image_alpha_runs),
+        ("opaque_runs", image_opaque_runs),
+        ("chunk32_autovec", image_chunk32),
+        ("threads4", image_threads4),
+    ];
+    let check = premultiplied_noise(1027);
+    let below: Vec<u8> = (0..check.len()).map(|i| (i * 31 % 256) as u8).collect();
+    let mut expected = below.clone();
+    blend_image_span(&mut expected, &check);
+    for (name, blend) in variants {
+        let mut got = below.clone();
+        blend(&mut got, &check);
+        assert_eq!(got, expected, "{name}");
+    }
     for pixels in [64 * 64_usize, 640 * 480, 1920 * 1080] {
         for (mix, translucent) in [("opaque", 0), ("mixed", 1), ("translucent", 4)] {
             let src = image_source(pixels, translucent);
             let mut dst = vec![40u8; pixels * 4];
             let area = format!("blend_image_{mix}");
-            harness::bench(&area, "current", pixels, || {
-                blend_image_span(&mut dst, black_box(&src));
-            });
-            harness::bench(&area, "opaque_runs", pixels, || {
-                image_opaque_runs(&mut dst, black_box(&src));
-            });
-            harness::bench(&area, "swar", pixels, || {
-                image_swar(&mut dst, black_box(&src));
-            });
+            for (name, blend) in variants {
+                harness::bench(&area, name, pixels, || {
+                    blend(&mut dst, black_box(&src));
+                    black_box(&mut dst);
+                });
+            }
             if translucent == 0 {
                 harness::bench(&area, "memcpy_bound", pixels, || {
                     dst.copy_from_slice(black_box(&src));

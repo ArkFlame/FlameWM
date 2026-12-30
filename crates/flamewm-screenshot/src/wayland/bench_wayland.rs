@@ -3,6 +3,7 @@
 use std::hint::black_box;
 
 use super::xrgb_to_rgba_in_place;
+use crate::capture::bench_capture::{SWIZZLES, assert_swizzles};
 
 mod harness {
     include!(concat!(
@@ -14,6 +15,10 @@ mod harness {
 #[test]
 #[ignore = "benchmark"]
 fn bench_screencopy_swap() {
+    assert_swizzles(|data| {
+        let pixels = (data.len() / 4) as u32;
+        assert!(xrgb_to_rgba_in_place(data, pixels, 1, false));
+    });
     for (w, h) in [(1280u32, 720u32), (3840, 2160)] {
         let scale = (w * h) as usize;
         let mut data = vec![0x5a_u8; scale * 4];
@@ -22,24 +27,11 @@ fn bench_screencopy_swap() {
                 black_box(xrgb_to_rgba_in_place(black_box(&mut data), w, h, invert));
             });
         }
-        harness::bench("screencopy_swap", "u32_mask_shift", scale, || {
-            for pixel in black_box(&mut data).as_chunks_mut::<4>().0 {
-                let v = u32::from_le_bytes(*pixel);
-                *pixel =
-                    ((v & 0x0000_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16) | 0xff00_0000)
-                        .to_le_bytes();
-            }
-        });
-        harness::bench("screencopy_swap", "u64_two_pixels", scale, || {
-            for pair in black_box(&mut data).as_chunks_mut::<8>().0 {
-                let v = u64::from_le_bytes(*pair);
-                *pair = ((v & 0x0000_ff00_0000_ff00)
-                    | ((v >> 16) & 0x0000_00ff_0000_00ff)
-                    | ((v & 0x0000_00ff_0000_00ff) << 16)
-                    | 0xff00_0000_ff00_0000)
-                    .to_le_bytes();
-            }
-        });
+        for (name, swizzle) in SWIZZLES {
+            harness::bench("screencopy_swap", name, scale, || {
+                swizzle(black_box(&mut data));
+            });
+        }
     }
 }
 

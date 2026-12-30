@@ -20,27 +20,118 @@ fn rect(width: u32, height: u32, radius: u32) -> RoundedRect {
     }
 }
 
+type Fill = fn(&mut [u8], [u8; 4]);
+
+fn fill_per_byte(span: &mut [u8], color: [u8; 4]) {
+    for (index, byte) in span.iter_mut().enumerate() {
+        *byte = color[index & 3];
+    }
+}
+
+fn fill_chunks_copy(span: &mut [u8], color: [u8; 4]) {
+    for pixel in span.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&color);
+    }
+}
+
+fn fill_u32(span: &mut [u8], color: [u8; 4]) {
+    let word = u32::from_ne_bytes(color);
+    for pixel in span.as_chunks_mut::<4>().0 {
+        *pixel = word.to_ne_bytes();
+    }
+}
+
+fn fill_u64(span: &mut [u8], color: [u8; 4]) {
+    let half = u64::from(u32::from_ne_bytes(color));
+    let word = (half | (half << 32)).to_ne_bytes();
+    let (pairs, rest) = span.as_chunks_mut::<8>();
+    pairs.fill(word);
+    rest.as_chunks_mut::<4>().0.fill(color);
+}
+
+fn fill_array32(span: &mut [u8], color: [u8; 4]) {
+    let block: [u8; 32] = std::array::from_fn(|i| color[i & 3]);
+    let (blocks, rest) = span.as_chunks_mut::<32>();
+    for out in blocks {
+        *out = block;
+    }
+    rest.as_chunks_mut::<4>().0.fill(color);
+}
+
+fn fill_block256(span: &mut [u8], color: [u8; 4]) {
+    let block: [u8; 256] = std::array::from_fn(|i| color[i & 3]);
+    for out in span.chunks_mut(256) {
+        out.copy_from_slice(&block[..out.len()]);
+    }
+}
+
+fn fill_page_template(span: &mut [u8], color: [u8; 4]) {
+    let mut page = [0_u8; 4096];
+    page.as_chunks_mut::<4>().0.fill(color);
+    for out in span.chunks_mut(page.len()) {
+        out.copy_from_slice(&page[..out.len()]);
+    }
+}
+
+fn fill_doubling(span: &mut [u8], color: [u8; 4]) {
+    if span.len() < 4 {
+        return;
+    }
+    span[..4].copy_from_slice(&color);
+    let mut done = 4;
+    while done < span.len() {
+        let take = done.min(span.len() - done);
+        span.copy_within(..take, done);
+        done += take;
+    }
+}
+
+fn fill_threads4(span: &mut [u8], color: [u8; 4]) {
+    let part = (span.len() / 4).div_ceil(4).max(1) * 4;
+    std::thread::scope(|scope| {
+        for chunk in span.chunks_mut(part) {
+            scope.spawn(move || chunk.as_chunks_mut::<4>().0.fill(color));
+        }
+    });
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_solid_fill() {
     let solid = [20, 40, 60, 255];
+    let variants: [(&str, Fill); 10] = [
+        ("current", fill_span_solid),
+        ("per_byte", fill_per_byte),
+        ("chunks_copy", fill_chunks_copy),
+        ("u32_pack", fill_u32),
+        ("u64_pack", fill_u64),
+        ("array32", fill_array32),
+        ("block256_memcpy", fill_block256),
+        ("page_template_memcpy", fill_page_template),
+        ("doubling_memcpy", fill_doubling),
+        ("threads4", fill_threads4),
+    ];
+    for pixels in [64_usize, 4096, 1920 * 1080] {
+        let mut expected = vec![0u8; pixels * 4];
+        fill_span_solid(&mut expected, solid);
+        let mut span = vec![0u8; pixels * 4];
+        for (name, fill) in variants {
+            span.fill(0);
+            fill(&mut span, solid);
+            assert_eq!(span, expected, "{name} {pixels}");
+            harness::bench("solid_fill", name, pixels, || {
+                fill(&mut span, black_box(solid));
+                black_box(&mut span);
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_translucent_fill() {
     for pixels in [64_usize, 4096, 1920 * 1080] {
         let mut span = vec![0u8; pixels * 4];
-        harness::bench("solid_fill", "current", pixels, || {
-            fill_span_solid(&mut span, black_box(solid));
-        });
-        harness::bench("solid_fill", "slice_fill", pixels, || {
-            span.as_chunks_mut::<4>().0.fill(black_box(solid));
-        });
-        harness::bench("solid_fill", "doubling_memcpy", pixels, || {
-            span[..4].copy_from_slice(&black_box(solid));
-            let mut done = 4;
-            while done < span.len() {
-                let take = done.min(span.len() - done);
-                span.copy_within(..take, done);
-                done += take;
-            }
-        });
         harness::bench("translucent_fill", "lut", pixels, || {
             let luts = blend_luts(black_box([20, 40, 60, 140]), 140.0 / 255.0);
             blend_span(&mut span, &luts);

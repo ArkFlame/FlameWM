@@ -105,20 +105,308 @@ fn bench_area_downscale() {
     }
 }
 
+/// Bilinear upscale candidates: tight RGBA8 in, `width x height` out.
+type Upscale = fn(&RgbaImage, usize, usize) -> Vec<u8>;
+
+/// First and second source index plus the weight of the second, as `scale_bilinear` maps them.
+fn tap(destination: usize, source: usize, target: usize) -> (usize, usize, f32) {
+    let ratio = source as f32 / target as f32;
+    let at = (destination as f32 + 0.5) * ratio - 0.5;
+    let first = at.floor().max(0.0) as usize;
+    (
+        first,
+        (first + 1).min(source - 1),
+        (at - first as f32).clamp(0.0, 1.0),
+    )
+}
+
+fn fixed_tap(destination: usize, source: usize, target: usize) -> (usize, usize, u32) {
+    let (first, second, weight) = tap(destination, source, target);
+    (first, second, (weight * 256.0).round() as u32)
+}
+
+fn source_row(source: &RgbaImage, y: usize) -> &[u8] {
+    let stride = source.width as usize * 4;
+    &source.pixels[y * stride..][..stride]
+}
+
+fn up_current(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    scale_rgba(source, width as u32, height as u32, ScaleFilter::Bilinear)
+        .map_or_else(Vec::new, |image| image.pixels)
+}
+
+fn up_weights_per_pixel(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let (sw, sh) = (source.width as usize, source.height as usize);
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x0, x1, fx) = tap(x, sw, width);
+            let (y0, y1, fy) = tap(y, sh, height);
+            let (top, bottom) = (source_row(source, y0), source_row(source, y1));
+            for c in 0..4 {
+                let value = f32::from(top[x0 * 4 + c]) * (1.0 - fx) * (1.0 - fy)
+                    + f32::from(top[x1 * 4 + c]) * fx * (1.0 - fy)
+                    + f32::from(bottom[x0 * 4 + c]) * (1.0 - fx) * fy
+                    + f32::from(bottom[x1 * 4 + c]) * fx * fy;
+                pixel[c] = value.round() as u8;
+            }
+        }
+    }
+    out
+}
+
+fn up_float_lerp(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| tap(x, source.width as usize, width))
+        .collect();
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = tap(y, source.height as usize, height);
+        let (top, bottom) = (source_row(source, y0), source_row(source, y1));
+        for (pixel, &(x0, x1, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            for c in 0..4 {
+                let a = f32::from(top[x0 * 4 + c]);
+                let b = f32::from(top[x1 * 4 + c]);
+                let d = f32::from(bottom[x0 * 4 + c]);
+                let e = f32::from(bottom[x1 * 4 + c]);
+                let upper = a + (b - a) * fx;
+                let lower = d + (e - d) * fx;
+                pixel[c] = (upper + (lower - upper) * fy + 0.5) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Fixed-point rows `first..` of the output, four source taps per channel.
+fn fixed_rows(source: &RgbaImage, width: usize, height: usize, first: usize, out: &mut [u8]) {
+    let columns: Vec<_> = (0..width)
+        .map(|x| fixed_tap(x, source.width as usize, width))
+        .collect();
+    for (index, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = fixed_tap(first + index, source.height as usize, height);
+        let (top, bottom) = (source_row(source, y0), source_row(source, y1));
+        for (pixel, &(x0, x1, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            for c in 0..4 {
+                let upper =
+                    u32::from(top[x0 * 4 + c]) * (256 - fx) + u32::from(top[x1 * 4 + c]) * fx;
+                let lower =
+                    u32::from(bottom[x0 * 4 + c]) * (256 - fx) + u32::from(bottom[x1 * 4 + c]) * fx;
+                pixel[c] = ((upper * (256 - fy) + lower * fy + 32768) >> 16) as u8;
+            }
+        }
+    }
+}
+
+fn up_fixed8(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    fixed_rows(source, width, height, 0, &mut out);
+    out
+}
+
+fn up_fixed8_threads4(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    let rows = height.div_ceil(4);
+    std::thread::scope(|scope| {
+        for (index, part) in out.chunks_mut(rows * width * 4).enumerate() {
+            scope.spawn(move || fixed_rows(source, width, height, index * rows, part));
+        }
+    });
+    out
+}
+
+/// Horizontal pass kept as `value * 256` rows; two are cached because upscaling reuses them.
+fn up_two_pass_cached(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| fixed_tap(x, source.width as usize, width))
+        .collect();
+    let horizontal = |y: usize, into: &mut [u16]| {
+        let row = source_row(source, y);
+        for (pixel, &(x0, x1, fx)) in into.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            for c in 0..4 {
+                pixel[c] = (u32::from(row[x0 * 4 + c]) * (256 - fx)
+                    + u32::from(row[x1 * 4 + c]) * fx) as u16;
+            }
+        }
+    };
+    let mut rows = [vec![0u16; width * 4], vec![0u16; width * 4]];
+    let mut held = [usize::MAX; 2];
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = fixed_tap(y, source.height as usize, height);
+        // Neighbouring source rows differ in parity, so each keeps its own slot.
+        for wanted in [y0, y1] {
+            let slot = wanted & 1;
+            if held[slot] != wanted {
+                horizontal(wanted, &mut rows[slot]);
+                held[slot] = wanted;
+            }
+        }
+        for ((out, &a), &b) in line.iter_mut().zip(&rows[y0 & 1]).zip(&rows[y1 & 1]) {
+            *out = ((u32::from(a) * (256 - fy) + u32::from(b) * fy + 32768) >> 16) as u8;
+        }
+    }
+    out
+}
+
+/// Vertical blend of the two source rows first, then the horizontal taps.
+fn up_vertical_first(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| fixed_tap(x, source.width as usize, width))
+        .collect();
+    let mut blended = vec![0u16; source.width as usize * 4];
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = fixed_tap(y, source.height as usize, height);
+        for ((value, &a), &b) in blended
+            .iter_mut()
+            .zip(source_row(source, y0))
+            .zip(source_row(source, y1))
+        {
+            *value = (u32::from(a) * (256 - fy) + u32::from(b) * fy) as u16;
+        }
+        for (pixel, &(x0, x1, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            for c in 0..4 {
+                let value = u32::from(blended[x0 * 4 + c]) * (256 - fx)
+                    + u32::from(blended[x1 * 4 + c]) * fx;
+                pixel[c] = ((value + 32768) >> 16) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Two channels per 16-bit lane pair, rounding after each axis.
+fn up_swar(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    const LOW: u32 = 0x00ff_00ff;
+    let lerp = |a: u32, b: u32, w: u32| {
+        let even = (((a & LOW) * (256 - w) + (b & LOW) * w + 0x0080_0080) >> 8) & LOW;
+        let odd = (((a >> 8) & LOW) * (256 - w) + ((b >> 8) & LOW) * w + 0x0080_0080) & !LOW;
+        even | odd
+    };
+    let columns: Vec<_> = (0..width)
+        .map(|x| fixed_tap(x, source.width as usize, width))
+        .collect();
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = fixed_tap(y, source.height as usize, height);
+        let top = source_row(source, y0).as_chunks::<4>().0;
+        let bottom = source_row(source, y1).as_chunks::<4>().0;
+        for (pixel, &(x0, x1, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            let word = |p: [u8; 4]| u32::from_le_bytes(p);
+            let upper = lerp(word(top[x0]), word(top[x1]), fx);
+            let lower = lerp(word(bottom[x0]), word(bottom[x1]), fx);
+            *pixel = lerp(upper, lower, fy).to_le_bytes();
+        }
+    }
+    out
+}
+
+/// Products of every weight and byte looked up instead of multiplied.
+fn up_weight_lut(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    static PRODUCTS: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
+        (0..=256_u32)
+            .flat_map(|w| (0..256_u32).map(move |v| w * v))
+            .collect()
+    });
+    let table: &[u32] = &PRODUCTS;
+    let row_of = |w: u32| &table[w as usize * 256..][..256];
+    let columns: Vec<_> = (0..width)
+        .map(|x| fixed_tap(x, source.width as usize, width))
+        .collect();
+    let mut out = vec![0u8; width * height * 4];
+    for (y, line) in out.chunks_exact_mut(width * 4).enumerate() {
+        let (y0, y1, fy) = fixed_tap(y, source.height as usize, height);
+        let (top, bottom) = (source_row(source, y0), source_row(source, y1));
+        for (pixel, &(x0, x1, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            let (left, right) = (row_of(256 - fx), row_of(fx));
+            for c in 0..4 {
+                let upper =
+                    left[usize::from(top[x0 * 4 + c])] + right[usize::from(top[x1 * 4 + c])];
+                let lower =
+                    left[usize::from(bottom[x0 * 4 + c])] + right[usize::from(bottom[x1 * 4 + c])];
+                pixel[c] = ((upper * (256 - fy) + lower * fy + 32768) >> 16) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn up_float_threads4(source: &RgbaImage, width: usize, height: usize) -> Vec<u8> {
+    let columns: Vec<_> = (0..width)
+        .map(|x| tap(x, source.width as usize, width))
+        .collect();
+    let columns = &columns;
+    let mut out = vec![0u8; width * height * 4];
+    let rows = height.div_ceil(4);
+    std::thread::scope(|scope| {
+        for (index, part) in out.chunks_mut(rows * width * 4).enumerate() {
+            scope.spawn(move || {
+                for (offset, line) in part.chunks_exact_mut(width * 4).enumerate() {
+                    let y = index * rows + offset;
+                    let (y0, y1, fy) = tap(y, source.height as usize, height);
+                    let (top, bottom) = (source_row(source, y0), source_row(source, y1));
+                    for (pixel, &(x0, x1, fx)) in
+                        line.as_chunks_mut::<4>().0.iter_mut().zip(columns)
+                    {
+                        for c in 0..4 {
+                            let value = f32::from(top[x0 * 4 + c]) * (1.0 - fx) * (1.0 - fy)
+                                + f32::from(top[x1 * 4 + c]) * fx * (1.0 - fy)
+                                + f32::from(bottom[x0 * 4 + c]) * (1.0 - fx) * fy
+                                + f32::from(bottom[x1 * 4 + c]) * fx * fy;
+                            pixel[c] = value.round() as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_upscale() {
-    for (sw, sh, dw, dh) in [(48u32, 48u32, 64u32, 64u32), (1920, 1080, 2560, 1440)] {
+    // The number is the largest per-byte difference from `current` a candidate may show.
+    let variants: [(&str, Upscale, u8); 10] = [
+        ("current", up_current, 0),
+        ("weights_per_pixel", up_weights_per_pixel, 0),
+        ("float_lerp", up_float_lerp, 1),
+        ("float_threads4", up_float_threads4, 0),
+        ("fixed8", up_fixed8, 2),
+        ("fixed8_threads4", up_fixed8_threads4, 2),
+        ("fixed8_two_pass_cached", up_two_pass_cached, 2),
+        ("fixed8_vertical_first", up_vertical_first, 2),
+        ("fixed8_swar", up_swar, 3),
+        ("fixed8_weight_lut", up_weight_lut, 2),
+    ];
+    // 125%: 1536x864 to 1920x1080 and 2048x1152 to 2560x1440, plus a small icon.
+    for (sw, sh) in [(48u32, 48u32), (1536, 864), (2048, 1152)] {
+        let (dw, dh) = (sw as usize * 5 / 4, sh as usize * 5 / 4);
         let source = image(sw, sh, true);
-        let scale = (dw * dh) as usize;
-        for (name, filter) in [
-            ("current_bilinear", ScaleFilter::Bilinear),
-            ("nearest", ScaleFilter::Nearest),
-        ] {
-            harness::bench("image_upscale", name, scale, || {
-                black_box(scale_rgba(black_box(&source), dw, dh, filter));
+        let expected = up_current(&source, dw, dh);
+        for (name, scale_up, tolerance) in variants {
+            let got = scale_up(&source, dw, dh);
+            assert_eq!(got.len(), expected.len(), "{name}");
+            let worst = got.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(tolerance), "{name} differs by {worst:?}");
+            harness::bench("image_upscale_125", name, dw * dh, || {
+                black_box(scale_up(black_box(&source), dw, dh));
             });
         }
+        harness::bench(
+            "image_upscale_125",
+            "nearest_quality_bound",
+            dw * dh,
+            || {
+                black_box(scale_rgba(
+                    black_box(&source),
+                    dw as u32,
+                    dh as u32,
+                    ScaleFilter::Nearest,
+                ));
+            },
+        );
     }
 }
 
