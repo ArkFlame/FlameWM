@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(test)]
+mod bench_icons;
+#[cfg(test)]
 mod tests;
 
 mod dirs;

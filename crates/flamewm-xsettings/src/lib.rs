@@ -663,3 +663,6 @@ mod tests {
         assert!(!strings.contains_key("Xft/CursorTheme"));
     }
 }
+
+#[cfg(test)]
+mod bench_xsettings;

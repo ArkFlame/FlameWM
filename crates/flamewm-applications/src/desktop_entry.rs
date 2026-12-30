@@ -814,10 +814,9 @@ pub(super) fn parse_parsed_desktop_entry(
     id: DesktopAppId,
     text: &str,
 ) -> FlameResult<Option<ParsedDesktopEntry>> {
-    let mut values: BTreeMap<String, String> = desktop_entry_group(text)
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
+    let env = |name: &str| std::env::var(name).ok();
+    let locales = locale_preference_from_env(&env);
+    let mut values = owned_entry_values(text, &locales);
     if values.get("Type").map_or("Application", String::as_str) != "Application"
         || is_true(values.get("Hidden"))
         || !values.contains_key("Exec")
@@ -829,14 +828,30 @@ pub(super) fn parse_parsed_desktop_entry(
         .filter_map(|key| values.remove_entry(key))
         .collect();
     let no_display = is_true(visibility.get("NoDisplay"));
-    let env = |name: &str| std::env::var(name).ok();
-    let locales = locale_preference_from_env(&env);
     let entry = build_desktop_entry(path, id, values, no_display, &locales);
     Ok(Some(ParsedDesktopEntry {
         visibility,
         entry,
         try_exec_probe: Mutex::new(None),
     }))
+}
+
+/// Owned `[Desktop Entry]` values, without the translations no preferred locale can select.
+/// Real launchers carry a hundred `Key[locale]` lines that would each cost two allocations.
+pub(super) fn owned_entry_values(text: &str, locales: &[String]) -> BTreeMap<String, String> {
+    let candidates: Vec<String> = locales
+        .iter()
+        .flat_map(|locale| localized_key_candidates(locale))
+        .collect();
+    desktop_entry_group(text)
+        .into_iter()
+        .filter(|(key, _)| {
+            key.strip_suffix(']')
+                .and_then(|key| key.split_once('['))
+                .is_none_or(|(_, locale)| candidates.iter().any(|known| known == locale))
+        })
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
 }
 
 /// `locales` is the process locale preference (see [`locale_preference_from_env`]). The localized

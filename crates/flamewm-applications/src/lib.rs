@@ -164,3 +164,6 @@ mod native_mime_open_tests {
         assert_eq!(preferred_file_opener(|_| false).0, "xdg-open");
     }
 }
+
+#[cfg(test)]
+mod bench_applications;

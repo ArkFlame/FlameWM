@@ -51,7 +51,8 @@ pub(super) fn expand_exec_tokens(
                 Some('c') => output.push_str(&app.name),
                 Some('k') => output.push_str(&desktop_path.to_string_lossy()),
                 // A standalone list code takes every URI as its own argument.
-                Some(code @ ('F' | 'U')) if token.as_str() == format!("%{code}") => {
+                // Inside this arm the token holds `%X`, so a two-byte token is exactly that code.
+                Some(code @ ('F' | 'U')) if token.len() == 2 => {
                     argv.extend(
                         options
                             .uris
@@ -65,7 +66,7 @@ pub(super) fn expand_exec_tokens(
                     if let Some(uri) = options.uris.first() {
                         let value = field_value(code, uri);
                         // Only a whole-token field code can start an option; `--x=%f` cannot.
-                        if output.is_empty() && token.as_str() == format!("%{code}") {
+                        if output.is_empty() && token.len() == 2 {
                             output.push_str(&guard_uri_arg(&value));
                         } else {
                             output.push_str(&value);
