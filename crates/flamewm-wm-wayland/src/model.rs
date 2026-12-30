@@ -14,6 +14,7 @@ use flamewm_window_core::resize_chrome::SCALE_MIN_PCT;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 
 mod geometry;
+mod hit_index;
 pub mod occlusion;
 mod shortcuts;
 use geometry::*;
@@ -371,9 +372,10 @@ pub struct WindowModel {
     /// Output name the primary accessor reads; empty until the shell names it.
     primary_output: String,
     /// Monotonic token for every accepted stacking, geometry, workspace and decoration change.
-    /// The pointer hit cache keys on it, so any model mutation invalidates the cached classification
-    /// without re-hashing the whole window stack.
+    /// Consumers cache derived state keyed by it.
     revision: u64,
+    /// Pointer spatial index, rebuilt lazily. Every mutable window access marks it stale.
+    index: std::cell::RefCell<hit_index::HitIndex>,
 }
 
 impl Default for WindowModel {
@@ -397,13 +399,15 @@ impl WindowModel {
             outputs: std::collections::BTreeMap::new(),
             primary_output: String::new(),
             revision: 0,
+            index: std::cell::RefCell::default(),
         }
     }
 
     /// Bumped only by mutators that actually changed model state. A repeated no-op request keeps
-    /// the revision, so a stationary pointer keeps its cached hit.
+    /// the revision and the hit index.
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.index.get_mut().invalidate();
     }
 
     /// Revision of this model. Consumers cache derived state keyed by this value.
@@ -670,6 +674,7 @@ impl WindowModel {
     }
 
     pub(crate) fn get_mut(&mut self, id: WindowId) -> Option<&mut Managed> {
+        self.index.get_mut().invalidate();
         self.windows.iter_mut().find(|w| w.id == id)
     }
 
@@ -891,68 +896,86 @@ impl WindowModel {
         true
     }
 
+    /// Classifies a point against the visible stack, topmost first. A stable model answers from
+    /// the spatial index; the first lookup after a change walks the stack, so a live drag that
+    /// mutates on every event never pays for a rebuild.
     pub fn hit(&self, px: f64, py: f64) -> Option<Hit> {
-        for window in self.windows.iter().rev() {
-            if window.workspace != self.current || window.minimized {
-                continue;
-            }
-            // Grip depths follow the scale of the output the window is on.
-            let grips = self.grips_for_rect(window.rect);
-            // A maximized or fullscreen window cannot be resized from its edges, so its frame
-            // corners, handles and client-edge grips are not resize zones: the press falls
-            // through to the client or to whatever lies beneath (#547).
-            let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
-            // A client-side window (CSD or no-frame hint) draws its own controls. Its content is
-            // never a resize zone, so the client's own corners, scrollbars and buttons get the
-            // press; resize starts only on the outside ring around the client rect.
-            if window.client_side {
-                if window.rect.contains(px, py) {
-                    return Some(Hit::Client(window.id));
-                }
-                if resizable && geometry::ring_edge_at(window.rect, grips, px, py).is_some() {
-                    return Some(Hit::Resize(window.id));
-                }
-                continue;
-            }
-            let frame = window.frame();
-            if !geometry::handle_reach(frame).contains(px, py) {
-                continue;
-            }
-            // Titlebar buttons win over every resize zone (KWin tests the titlebar before any border:
-            // `.vendor/kdecoration-master/src/decoration.cpp:209-212`).
-            if window.decorated()
-                && let Some(button) = button_at(frame, px, py)
-            {
-                return Some(Hit::Button(window.id, button));
-            }
-            // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
-            // so the corner test does not repeat it.
-            if resizable && geometry::corner_at_reached(frame, grips, px, py).is_some() {
-                return Some(Hit::Resize(window.id));
-            }
-            // Right and bottom handles reach outside the frame; the client never covers them.
-            if !frame.contains(px, py) {
-                if resizable {
-                    return Some(Hit::Resize(window.id));
-                }
-                continue;
-            }
-            if window.decorated() && !window.rect.contains(px, py) {
-                return Some(match button_at(frame, px, py) {
-                    Some(button) => Hit::Button(window.id, button),
-                    // The top band of the titlebar resizes; the rest of the bar drags.
-                    None if resizable && geometry::in_top_grip(frame, grips, px, py) => {
-                        Hit::Resize(window.id)
-                    }
-                    None => Hit::Titlebar(window.id),
-                });
-            }
-            if resizable && in_resize_grip(window.rect, grips, window.decorated(), px, py) {
-                return Some(Hit::Resize(window.id));
-            }
-            return Some(Hit::Client(window.id));
+        let mut index = self.index.borrow_mut();
+        if index.prepare(self) {
+            index
+                .candidates(px, py)
+                .iter()
+                .find_map(|&at| self.hit_window(&self.windows[at as usize], px, py))
+        } else {
+            self.hit_linear(px, py)
         }
-        None
+    }
+
+    fn hit_linear(&self, px: f64, py: f64) -> Option<Hit> {
+        self.windows
+            .iter()
+            .rev()
+            .filter(|window| window.workspace == self.current && !window.minimized)
+            .find_map(|window| self.hit_window(window, px, py))
+    }
+
+    /// What `window` alone answers at the point; `None` lets the windows beneath answer.
+    fn hit_window(&self, window: &Managed, px: f64, py: f64) -> Option<Hit> {
+        // Grip depths follow the scale of the output the window is on.
+        let grips = self.grips_for_rect(window.rect);
+        // A maximized or fullscreen window cannot be resized from its edges, so its frame
+        // corners, handles and client-edge grips are not resize zones: the press falls
+        // through to the client or to whatever lies beneath (#547).
+        let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
+        // A client-side window (CSD or no-frame hint) draws its own controls. Its content is
+        // never a resize zone, so the client's own corners, scrollbars and buttons get the
+        // press; resize starts only on the outside ring around the client rect.
+        if window.client_side {
+            if window.rect.contains(px, py) {
+                return Some(Hit::Client(window.id));
+            }
+            if resizable && geometry::ring_edge_at(window.rect, grips, px, py).is_some() {
+                return Some(Hit::Resize(window.id));
+            }
+            return None;
+        }
+        let frame = window.frame();
+        if !geometry::handle_reach(frame).contains(px, py) {
+            return None;
+        }
+        // Titlebar buttons win over every resize zone (KWin tests the titlebar before any border:
+        // `.vendor/kdecoration-master/src/decoration.cpp:209-212`).
+        if window.decorated()
+            && let Some(button) = button_at(frame, px, py)
+        {
+            return Some(Hit::Button(window.id, button));
+        }
+        // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
+        // so the corner test does not repeat it.
+        if resizable && geometry::corner_at_reached(frame, grips, px, py).is_some() {
+            return Some(Hit::Resize(window.id));
+        }
+        // Right and bottom handles reach outside the frame; the client never covers them.
+        if !frame.contains(px, py) {
+            if resizable {
+                return Some(Hit::Resize(window.id));
+            }
+            return None;
+        }
+        if window.decorated() && !window.rect.contains(px, py) {
+            return Some(match button_at(frame, px, py) {
+                Some(button) => Hit::Button(window.id, button),
+                // The top band of the titlebar resizes; the rest of the bar drags.
+                None if resizable && geometry::in_top_grip(frame, grips, px, py) => {
+                    Hit::Resize(window.id)
+                }
+                None => Hit::Titlebar(window.id),
+            });
+        }
+        if resizable && in_resize_grip(window.rect, grips, window.decorated(), px, py) {
+            return Some(Hit::Resize(window.id));
+        }
+        return Some(Hit::Client(window.id));
     }
 
     /// Alt+Tab: raise the second-topmost visible window and return it.
@@ -1182,7 +1205,7 @@ impl WindowModel {
     /// Sets the client rect (origin and size) of a managed window.
     pub fn set_rect(&mut self, id: WindowId, rect: Rect) {
         // The live move path calls this on every sub-pixel step; an unchanged rect must not churn
-        // the revision, or a stationary pointer would lose its cached hit each event.
+        // the revision, or every event would discard the hit index.
         if !self
             .get(id)
             .is_some_and(|window| window.rect != rect || matches!(window.mode, Mode::Snapped(_)))

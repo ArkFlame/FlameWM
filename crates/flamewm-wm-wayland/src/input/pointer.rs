@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, PointerHandle, RelativeMotionEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -1343,7 +1342,6 @@ impl State {
         let location = Point::from((x, y));
         self.pointer = location;
         self.raw_pointer = location;
-        invalidate_managed_hit();
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;
         self.update_pointer_focus(location, target.focus, monotonic_msec());
@@ -1643,8 +1641,6 @@ impl State {
         self.pointer = location;
         self.raw_pointer = location;
         self.pointer_hit = None;
-        // A warp is a scene change outside the motion path: never answer from the old point.
-        invalidate_managed_hit();
         self.request_cursor_paint();
         true
     }
@@ -1767,11 +1763,10 @@ impl State {
                 })
             }
             SceneItem::Managed(id) => {
-                // One cached classification per point per model generation: an unchanged point
-                // does not rebuild every frame rectangle in the stack. Surface focus, popups and
-                // input regions are still resolved below by the live scene walk.
-                let hit =
-                    (*managed.get_or_insert_with(|| cached_managed_hit(&self.model, location)))?;
+                // One classification per walk, answered by the model's spatial index.
+                // Surface focus, popups and input regions are still resolved below by the
+                // live scene walk.
+                let hit = (*managed.get_or_insert_with(|| self.model.hit(location.x, location.y)))?;
                 let hit_id = match hit {
                     Hit::Button(window, _)
                     | Hit::Titlebar(window)

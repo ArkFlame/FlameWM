@@ -14,7 +14,6 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::utils::IsAlive;
 use smithay::wayland::pointer_constraints::with_pointer_constraint;
 
-use super::hit_cache::invalidate_managed_hit;
 use super::pointer::{capture_owner_generation, generation_is_stale};
 use super::*;
 use crate::model::{Mode, Rect, WindowId};
@@ -670,7 +669,6 @@ impl State {
                 self.pointer = inside;
                 self.raw_pointer = inside;
                 self.pointer_hit = None;
-                invalidate_managed_hit();
                 self.request_cursor_paint();
             }
         }

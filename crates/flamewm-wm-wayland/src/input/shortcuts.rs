@@ -1,6 +1,5 @@
 //! Shortcut actions: dispatch table, media routing, maximize and focus cycling.
 
-use super::hit_cache::invalidate_managed_hit;
 use super::*;
 use flamewm_api::output_brightness::is_panel_connector;
 use flamewm_control_dbus::ControlSignal;
@@ -408,7 +407,6 @@ impl State {
                 self.pointer = smithay::utils::Point::from((centre_x, centre_y));
                 self.raw_pointer = self.pointer;
                 self.pointer_hit = None;
-                invalidate_managed_hit();
                 self.request_cursor_paint();
                 self.resolve_pointer_hover();
             }

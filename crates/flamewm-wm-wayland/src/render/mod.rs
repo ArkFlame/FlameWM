@@ -2240,10 +2240,7 @@ fn scene_elements_with(
                         && let Some(frame_now) = frame_now
                     {
                         let hovered_button = *hovered_button.get_or_insert_with(|| {
-                            crate::input::hover_managed_hit(&state.model, state.pointer)
-                                .unwrap_or_else(|| {
-                                    state.model.hit(state.pointer.x, state.pointer.y)
-                                })
+                            state.model.hit(state.pointer.x, state.pointer.y)
                         });
                         // A cell-grid client may commit a buffer shorter than its configured size. Paint
                         // the frame body behind the client over its full extent, so no desktop shows
