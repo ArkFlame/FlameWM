@@ -580,6 +580,9 @@ fn place_in_category(
 }
 
 #[cfg(test)]
+mod bench_downloads;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

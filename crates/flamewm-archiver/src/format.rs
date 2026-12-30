@@ -44,9 +44,8 @@ impl Format {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        Self::from_name(&name).ok_or_else(|| ArchiveError::Unsupported(path.display().to_string()))
+            .unwrap_or_default();
+        Self::from_name(name).ok_or_else(|| ArchiveError::Unsupported(path.display().to_string()))
     }
 
     /// `name` without its archive suffix, when the name carries one.
@@ -63,7 +62,12 @@ impl Format {
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        let (_, format) = SUFFIXES.iter().find(|(suffix, _)| name.ends_with(suffix))?;
+        // ASCII case-insensitive suffix test on the bytes: no lowercased copy of the name.
+        let (_, format) = SUFFIXES.iter().find(|(suffix, _)| {
+            name.len()
+                .checked_sub(suffix.len())
+                .is_some_and(|cut| name.as_bytes()[cut..].eq_ignore_ascii_case(suffix.as_bytes()))
+        })?;
         Some(*format)
     }
 }

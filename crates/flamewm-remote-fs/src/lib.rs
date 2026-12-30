@@ -22,3 +22,6 @@ pub use client::{Config, HostKeyPrompt, ListEvent, RemoteFs, Reply, TransferEven
 pub use entry::{Entry, Kind};
 pub use error::Error;
 pub use url::{Protocol, Url};
+
+#[cfg(test)]
+mod bench_remote;

@@ -315,15 +315,28 @@ pub fn fold_wildcard(pattern: &str) -> Vec<char> {
 /// point, so it runs in O(name * pattern) worst case and never recurses.
 #[must_use]
 pub fn wildcard_matches(pattern: &[char], name: &str) -> bool {
-    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    // An ASCII name folds byte for byte, so it is matched in place; only other names need a buffer.
+    if name.is_ascii() {
+        let name = name.as_bytes();
+        wildcard_at(pattern, name.len(), |at| {
+            char::from(name[at].to_ascii_lowercase())
+        })
+    } else {
+        let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+        wildcard_at(pattern, name.len(), |at| name[at])
+    }
+}
+
+/// The greedy matcher over a folded name of `len` characters read through `at`.
+fn wildcard_at(pattern: &[char], len: usize, at: impl Fn(usize) -> char) -> bool {
     let (mut p, mut n) = (0usize, 0usize);
     let (mut star, mut mark): (Option<usize>, usize) = (None, 0);
-    while n < name.len() {
+    while n < len {
         if p < pattern.len() && pattern[p] == '*' {
             star = Some(p);
             mark = n;
             p += 1;
-        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == at(n)) {
             p += 1;
             n += 1;
         } else if let Some(s) = star {
