@@ -23,6 +23,7 @@ rust-toolchain.toml
 scripts/
 tools/
 ui/
+@exec scripts/clippy-report
 @exec scripts/check-xwayland-startup-logs
 @exec scripts/tests/session-keyring.sh
 @exec scripts/test-isolated

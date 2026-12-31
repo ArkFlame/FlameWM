@@ -10,4 +10,7 @@ flamewm_cargo_lock_acquire() {
     flock 200
   fi
   export FLAMEWM_CARGO_LOCK_HELD=1
+  # This shell alone holds the lock: a test child that outlives Cargo (an xmessage
+  # window, a daemon) would otherwise keep fd 200 and block every later build.
+  cargo() { command cargo "$@" 200>&-; }
 }

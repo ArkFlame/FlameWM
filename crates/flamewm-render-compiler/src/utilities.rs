@@ -777,12 +777,13 @@ mod tests {
     /// shadows row hidden on Wayland, 0957c3bec; the unused style rules removed, 5dae070c7).
     /// Re-pinned 1_001_453 / 0xbb70_632c_8fc3_794b -> 1_001_453 / 0x804c_6558_0a7f_f79b for the
     /// window shadows row shown directly in the Desktop Windows card.
+    /// Re-pinned for the 0.2.106 Settings changes (taskbar entry titles row).
     #[test]
     fn settings_document_digest_is_pinned() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_029_233, 4_884_057_538_500_219_236)
+            (1_032_311, 11_017_764_465_646_119_302)
         );
     }
 

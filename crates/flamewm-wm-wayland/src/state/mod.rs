@@ -784,7 +784,8 @@ pub struct State {
     pub(crate) pointer_controls: flamewm_api::pointer_controls::PointerControls,
     /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges, as on X11.
     pub(crate) workspace_wrap: bool,
-    /// `switchWorkspaceOnEdgeDrag`: default off; edge snapping keeps priority unless enabled.
+    /// `switchWorkspaceOnEdgeDrag`: default on; an edge with a neighbouring desktop switches
+    /// instead of snapping.
     pub(crate) switch_workspace_on_edge_drag: bool,
     /// `shakeToLocate`: enlarges the cursor on a shake and restores it when the window ends.
     pub(crate) shake: crate::input::shake_locate::ShakeState,

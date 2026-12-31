@@ -210,7 +210,7 @@ pub struct ProductSettings {
     pub switcher_all_workspaces: bool,
     /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges (default on).
     pub workspace_wrap: bool,
-    /// `switchWorkspaceOnEdgeDrag`: dragging a window to a screen edge switches workspace (default off).
+    /// `switchWorkspaceOnEdgeDrag`: dragging a window to a screen edge switches workspace (default on).
     pub switch_workspace_on_edge_drag: bool,
     /// Automatically mount remembered filesystems at login and on hotplug.
     pub automount: bool,
@@ -546,7 +546,7 @@ impl Default for ProductSettings {
             workspace_osd: false,
             switcher_all_workspaces: false,
             workspace_wrap: true,
-            switch_workspace_on_edge_drag: false,
+            switch_workspace_on_edge_drag: true,
             automount: true,
             weather_location: String::new(),
             weather_units: "celsius".to_owned(),

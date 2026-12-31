@@ -125,7 +125,7 @@ fn switcher_all_workspaces_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
 }
 
 fn switch_workspace_on_edge_drag_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
-    setting_bool(snapshot, "switchWorkspaceOnEdgeDrag", false)
+    setting_bool(snapshot, "switchWorkspaceOnEdgeDrag", true)
 }
 
 /// Pure mapping from a settings snapshot to `showContentWhileDragging`.
@@ -356,19 +356,19 @@ mod switch_workspace_edge_drag_tests {
     use super::*;
 
     #[test]
-    fn switch_workspace_on_edge_drag_defaults_off_and_requires_boolean_true() {
+    fn switch_workspace_on_edge_drag_defaults_on_and_a_boolean_overrides_it() {
         let mut snapshot = SettingsSnapshot::new(1);
-        assert!(!switch_workspace_on_edge_drag_from_snapshot(&snapshot));
+        assert!(switch_workspace_on_edge_drag_from_snapshot(&snapshot));
         snapshot.values.insert(
             "switchWorkspaceOnEdgeDrag".into(),
-            SettingValue::Text("true".into()),
-        );
-        assert!(!switch_workspace_on_edge_drag_from_snapshot(&snapshot));
-        snapshot.values.insert(
-            "switchWorkspaceOnEdgeDrag".into(),
-            SettingValue::Boolean(true),
+            SettingValue::Text("false".into()),
         );
         assert!(switch_workspace_on_edge_drag_from_snapshot(&snapshot));
+        snapshot.values.insert(
+            "switchWorkspaceOnEdgeDrag".into(),
+            SettingValue::Boolean(false),
+        );
+        assert!(!switch_workspace_on_edge_drag_from_snapshot(&snapshot));
     }
 }
 

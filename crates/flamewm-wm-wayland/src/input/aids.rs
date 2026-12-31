@@ -49,7 +49,7 @@ impl Aids {
             switch_workspace_on_edge_drag: setting_bool(
                 snapshot,
                 "switchWorkspaceOnEdgeDrag",
-                false,
+                true,
             ),
             hot_corners: hot_corners_from_snapshot(snapshot),
             pointer: PointerControls::from_snapshot(snapshot),

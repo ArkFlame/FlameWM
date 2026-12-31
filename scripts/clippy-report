@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Lists every workspace clippy error once, in the CI container. Check-only on purpose: it runs on all
+# cores and --keep-going reports every broken crate in one pass. `cargo clippy --fix` fixes crates one
+# at a time and rechecks each target, so it takes many times longer; do not use it on the workspace.
+# The target directory persists, so only changed crates are rechecked on the next run.
+set -euo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
+root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+git_dir="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"
+target="${FLAMEWM_CLIPPY_TARGET:-$HOME/.cache/flamewm-ci-target}"
+mkdir -p "$target"
+log="$target/clippy.log"
+status=0
+docker run --rm --init -u "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo \
+    -e CARGO_TARGET_DIR=/target -e PATH=/rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin \
+    -v "$root:$root" -v "$git_dir:$git_dir" -v "$target:/target" -v "${RUSTUP_HOME:-$HOME/.rustup}:/rustup:ro" \
+    -v "${CARGO_HOME:-$HOME/.cargo}/registry:/cargo/registry" -v /etc/passwd:/etc/passwd:ro -w "$root" \
+    flamewm-ci-local:jammy cargo clippy --keep-going --workspace --all-targets --all-features \
+    --message-format=short -- -D warnings >"$log" 2>&1 || status=$?
+grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$log" | sort -u || true
+grep -E '^error: (failed|could not)' "$log" | sort -u || true
+printf 'clippy exit %s, full log: %s\n' "$status" "$log"
+exit "$status"

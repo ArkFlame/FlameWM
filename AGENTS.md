@@ -89,6 +89,10 @@ Lessons:
 
 ## Build lock and clippy
 
+To list lint errors run `scripts/clippy-report` (check-only, all cores, every broken crate in one pass,
+persistent target). Never run `cargo clippy --fix` on the workspace: it fixes crates one at a time and
+rechecks every target, leaving all but one core idle.
+
 Never run builds, tests, or clippy in parallel. Workers never build; the orchestrator serializes
 all Cargo work. Cargo scripts acquire the machine-wide lock through `scripts/lib/cargo-lock.sh`
 (`/tmp/opencode/flamewm-cargo.lock`) and print `waiting for build lock` while queued. Full-workspace
