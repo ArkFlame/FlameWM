@@ -45,6 +45,11 @@ pub(crate) const CHOOSER_ACTIONS_H: f32 = 85.0;
 const CHOOSER_ROW_H: f32 = 40.0;
 
 /// Wheel notches arrive as the render layer's "scroll" action; text is "dx,dy" with dy<0 for up.
+/// Rows of the open menu, including the View Mode submenu: a press on one must not dismiss it.
+fn is_menu_action(action: &str) -> bool {
+    action.starts_with("explorer.menu") || action.starts_with("explorer.view.")
+}
+
 fn wheel_dy(e: &UiActionEvent) -> f32 {
     e.text
         .as_deref()
@@ -570,7 +575,7 @@ impl ExplorerApp {
             return;
         }
         // Inline renames commit when the pointer goes down elsewhere; the overflow button handles its own toggle.
-        if e.phase == UiActionPhase::Press && !action.starts_with("explorer.menu") {
+        if e.phase == UiActionPhase::Press && !is_menu_action(action) {
             if matches!(self.edit, Some(EditMode::Rename | EditMode::PlaceName)) {
                 let content = self.field.text.clone();
                 if matches!(self.edit, Some(EditMode::PlaceName)) {
@@ -1015,8 +1020,15 @@ impl ExplorerApp {
             "explorer.view.thumbnails" => {
                 self.set_view_mode(prefs::ViewMode::Thumbnails);
                 self.view_menu_open = false;
+                self.context = None;
+                self.menu_overflow = false;
             }
-            "explorer.view.details" => self.set_view_mode(prefs::ViewMode::Details),
+            "explorer.view.details" => {
+                self.set_view_mode(prefs::ViewMode::Details);
+                self.view_menu_open = false;
+                self.context = None;
+                self.menu_overflow = false;
+            }
             "explorer.menu" => {
                 // The overflow button toggles: a second click on it closes the menu.
                 if self.context.is_some() && self.menu_overflow {

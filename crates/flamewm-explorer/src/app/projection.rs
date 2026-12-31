@@ -997,7 +997,7 @@ impl ExplorerApp {
             },
         )?;
         doc.text_ref(
-            "menu-viewmode",
+            "menu-viewmode-label",
             if self.view_mode == prefs::ViewMode::Details {
                 "View Mode: Details ›"
             } else {
