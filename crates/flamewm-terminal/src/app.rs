@@ -50,6 +50,12 @@ const CELL_WIDTH_RATIO: f32 = 0.6;
 
 const CELL_HEIGHT_RATIO: f32 = 1.25;
 
+/// Logical cell size whose product with `scale` is a whole number of device pixels.
+fn cell_metrics(size: f32, scale: f32) -> (f32, f32) {
+    let snap = |ratio: f32| (size * scale * ratio).round().max(1.0) / scale;
+    (snap(CELL_WIDTH_RATIO), snap(CELL_HEIGHT_RATIO))
+}
+
 /// Rows the largest UI pool can show: one tab bar plus grid rows.
 pub const MAX_GRID_ROWS: usize = TIERS[TIERS.len() - 1].rows - 1;
 
@@ -150,6 +156,8 @@ pub struct App {
     pub grid_rows: usize,
     /// Index into `TIERS` of the pool the window's document was built with.
     pub pool_tier: usize,
+    /// Device scale the cell size was computed for.
+    metrics_scale: f32,
     pub cell_w: f32,
     pub cell_h: f32,
     pub config: TerminalConfig,
@@ -254,6 +262,7 @@ impl App {
             cols: 80,
             grid_rows: 24,
             pool_tier: 0,
+            metrics_scale: 1.0,
             cell_w: 1.0,
             cell_h: 1.0,
             config,
@@ -312,10 +321,11 @@ impl App {
 
     /// Recomputes cell metrics from the font size.
     pub fn refresh_metrics(&mut self) {
-        // Whole pixels: the text backend hints advances to integer pixels, so a fractional pitch drifts across a row.
+        // Whole device pixels: the text backend hints advances to integer pixels, so any other pitch drifts across a
+        // row. At 125% a 12 px font advances 9 device px, not 7 logical px times 1.25.
         let size = f32::from(self.config.font_size);
-        self.cell_w = (size * CELL_WIDTH_RATIO).round().max(1.0);
-        self.cell_h = (size * CELL_HEIGHT_RATIO).round().max(1.0);
+        self.metrics_scale = flamewm_ui_x11::device_scale() as f32;
+        (self.cell_w, self.cell_h) = cell_metrics(size, self.metrics_scale);
     }
 
     pub fn reload_themes(&mut self) {
@@ -388,6 +398,13 @@ impl App {
     /// Lays out a held window size once a frame has passed since the last layout. Runs on every wake, so the timer
     /// armed by `window_resized` lands here. Returns whether the layout changed.
     pub fn flush_window_layout(&mut self) -> bool {
+        // The compositor publishes the scale once the window exists, and again when it moves outputs.
+        if flamewm_ui_x11::device_scale() as f32 != self.metrics_scale {
+            self.refresh_metrics();
+            self.pending_window = self.pending_window.or(Some(self.window));
+            self.layout_pending_window();
+            return true;
+        }
         if self.pending_window.is_none() {
             return false;
         }
@@ -681,3 +698,19 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::cell_metrics;
+
+    #[test]
+    fn cells_are_whole_device_pixels_at_every_scale() {
+        assert_eq!(cell_metrics(12.0, 1.0), (7.0, 15.0));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let (w, h) = cell_metrics(12.0, scale);
+            assert!(((w * scale).round() - w * scale).abs() < 1e-4);
+            assert!(((h * scale).round() - h * scale).abs() < 1e-4);
+        }
+        assert!((cell_metrics(12.0, 1.25).0 * 1.25 - 9.0).abs() < 1e-4);
+    }
+}

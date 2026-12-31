@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.109
+
+- Terminal: text no longer overlaps or runs ahead of the cursor at 125% scale. Cells are now a whole number of screen pixels.
+
 ## 0.2.108
 
 - Changed: folder previews in the Thumbnails view show up to four pictures inside the folder; Details keeps the plain folder icon.

@@ -69,6 +69,7 @@ fn test_app() -> App {
         cols: 80,
         grid_rows: 23,
         pool_tier: 0,
+        metrics_scale: 1.0,
         cell_w: 8.0,
         cell_h: 16.0,
         config: TerminalConfig::default(),
