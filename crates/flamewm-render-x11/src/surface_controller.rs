@@ -570,6 +570,10 @@ impl SurfaceController {
         span_trace.native_request((x, y, width.max(1) as i32, height.max(1) as i32));
         let display = self.display;
         let instance = self.instance_mut(id)?;
+        // The commit of a shown surface moves and resizes it in one request, after painting.
+        let place = move |display, window, width, height| unsafe {
+            XMoveResizeWindow(display, window, to_x(x), to_x(y), width, height);
+        };
         if size_changed {
             unsafe {
                 instance
@@ -578,7 +582,9 @@ impl SurfaceController {
                         &instance.document,
                         device_width,
                         device_height,
-                        instance.shown.then(|| (to_x(x), to_x(y))),
+                        instance
+                            .shown
+                            .then_some(&place as &dyn Fn(*mut Display, Window, u32, u32)),
                     )
                     .map_err(mark_x_error)?
             };

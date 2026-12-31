@@ -9,15 +9,15 @@ impl X11App {
     /// Any failure aborts before partial state; the error is never swallowed.
     ///
     /// The window changes only after the new frame is bound as its background, so the server
-    /// fills the resized window with it: no empty or stale frame. `origin` (device px) makes the
-    /// move part of the same request; a separate move would show the new size at the old position
-    /// (a growing bottom-anchored popup would cover the taskbar).
+    /// fills the resized window with it: no empty or stale frame. `place` moves and resizes in one
+    /// request (it belongs to the geometry owner); a separate move would show the new size at the
+    /// old position (a growing bottom-anchored popup would cover the taskbar).
     pub(crate) unsafe fn commit_geometry(
         &mut self,
         document: &RuntimeDocument,
         width: u32,
         height: u32,
-        origin: Option<(i32, i32)>,
+        place: Option<&dyn Fn(*mut Display, Window, u32, u32)>,
     ) -> Result<(), String> {
         let commit = GeometryCommit::new(width, height).map_err(|e| presenter_error(&e))?;
         if commit.width == self.width && commit.height == self.height {
@@ -33,19 +33,17 @@ impl X11App {
         }
         // Only a window on screen can flash. A hidden one keeps the plain order (resize, then paint):
         // deferring its paint left the next show without a frame.
-        if origin.is_none() {
+        if place.is_none() {
             unsafe { XResizeWindow(self.display, self.window, commit.width, commit.height) };
         }
         // A region paint copies straight to the window; only a full paint can be deferred.
         self.region_force_full = true;
-        self.defer_window_output = origin.is_some();
+        self.defer_window_output = place.is_some();
         let painted = unsafe { self.redraw(document) };
         self.defer_window_output = false;
         // Move even after a failed paint: the retained size is already the new one.
-        if let Some((x, y)) = origin {
-            unsafe {
-                XMoveResizeWindow(self.display, self.window, x, y, commit.width, commit.height)
-            };
+        if let Some(place) = place {
+            place(self.display, self.window, commit.width, commit.height);
         }
         if let Err(error) = painted {
             return Err(presenter_error(&error));
@@ -123,8 +121,8 @@ mod tests {
         let body = source.split_once("fn commit_geometry(").unwrap().1;
         let at = |needle: &str| body.find(needle).unwrap();
         let paint = at("self.redraw(document)");
-        let geometry = at("XMoveResizeWindow(");
-        assert!(at("self.defer_window_output = origin.is_some()") < paint);
+        let geometry = at("place(self.display");
+        assert!(at("self.defer_window_output = place.is_some()") < paint);
         assert!(paint < at("self.defer_window_output = false"));
         assert!(paint < geometry);
         assert!(geometry < at("self.present_scene()"));
