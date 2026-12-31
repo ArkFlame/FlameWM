@@ -2031,3 +2031,27 @@ fn forward_download(
         WorkerResult::RemoteDownloaded { local, result },
     );
 }
+
+#[cfg(test)]
+mod startup_artifact_tests {
+    // The app decodes this artifact before showing a window; a duplicate id fails here.
+    #[test]
+    fn compiled_ui_decodes_like_startup() {
+        super::decode_document(super::UI).expect("explorer UI decodes");
+    }
+}
+
+#[cfg(test)]
+mod grid_type_icon_tests {
+    // `.cell-name` is hidden in the grid, so a cell's fallback icon must not live inside it.
+    #[test]
+    fn every_grid_slot_has_its_own_type_icons() {
+        let doc = super::decode_document(super::UI).expect("explorer UI decodes");
+        for slot in [0, flamewm_explorer::ROW_SLOTS - 1] {
+            for kind in super::ROW_ICONS {
+                let id = format!("gico-{slot}-{kind}");
+                assert!(doc.layout_box_by_id(&id, (1280.0, 720.0)).is_some(), "{id}");
+            }
+        }
+    }
+}

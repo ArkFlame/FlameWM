@@ -65,6 +65,13 @@ fn main() {
         let entry = entry.expect("icon entry");
         println!("cargo:rerun-if-changed={}", entry.path().display());
         fs::copy(entry.path(), staged_icons.join(entry.file_name())).expect("stage icon");
+        // Grid cells draw the type glyphs at 64 px; give them their own raster size.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(kind) = name.strip_prefix("row-") {
+            let svg = fs::read_to_string(entry.path()).expect("read row icon");
+            let big = svg.replacen("<svg ", "<svg width=\"64\" height=\"64\" ", 1);
+            fs::write(staged_icons.join(format!("grid-{kind}")), big).expect("stage grid icon");
+        }
     }
     let compiled = compile_file(
         &staged.join("explorer.html"),
@@ -81,19 +88,7 @@ fn main() {
 }
 
 fn expand_row_slots(html: &str) -> String {
-    let start = html.find("<button id=\"row-0\"").expect("row-0 template");
-    let end = html[start..]
-        .find("</button>")
-        .map(|offset| start + offset + "</button>".len())
-        .expect("row-0 end");
-    let template = &html[start..end];
     let mut expanded = html.to_owned();
-    let insertion = expanded.find("</body>").expect("body end");
-    let mut rows = String::new();
-    for slot in 30..crate_row_slots() {
-        rows.push_str(&template.replace("-0", &format!("-{slot}")));
-    }
-    expanded.insert_str(insertion, &rows);
     for slot in 0..crate_row_slots() {
         let marker = format!("id=\"row-{slot}\"");
         let start = expanded.find(&marker).expect("row slot");
@@ -101,15 +96,24 @@ fn expand_row_slots(html: &str) -> String {
             .find("<span class=\"cell-name\">")
             .map(|offset| start + offset)
             .expect("row name cell");
+        let holder = format!("id=\"grid-icon-{slot}\">");
+        let icons: String = ["folder", "pdf", "source", "file"]
+            .iter()
+            .map(|kind| {
+                format!(
+                    "<img id=\"gico-{slot}-{kind}\" src=\"icons/grid-{kind}.svg\" alt=\"\" hidden>"
+                )
+            })
+            .collect();
+        assert!(expanded.contains(&holder), "grid icon slot");
+        expanded = expanded.replacen(&holder, &format!("{holder}{icons}"), 1);
+        let cell = expanded[start..]
+            .find("<span class=\"cell-name\">")
+            .map(|offset| start + offset)
+            .expect("row name cell");
         expanded.replace_range(
             cell..cell + "<span class=\"cell-name\">".len(),
             &format!("<span id=\"cell-{slot}\" class=\"cell-name\">"),
-        );
-        expanded.insert_str(
-            cell,
-            &format!(
-                "<span id=\"grid-name-{slot}\" class=\"grid-name\" hidden>Name</span><span id=\"grid-name-dim-{slot}\" class=\"grid-name name-dim\" hidden>Name</span>"
-            ),
         );
     }
     expanded

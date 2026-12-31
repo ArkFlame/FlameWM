@@ -56,7 +56,8 @@ button:active { background:var(--pressed-fill); }
 .entry { overflow:hidden; }
 .grid-preview { position:absolute; left:8px; top:4px; width:112px; height:96px; display:flex; align-items:center; justify-content:center; }
 .grid-preview img { max-width:96px; max-height:96px; }
-.grid-icon { position:absolute; left:8px; top:4px; width:112px; height:96px; }
+.grid-icon { position:absolute; left:8px; top:4px; width:112px; height:96px; display:flex; align-items:center; justify-content:center; }
+.grid-icon img { width:64px; height:64px; }
 .grid-name { position:absolute; left:4px; top:102px; width:120px; height:36px; padding:0 5px; display:flex; align-items:center; justify-content:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .head { color:var(--text); font-size:12px; }
 .cell-name { height:35px; flex-grow:1; min-width:0; padding-left:14px; display:flex; flex-direction:row; align-items:center; gap:12px; white-space:nowrap; overflow:hidden; }

@@ -116,6 +116,33 @@ fn image_vector_icon_and_launcher_rows_are_thumbnailable() {
 }
 
 #[test]
+fn unsupported_and_failed_images_keep_the_file_icon_fallback() {
+    let dir = temp_dir("fallback-icon");
+    let bmp = dir.join("debian-logo.bmp");
+    let broken_png = dir.join("broken.png");
+    fs::write(&bmp, b"BM").unwrap();
+    fs::write(&broken_png, b"not a png").unwrap();
+
+    let bmp_entry = entry_of(&bmp);
+    assert_eq!(
+        thumb_format(&bmp),
+        None,
+        "BMP is not a supported decoder format"
+    );
+    assert_eq!(crate::view::file_icon(&bmp_entry), "file");
+
+    let png_entry = entry_of(&broken_png);
+    let key = ThumbKey::of(&png_entry).expect("PNG is offered for thumbnail decoding");
+    assert_eq!(
+        render_thumbnail(&key),
+        None,
+        "decode failure is a cache miss"
+    );
+    assert_eq!(crate::view::file_icon(&png_entry), "file");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn png_header_gives_dimensions_without_decoding() {
     assert_eq!(
         header_dimensions(&PNG_1X1, ImageSourceFormat::Png),

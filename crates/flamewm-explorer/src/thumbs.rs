@@ -38,7 +38,8 @@ pub const MAX_SOURCE_PIXELS: u64 = 25_000_000;
 /// Decoded thumbnails kept in memory (256 x 1296 B is about 330 KB at 18 px, but `CACHE_BYTES` binds first, at about 200 entries).
 pub const CACHE_CAPACITY: usize = 256;
 /// Pixel bytes kept across all cached thumbnails (LRU evicts past this, so large edges can never grow the cache).
-pub const CACHE_BYTES: usize = 256 * 1024;
+// Must hold every visible grid cell (128 slots of up to 128x128 RGBA), or thumbnails evict each other.
+pub const CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum queued requests; visible row slots are the only producer, so overflow is a safety bound.
 pub const QUEUE_CAPACITY: usize = 64;
 /// Failed decodes kept in their own bounded map, keyed by path plus mtime and size. Failures cost no

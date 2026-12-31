@@ -131,6 +131,7 @@ struct SlotIds {
     ico_thumb: String,
     lock: String,
     ico: [String; ROW_ICONS.len()],
+    gico: [String; ROW_ICONS.len()],
 }
 /// Node ids for one Open With row.
 struct ChooserIds {
@@ -212,6 +213,7 @@ impl IdTables {
                     ico_thumb: format!("ico-{slot}-thumb"),
                     lock: format!("lock-{slot}"),
                     ico: ROW_ICONS.map(|kind| format!("ico-{slot}-{kind}")),
+                    gico: ROW_ICONS.map(|kind| format!("gico-{slot}-{kind}")),
                 })
                 .collect(),
             tabs: (0..TAB_SLOTS).map(|i| format!("tab-{i}")).collect(),
@@ -1746,7 +1748,7 @@ impl ExplorerApp {
                             || tab.selected_paths.contains(&entry.path)
                         {
                             self.theme.selected()
-                        } else if index % 2 == 0 {
+                        } else if grid || index % 2 == 0 {
                             self.theme.clear()
                         } else {
                             self.theme.row_alternate()
@@ -1880,21 +1882,33 @@ impl ExplorerApp {
             if bound[slot] != Some(id) {
                 let ok = doc.image_rgba8_shared(&ids.preview, format!("explorer-grid-{id}"), GRID_THUMB_SIZE, GRID_THUMB_SIZE, pixels).is_ok();
                 bound[slot] = ok.then_some(id);
-                if !ok { return self.show_type_icon(doc, slot, icon); }
+                if !ok {
+                    drop(bound);
+                    doc.visible(&ids.preview, false)?;
+                    return self.show_grid_type_icon(doc, slot, icon);
+                }
             }
             doc.visible(&ids.grid_icon, false)?;
             doc.visible(&ids.preview, true)?;
         } else {
-            let icon_id = ROW_ICONS.iter().zip(&ids.ico).find_map(|(kind, id)| (*kind == icon).then_some(id));
-            if let Some(icon_id) = icon_id {
-                doc.size(icon_id, 64.0, 64.0)?;
-                doc.position(icon_id, 32.0, 15.0)?;
-                doc.visible(icon_id, true)?;
-            }
             doc.visible(&ids.preview, false)?;
-            doc.visible(&ids.grid_icon, true)?;
+            self.show_grid_type_icon(doc, slot, icon)?;
         }
         doc.visible(&ids.lock, entry.locked)?;
+        Ok(())
+    }
+
+    fn show_grid_type_icon(
+        &self,
+        doc: &mut impl UiDocumentAccess,
+        slot: usize,
+        icon: &'static str,
+    ) -> Result<(), String> {
+        let ids = &IdTables::get().rows[slot];
+        doc.visible(&ids.grid_icon, true)?;
+        for (kind, icon_id) in ROW_ICONS.iter().zip(&ids.gico) {
+            doc.visible(icon_id, *kind == icon)?;
+        }
         Ok(())
     }
 
