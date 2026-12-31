@@ -29,7 +29,11 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
         }
         (
             IFACE_WINDOWS,
-            member @ ("ActivateWindow" | "MinimizeWindow" | "RestoreWindow" | "CloseWindow"),
+            member @ ("ActivateWindow"
+            | "MinimizeWindow"
+            | "RestoreWindow"
+            | "CloseWindow"
+            | "RequestWindowPreview"),
         ) => {
             expect_arity(call, 2)?;
             let window = WindowRef::new(
@@ -40,6 +44,7 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
                 "ActivateWindow" => ControlRequest::ActivateWindow(window),
                 "MinimizeWindow" => ControlRequest::MinimizeWindow(window),
                 "RestoreWindow" => ControlRequest::RestoreWindow(window),
+                "RequestWindowPreview" => ControlRequest::RequestWindowPreview(window),
                 _ => ControlRequest::CloseWindow(window),
             })
         }
@@ -341,6 +346,9 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
                 WireValue::StringArray(options.uris.clone()),
             ],
         ),
+        ControlRequest::RequestWindowPreview(window) => {
+            window_call("RequestWindowPreview", *window)
+        }
         ControlRequest::ActivateWindow(window) => window_call("ActivateWindow", *window),
         ControlRequest::MinimizeWindow(window) => window_call("MinimizeWindow", *window),
         ControlRequest::RestoreWindow(window) => window_call("RestoreWindow", *window),

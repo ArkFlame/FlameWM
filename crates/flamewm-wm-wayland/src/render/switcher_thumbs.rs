@@ -28,6 +28,8 @@ struct InFlight {
     mapping: GlesMapping,
     sync: SyncPoint,
     issued: std::time::Instant,
+    /// A tooltip picture: emitted on its own, never cached for the switcher.
+    tooltip: bool,
 }
 
 thread_local! {
@@ -44,7 +46,7 @@ pub(super) fn drop_in_flight() {
 /// Maps the readback in flight once its fence has signalled. True while it is still pending.
 fn collect_in_flight(
     renderer: &mut GlowRenderer,
-    store: impl FnOnce(WindowId, SwitcherThumb),
+    store: impl FnOnce(WindowId, SwitcherThumb, bool),
 ) -> bool {
     let Some(flight) = IN_FLIGHT.take() else {
         return false;
@@ -65,6 +67,7 @@ fn collect_in_flight(
                 generation: 0,
                 rgba: std::sync::Arc::new(pixels.to_vec()),
             },
+            flight.tooltip,
         ),
         Err(error) => {
             flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}");
@@ -76,6 +79,10 @@ fn collect_in_flight(
 /// Largest preview box in pixels. Matches the X11 path (`THUMB_MAX_W` / `THUMB_MAX_H`).
 const THUMB_MAX_W: u32 = 160;
 const THUMB_MAX_H: u32 = 100;
+
+/// Tooltip picture box: the card is wider than a switcher cell.
+const TOOLTIP_MAX_W: u32 = 288;
+const TOOLTIP_MAX_H: u32 = 160;
 
 /// Re-check cadence while a preview refresh waits out `MIN_REFRESH` (`control/switcher.rs`). One
 /// reactor timer per wait replaces a redraw requested on every frame until the refresh comes due.
@@ -122,8 +129,12 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
         return;
     };
     let refreshes_waiting = service.promote_switcher_refreshes(std::time::Instant::now());
-    if collect_in_flight(renderer, |id, thumb| {
-        service.store_switcher_thumb(id, thumb)
+    if collect_in_flight(renderer, |id, thumb, tooltip| {
+        if tooltip {
+            service.emit_window_preview(id, thumb)
+        } else {
+            service.store_switcher_thumb(id, thumb)
+        }
     }) {
         // The fence has not signalled: look again on the next frame.
         state.request_redraw();
@@ -134,7 +145,7 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
         let Some(id) = service.next_switcher_capture() else {
             break;
         };
-        match capture_window(state, renderer, id) {
+        match capture_window(state, renderer, id, (THUMB_MAX_W, THUMB_MAX_H)) {
             Ok(Some(flight)) => {
                 IN_FLIGHT.set(Some(flight));
                 issued = true;
@@ -142,6 +153,21 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
             Ok(None) => {}
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}");
+            }
+        }
+    }
+    if !issued && let Some(id) = service.take_window_preview() {
+        match capture_window(state, renderer, id, (TOOLTIP_MAX_W, TOOLTIP_MAX_H)) {
+            Ok(Some(flight)) => {
+                IN_FLIGHT.set(Some(InFlight {
+                    tooltip: true,
+                    ..flight
+                }));
+                issued = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: tooltip preview failed: {error}");
             }
         }
     }
@@ -161,6 +187,7 @@ fn capture_window(
     state: &State,
     renderer: &mut GlowRenderer,
     id: WindowId,
+    max: (u32, u32),
 ) -> Result<Option<InFlight>, Box<dyn std::error::Error>> {
     // A hidden window keeps the frame it had when last visible (control/switcher.rs ThumbCache).
     if state.model.is_hidden(id) {
@@ -172,19 +199,36 @@ fn capture_window(
     let (Ok(src_w), Ok(src_h)) = (u32::try_from(rect_w), u32::try_from(rect_h)) else {
         return Ok(None);
     };
-    let Some((width, height)) = thumb_fit(src_w, src_h) else {
-        return Ok(None);
-    };
-    let Some((_, top)) = state.toplevels.iter().find(|(known, _)| *known == id) else {
+    let Some((width, height)) = fit_in(src_w, src_h, max) else {
         return Ok(None);
     };
     let scale = f64::from(width) / f64::from(src_w);
-    let elements = surface_elements(renderer, top.wl_surface(), 0, 0, scale);
+    // Native toplevels first, then XWayland windows, whose buffers are in client-scale pixels.
+    let mut draw_scale = scale;
+    let elements = if let Some((_, top)) = state.toplevels.iter().find(|(known, _)| *known == id) {
+        surface_elements(renderer, top.wl_surface(), 0, 0, scale)
+    } else if let Some(surface) = state
+        .x11
+        .iter()
+        .find(|(known, _)| *known == id)
+        .and_then(|(_, window)| window.wl_surface())
+    {
+        x11_surface_elements(
+            renderer,
+            &surface,
+            0,
+            0,
+            scale,
+            state.xwayland_client_scale(),
+        )
+    } else {
+        return Ok(None);
+    };
     if elements.is_empty() {
         return Ok(None);
     }
     let size = Size::from((width as i32, height as i32));
-    let (mapping, sync) = issue_thumb_readback(renderer, &elements, size)?;
+    let (mapping, sync) = issue_thumb_readback(renderer, &elements, size, draw_scale)?;
     Ok(Some(InFlight {
         id,
         width,
@@ -192,6 +236,7 @@ fn capture_window(
         mapping,
         sync,
         issued: std::time::Instant::now(),
+        tooltip: false,
     }))
 }
 
@@ -229,6 +274,7 @@ fn issue_thumb_readback(
     renderer: &mut GlowRenderer,
     elements: &[Elem],
     size: Size<i32, Physical>,
+    scale: f64,
 ) -> Result<(GlesMapping, SyncPoint), Box<dyn std::error::Error>> {
     use smithay::backend::renderer::{Frame as _, Renderer as _};
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
@@ -238,7 +284,7 @@ fn issue_thumb_readback(
             Some(texture) => texture,
             None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
         };
-    let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
+    let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
     // One bind serves both the draw and the readback of the same framebuffer.
     let mut target = renderer.bind(&mut texture)?;
     tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
@@ -253,23 +299,29 @@ fn issue_thumb_readback(
     Ok((mapping, sync))
 }
 
+/// The switcher box (tests).
+#[cfg(test)]
+fn thumb_fit(src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+    fit_in(src_w, src_h, (THUMB_MAX_W, THUMB_MAX_H))
+}
+
 /// Aspect-fit a source size into the preview box. Never upscales: a source smaller than the box
 /// keeps its size. `None` for an empty source.
-fn thumb_fit(src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+fn fit_in(src_w: u32, src_h: u32, (max_w, max_h): (u32, u32)) -> Option<(u32, u32)> {
     if src_w == 0 || src_h == 0 {
         return None;
     }
-    if src_w <= THUMB_MAX_W && src_h <= THUMB_MAX_H {
+    if src_w <= max_w && src_h <= max_h {
         return Some((src_w, src_h));
     }
-    let scale_w = u64::from(THUMB_MAX_W) * u64::from(src_h);
-    let scale_h = u64::from(THUMB_MAX_H) * u64::from(src_w);
+    let scale_w = u64::from(max_w) * u64::from(src_h);
+    let scale_h = u64::from(max_h) * u64::from(src_w);
     if scale_w <= scale_h {
-        let h = (u64::from(src_h) * u64::from(THUMB_MAX_W) / u64::from(src_w)).max(1);
-        Some((THUMB_MAX_W, u32::try_from(h).unwrap_or(THUMB_MAX_H)))
+        let h = (u64::from(src_h) * u64::from(max_w) / u64::from(src_w)).max(1);
+        Some((max_w, u32::try_from(h).unwrap_or(max_h)))
     } else {
-        let w = (u64::from(src_w) * u64::from(THUMB_MAX_H) / u64::from(src_h)).max(1);
-        Some((u32::try_from(w).unwrap_or(THUMB_MAX_W), THUMB_MAX_H))
+        let w = (u64::from(src_w) * u64::from(max_h) / u64::from(src_h)).max(1);
+        Some((u32::try_from(w).unwrap_or(max_w), max_h))
     }
 }
 
@@ -338,5 +390,18 @@ mod tests {
         assert_eq!(take_sized(&mut slots, (0, 1)), None, "oldest evicted");
         assert_eq!(take_sized(&mut slots, (1, 1)), Some(1));
         assert_eq!(take_sized(&mut slots, (100, 1)), Some(100));
+    }
+}
+
+impl State {
+    /// One tooltip picture on the next frame. A locked session asks for nothing.
+    pub(crate) fn request_window_preview(&mut self, id: WindowId) {
+        if !previews_allowed(self.session_locked) {
+            return;
+        }
+        if let Some(service) = &self.control {
+            service.want_window_preview(id);
+            self.request_redraw();
+        }
     }
 }

@@ -59,6 +59,11 @@ pub enum ControlSignal {
         selected: u32,
         entries: Vec<SwitcherEntry>,
     },
+    /// Reply to `RequestWindowPreview`: one picture of one window, for the taskbar tooltip.
+    WindowPreview {
+        window_id: u64,
+        entry: SwitcherEntry,
+    },
     ShortcutsChanged {
         revision: u64,
     },
@@ -201,6 +206,11 @@ pub fn encode_signal(signal: &ControlSignal) -> WireSignal {
             interface: IFACE_ROOT.to_owned(),
             member: "SessionResumed".to_owned(),
             args: Vec::new(),
+        },
+        ControlSignal::WindowPreview { window_id, entry } => WireSignal {
+            interface: IFACE_ROOT.to_owned(),
+            member: "WindowPreview".to_owned(),
+            args: vec![WireValue::U64(*window_id), switcher_entry_wire_value(entry)],
         },
         ControlSignal::WindowSwitcherChanged {
             open,
@@ -376,6 +386,13 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
         (IFACE_ROOT, "SessionResumed") => {
             expect_arity(call, 0)?;
             Ok(ControlSignal::SessionResumed)
+        }
+        (IFACE_ROOT, "WindowPreview") => {
+            expect_arity(call, 2)?;
+            Ok(ControlSignal::WindowPreview {
+                window_id: required_u64(&call.args[0], "windowId")?,
+                entry: switcher_entry(&call.args[1])?,
+            })
         }
         (IFACE_ROOT, "WindowSwitcherChanged") => {
             expect_arity(call, 4)?;

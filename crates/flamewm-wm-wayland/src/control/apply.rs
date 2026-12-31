@@ -23,6 +23,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         }
         Command::Maximize(id) => state.toggle_maximize_id(id),
         Command::Close(id) => state.close_window(id),
+        Command::Preview(id) => state.request_window_preview(id),
         Command::Spawn(argv) => {
             if let Some((program, args)) = argv.split_first() {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();

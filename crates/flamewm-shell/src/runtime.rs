@@ -281,6 +281,9 @@ pub struct ShellRuntime {
     switcher: Option<crate::switcher::SwitcherFrame>,
     /// Alt+Tab preview pixels by WM generation; references in a snapshot resolve against it.
     switcher_thumbs: crate::switcher::SwitcherThumbCache,
+    /// Latest tooltip picture and the window it shows.
+    pub(crate) tip_preview: Option<(u64, crate::switcher::SwitcherPreview)>,
+    tip_preview_serial: u64,
     /// Raw form of the last applied Alt+Tab signal; an equal repeat is skipped before resolution.
     switcher_applied: Option<crate::switcher::AppliedSwitcher>,
     /// Battery alert state: plug transitions and low or critical charge while on battery.

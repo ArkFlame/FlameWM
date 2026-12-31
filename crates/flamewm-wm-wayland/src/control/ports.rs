@@ -84,6 +84,11 @@ impl WindowPort for WaylandDesktop {
         ))
     }
 
+    fn request_preview(&mut self, window: WindowRef) -> FlameResult<()> {
+        self.require_window(window)?;
+        self.queue(Command::Preview(window.id))
+    }
+
     fn move_window_to_output(&mut self, window: WindowRef, output: &OutputId) -> FlameResult<()> {
         let snapshot = self.get(window)?;
         let areas = self.base_work_areas()?;

@@ -14,8 +14,10 @@ pub const HIDE_LINGER: Duration = Duration::from_millis(150);
 pub const CARD_GAP: i32 = 8;
 /// Card width in CSS px (scaled by the output's UI scale).
 pub const CARD_WIDTH: i32 = 300;
-/// Card height in CSS px (scaled by the output's UI scale).
-pub const CARD_HEIGHT: i32 = 212;
+/// Title-only card height in CSS px (scaled by the output's UI scale).
+pub const CARD_HEIGHT: i32 = 32;
+/// What the card adds around the window picture: title row, gap, bottom inset and rims.
+pub const CARD_PREVIEW_CHROME: i32 = 43;
 
 /// What the shell must do on this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,9 +119,16 @@ impl TipHover {
 /// strip, and stays inside `screen`. The authored CSS size and gap are multiplied by `scale`, the
 /// logical px per CSS px of the card (callers pass the document scale over the device scale).
 #[must_use]
-pub fn card_rect(button: Rect, strip: Rect, edge: PanelEdge, screen: Rect, scale: f32) -> Rect {
+pub fn card_rect(
+    button: Rect,
+    strip: Rect,
+    edge: PanelEdge,
+    screen: Rect,
+    scale: f32,
+    css_height: i32,
+) -> Rect {
     let width = scaled(CARD_WIDTH, scale);
-    let height = scaled(CARD_HEIGHT, scale);
+    let height = scaled(css_height, scale);
     let gap = scaled(CARD_GAP, scale);
     let (x, y) = match edge {
         PanelEdge::Bottom => (
@@ -290,7 +299,7 @@ mod tests {
     #[test]
     fn bottom_panel_card_sits_above_the_strip_centred_on_the_button() {
         let button = Rect::new(500, 1040, 120, 36);
-        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.0);
+        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.0, CARD_HEIGHT);
         assert_eq!(card.width, CARD_WIDTH);
         assert_eq!(card.height, CARD_HEIGHT);
         assert_eq!(card.y, STRIP.y - CARD_GAP - CARD_HEIGHT);
@@ -300,18 +309,18 @@ mod tests {
     #[test]
     fn card_scales_with_the_output_at_125_percent() {
         let button = Rect::new(500, 1040, 120, 36);
-        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25);
+        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25, CARD_HEIGHT);
         assert_eq!(card.width, 375);
-        assert_eq!(card.height, 265);
-        assert_eq!(card.y, STRIP.y - 10 - 265);
+        assert_eq!(card.height, 40);
+        assert_eq!(card.y, STRIP.y - 10 - 40);
         assert_eq!(card.x + card.width / 2, button.x + button.width / 2);
     }
 
     #[test]
     fn card_keeps_fractional_125_percent_extent_inside_the_screen() {
         let button = Rect::new(1880, 1040, 40, 36);
-        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25);
-        assert_eq!((card.width, card.height), (375, 265));
+        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25, CARD_HEIGHT);
+        assert_eq!((card.width, card.height), (375, 40));
         assert_eq!(card.right(), SCREEN.right());
     }
 
@@ -319,7 +328,7 @@ mod tests {
     fn top_panel_card_sits_below_the_strip() {
         let button = Rect::new(500, 4, 120, 36);
         let strip = Rect::new(400, 0, 600, 44);
-        let card = card_rect(button, strip, PanelEdge::Top, SCREEN, 1.0);
+        let card = card_rect(button, strip, PanelEdge::Top, SCREEN, 1.0, CARD_HEIGHT);
         assert_eq!(card.y, strip.bottom() + CARD_GAP);
     }
 
@@ -327,22 +336,43 @@ mod tests {
     fn side_panels_place_the_card_beside_the_strip() {
         let button = Rect::new(0, 300, 48, 60);
         let strip = Rect::new(0, 280, 48, 500);
-        let left = card_rect(button, strip, PanelEdge::Left, SCREEN, 1.0);
+        let left = card_rect(button, strip, PanelEdge::Left, SCREEN, 1.0, CARD_HEIGHT);
         assert_eq!(left.x, strip.right() + CARD_GAP);
         assert_eq!(left.y + left.height / 2, button.y + button.height / 2);
         let right_strip = Rect::new(1872, 280, 48, 500);
         let right_button = Rect::new(1872, 300, 48, 60);
-        let right = card_rect(right_button, right_strip, PanelEdge::Right, SCREEN, 1.0);
+        let right = card_rect(
+            right_button,
+            right_strip,
+            PanelEdge::Right,
+            SCREEN,
+            1.0,
+            CARD_HEIGHT,
+        );
         assert_eq!(right.x, right_strip.x - CARD_GAP - CARD_WIDTH);
     }
 
     #[test]
     fn card_is_clamped_inside_the_screen_at_both_ends() {
         let left_button = Rect::new(0, 1040, 40, 36);
-        let card = card_rect(left_button, STRIP, PanelEdge::Bottom, SCREEN, 1.0);
+        let card = card_rect(
+            left_button,
+            STRIP,
+            PanelEdge::Bottom,
+            SCREEN,
+            1.0,
+            CARD_HEIGHT,
+        );
         assert_eq!(card.x, 0);
         let right_button = Rect::new(1900, 1040, 20, 36);
-        let card = card_rect(right_button, STRIP, PanelEdge::Bottom, SCREEN, 1.0);
+        let card = card_rect(
+            right_button,
+            STRIP,
+            PanelEdge::Bottom,
+            SCREEN,
+            1.0,
+            CARD_HEIGHT,
+        );
         assert_eq!(card.right(), SCREEN.right());
     }
 }

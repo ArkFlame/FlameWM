@@ -165,6 +165,15 @@ impl ShellRuntime {
     /// slot's `title`, built from the same slot mapping clicks use, so the tooltip card and the
     /// title cannot disagree. `None` when the slot is empty.
     #[must_use]
+    /// The window behind task button `slot`, if it has one.
+    pub(crate) fn task_window_for_slot_on_output(
+        &self,
+        slot: usize,
+        output: &flamewm_api::OutputId,
+    ) -> Option<flamewm_api::WindowRef> {
+        self.task_states_on(output).get(slot)?.window
+    }
+
     pub fn task_tooltip_for_slot_on_output(
         &self,
         slot: usize,

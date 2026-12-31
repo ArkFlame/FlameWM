@@ -456,6 +456,32 @@ impl Service {
         open
     }
 
+    /// Remembers the one window the taskbar tooltip wants a picture of.
+    pub(crate) fn want_window_preview(&self, id: WindowId) {
+        self.preview_wanted.set(Some(id));
+    }
+
+    pub(crate) fn take_window_preview(&self) -> Option<WindowId> {
+        self.preview_wanted.take()
+    }
+
+    /// Sends the tooltip picture. The shell matches it to its hover by window id.
+    pub(crate) fn emit_window_preview(&self, id: WindowId, thumb: SwitcherThumb) {
+        let signal = ControlSignal::WindowPreview {
+            window_id: id,
+            entry: SwitcherEntry {
+                title: String::new(),
+                app_id: String::new(),
+                thumb: Some(thumb),
+                minimised: false,
+                other_workspace: false,
+            },
+        };
+        if let Err(error) = self.server.emit_signal_owned(signal) {
+            flamewm_api::diag_eprintln!("flamewm-wayland: preview signal failed: {error}");
+        }
+    }
+
     /// Next window whose preview the render path should capture, or `None` when none is queued.
     pub(crate) fn next_switcher_capture(&self) -> Option<WindowId> {
         self.switcher.borrow_mut().as_mut()?.pending.pop_front()

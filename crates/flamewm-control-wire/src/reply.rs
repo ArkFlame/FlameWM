@@ -214,8 +214,13 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
         )
         | (
             IFACE_WINDOWS,
-            "ActivateWindow" | "MinimizeWindow" | "RestoreWindow" | "CloseWindow"
-            | "MoveToWorkspace" | "MoveToOutput",
+            "ActivateWindow"
+            | "MinimizeWindow"
+            | "RestoreWindow"
+            | "CloseWindow"
+            | "MoveToWorkspace"
+            | "MoveToOutput"
+            | "RequestWindowPreview",
         )
         | (IFACE_APPLICATIONS, "LaunchApplication") => {
             expect_reply_arity(reply, 0)?;

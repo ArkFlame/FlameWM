@@ -335,7 +335,7 @@ impl SwitcherPreview {
 
     /// Document source key. A non-zero generation is the WM's content identity, so it names the
     /// pixels without re-hashing them and lets identical previews share one upload.
-    fn source(&self) -> String {
+    pub(crate) fn source(&self) -> String {
         if self.generation != 0 {
             return format!(
                 "switcher-thumb-{}x{}-g{}",
@@ -354,7 +354,7 @@ impl SwitcherPreview {
 }
 
 /// Takes one thumb's pixels as a preview, leaving the entry as a metadata-only reference.
-fn take_preview(thumb: &mut SwitcherThumb) -> Option<SwitcherPreview> {
+pub(crate) fn take_preview(thumb: &mut SwitcherThumb) -> Option<SwitcherPreview> {
     // The WM's buffer moves into the preview without a copy; the entry keeps an empty buffer.
     let pixels = std::mem::take(&mut thumb.rgba);
     let expected = u64::from(thumb.width)

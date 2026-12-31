@@ -48,6 +48,8 @@ impl ShellRuntime {
             session_locked: false,
             switcher: None,
             switcher_thumbs: Default::default(),
+            tip_preview: None,
+            tip_preview_serial: 0,
             switcher_applied: None,
             power_alerts: crate::power_alerts::PowerAlertTracker::default(),
         }
@@ -218,6 +220,15 @@ impl ShellRuntime {
             // An external lock (logind, a hotkey, another client) must not leave Start, a context menu or
             // a quick-control popup mapped and interactive over the locked session. The same close
             // transaction as `CloseStart`; it is idempotent when nothing is open.
+            ControlSignal::WindowPreview { window_id, entry } => {
+                let mut thumb = entry.thumb.clone();
+                if let Some(mut preview) = thumb.as_mut().and_then(crate::switcher::take_preview) {
+                    // The sender does not number tooltip pictures; the image key needs one.
+                    self.tip_preview_serial += 1;
+                    preview.generation = u64::MAX - self.tip_preview_serial;
+                    self.tip_preview = Some((*window_id, preview));
+                }
+            }
             ControlSignal::SessionLocked => {
                 self.session_locked = true;
                 self.controls.push_back(ShellControl::CloseStart);

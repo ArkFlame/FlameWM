@@ -389,6 +389,7 @@ impl Service {
             scale_checked_at: std::cell::Cell::new(None),
             scale_parse: std::sync::Arc::default(),
             thumbs: RefCell::new(ThumbCache::default()),
+            preview_wanted: Default::default(),
             started: Instant::now(),
             publish_pending: std::cell::Cell::new(false),
             mirror_generation: std::cell::Cell::new(0),

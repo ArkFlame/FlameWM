@@ -86,6 +86,11 @@ pub trait WindowPort {
     fn set_outer_geometry(&mut self, window: WindowRef, geometry: Rect) -> FlameResult<()>;
     fn work_area(&self, window: WindowRef) -> FlameResult<Rect>;
     fn output(&self, window: WindowRef) -> FlameResult<OutputId>;
+    /// Asks for one picture of `window`, delivered as a `WindowPreview` signal. Backends without
+    /// capture send nothing and the tooltip stays title-only.
+    fn request_preview(&mut self, _window: WindowRef) -> FlameResult<()> {
+        Ok(())
+    }
     /// Moves `window` to the connected output `output`, keeping its place relative to the work
     /// area it left and fitting it inside the target work area. Maximized windows fill the target.
     fn move_window_to_output(&mut self, _window: WindowRef, _output: &OutputId) -> FlameResult<()> {

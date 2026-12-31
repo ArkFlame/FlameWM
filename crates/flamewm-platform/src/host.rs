@@ -542,6 +542,11 @@ impl<E: EnginePorts> PlatformHost<E> {
             .move_window(&mut self.engine, window, index, expected_revision)
     }
 
+    pub fn request_window_preview(&mut self, window: WindowRef) -> FlameResult<()> {
+        self.windows.get(&self.engine, window)?;
+        self.engine.request_preview(window)
+    }
+
     /// Moves a managed window to a connected output; the backend owns the geometry policy.
     pub fn move_window_to_output(
         &mut self,

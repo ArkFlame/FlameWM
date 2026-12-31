@@ -174,6 +174,8 @@ pub enum Command {
     Restore(WindowId),
     Maximize(WindowId),
     Close(WindowId),
+    /// One tooltip picture of a window (`request_window_preview`).
+    Preview(WindowId),
     SwitchWorkspace(usize),
     MoveToWorkspace(WindowId, usize),
     /// Starts a program through `State::spawn`, so `XWayland` clients get the compositor's `DISPLAY`.
@@ -295,6 +297,8 @@ pub struct Service {
     scale_parse: Arc<Mutex<service::ScaleParse>>,
     /// Alt+Tab previews, kept across opens and bounded (see `ThumbCache`).
     thumbs: RefCell<ThumbCache>,
+    /// Window the shell asked a tooltip picture of; the next frame takes it.
+    preview_wanted: std::cell::Cell<Option<WindowId>>,
     started: Instant,
     /// Set whenever the mirror changed, cleared by the publish in `after_dispatch`. A change seen by
     /// `turn` (which builds the mirror too) must still be announced, so the flag outlives `turn`.

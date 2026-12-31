@@ -102,6 +102,8 @@ pub enum ControlRequest {
         app: DesktopAppId,
         options: ApplicationLaunchOptions,
     },
+    /// One picture of a window for the taskbar tooltip; answered by `WindowPreview`.
+    RequestWindowPreview(WindowRef),
     ActivateWindow(WindowRef),
     MinimizeWindow(WindowRef),
     RestoreWindow(WindowRef),
@@ -418,6 +420,9 @@ impl Dispatcher {
             ControlRequest::MinimizeWindow(window) => unit(host.minimize_window(window))?,
             ControlRequest::RestoreWindow(window) => unit(host.restore_window(window))?,
             ControlRequest::CloseWindow(window) => unit(host.close_window(window))?,
+            ControlRequest::RequestWindowPreview(window) => {
+                unit(host.request_window_preview(window))?
+            }
             ControlRequest::GetSettings => ControlResponse::Settings(host.settings_snapshot()),
             ControlRequest::ApplySettings(transaction) => {
                 ControlResponse::Settings(host.apply_settings(&transaction)?)

@@ -1448,6 +1448,7 @@ const CONTROL_SIGNAL_RULES: &[(&str, &str)] = &[
         "ClipboardHistoryRequested",
     ),
     (flamewm_control_core::IFACE_ROOT, "WindowSwitcherChanged"),
+    (flamewm_control_core::IFACE_ROOT, "WindowPreview"),
 ];
 
 /// Starts one session-bus connection on a worker. The reactor thread never runs the blocking open:

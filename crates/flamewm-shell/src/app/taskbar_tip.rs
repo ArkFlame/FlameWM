@@ -29,6 +29,9 @@ struct ShownTip {
     slot: usize,
     text: String,
     rect: Rect,
+    window: Option<flamewm_api::WindowRef>,
+    /// Card height in CSS px; taller once the picture is in.
+    height: i32,
 }
 
 impl TaskbarTipStage {
@@ -100,7 +103,7 @@ impl ShellLoop {
             return;
         };
         let text = self.shell.task_tooltip_for_slot_on_output(slot, &output);
-        let placed = self.task_tip_rect(runtime, panel, &output, slot);
+        let placed = self.task_tip_rect(runtime, panel, &output, slot, tooltip::CARD_HEIGHT);
         let (Some(text), Some((rect, scale))) = (text, placed) else {
             self.dismiss_taskbar_tip(runtime);
             return;
@@ -131,6 +134,7 @@ impl ShellLoop {
                 apply_surface_glass(document, settings, "taskbar-tip")?;
             }
             document.text("taskbar-tip-text", card)?;
+            document.visible("taskbar-tip-preview", false)?;
             Ok(())
         });
         if let Err(error) = outcome {
@@ -142,7 +146,20 @@ impl ShellLoop {
         }
         let _ = runtime.show(surface);
         let _ = runtime.redraw(surface);
-        self.taskbar_tip.shown = Some(ShownTip { slot, text, rect });
+        let window = self.shell.task_window_for_slot_on_output(slot, &output);
+        self.shell.tip_preview = None;
+        if let Some(window) = window {
+            self.submit(flamewm_control_core::ControlRequest::RequestWindowPreview(
+                window,
+            ));
+        }
+        self.taskbar_tip.shown = Some(ShownTip {
+            slot,
+            text,
+            rect,
+            window,
+            height: tooltip::CARD_HEIGHT,
+        });
     }
 
     /// A shown card follows its button. Changed text is written in place. A moved card is shown
@@ -159,7 +176,8 @@ impl ShellLoop {
             return;
         };
         let text = self.shell.task_tooltip_for_slot_on_output(slot, &output);
-        let placed = self.task_tip_rect(runtime, panel, &output, slot);
+        let height = shown.height;
+        let placed = self.task_tip_rect(runtime, panel, &output, slot, height);
         let (Some(text), Some((rect, _))) = (text, placed) else {
             self.dismiss_taskbar_tip(runtime);
             return;
@@ -176,6 +194,68 @@ impl ShellLoop {
             let _ =
                 runtime.with_document(surface, |document| document.text("taskbar-tip-text", card));
             shown.text = text;
+        }
+        self.apply_tip_preview(runtime, surface, panel, &output, slot);
+    }
+
+    /// Grows the card and paints the picture once it arrives for the hovered window.
+    fn apply_tip_preview(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        surface: SurfaceHandle,
+        panel: SurfaceHandle,
+        output: &OutputId,
+        slot: usize,
+    ) {
+        let Some(window) = self
+            .taskbar_tip
+            .shown
+            .as_ref()
+            .filter(|shown| shown.height == tooltip::CARD_HEIGHT)
+            .and_then(|shown| shown.window)
+        else {
+            return;
+        };
+        if self.shell.tip_preview.as_ref().map(|(id, _)| *id) != Some(window.id) {
+            return;
+        }
+        let Some((_, picture)) = self.shell.tip_preview.take() else {
+            return;
+        };
+        let height = picture.height as i32 + tooltip::CARD_PREVIEW_CHROME;
+        let Some((rect, _)) = self.task_tip_rect(runtime, panel, output, slot, height) else {
+            return;
+        };
+        let _ = runtime.move_resize(
+            surface,
+            rect.x,
+            rect.y,
+            rect.width.max(1) as u32,
+            rect.height.max(1) as u32,
+        );
+        let outcome = runtime.with_document(surface, |document| {
+            document.image_rgba8_shared(
+                "taskbar-tip-preview",
+                picture.source(),
+                picture.width,
+                picture.height,
+                std::sync::Arc::clone(&picture.pixels),
+            )?;
+            document.size(
+                "taskbar-tip-preview",
+                picture.width as f32,
+                picture.height as f32,
+            )?;
+            document.visible("taskbar-tip-preview", true)
+        });
+        if let Err(error) = outcome {
+            flamewm_api::diag_eprintln!("flamewm-shell: taskbar tip preview failed: {error:?}");
+            return;
+        }
+        let _ = runtime.redraw(surface);
+        if let Some(shown) = self.taskbar_tip.shown.as_mut() {
+            shown.rect = rect;
+            shown.height = height;
         }
     }
 
@@ -217,6 +297,7 @@ impl ShellLoop {
         panel: SurfaceHandle,
         output: &OutputId,
         slot: usize,
+        height: i32,
     ) -> Option<(Rect, f32)> {
         let snapshot = self.shell.snapshot();
         let placement = snapshot
@@ -243,7 +324,7 @@ impl ShellLoop {
             display.shell_scale_percent,
         ));
         let screen = display.geometry;
-        let rect = tooltip::card_rect(button, strip, placement.edge, screen, size_scale);
+        let rect = tooltip::card_rect(button, strip, placement.edge, screen, size_scale, height);
         Some((rect, scale))
     }
 }
