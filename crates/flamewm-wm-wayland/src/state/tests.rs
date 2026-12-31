@@ -38,6 +38,17 @@ fn clearing_focus_requests_xwayland_restack() {
     assert!(!focus_needs_restack(None, None, false));
 }
 
+/// The Docks' X stacking depends on the seat keyboard focus (`scene::cover_active_on`), so
+/// `set_focus` must restack after it moves the keyboard, or the taskbar stays clickable over a game.
+#[test]
+fn set_focus_restacks_after_the_keyboard_moves() {
+    let source = include_str!("focus.rs");
+    let body = &source[source.find("pub fn set_focus(").expect("set_focus")..];
+    let moved = body.find("keyboard.set_focus(").expect("keyboard focus");
+    let restack = body.find("sync_xwayland_stacking()").expect("restack");
+    assert!(moved < restack);
+}
+
 /// One connector that cannot be set up is skipped; only zero outputs is fatal.
 #[test]
 fn zero_outputs_is_fatal_and_one_of_two_is_not() {

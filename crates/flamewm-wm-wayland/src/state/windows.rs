@@ -149,6 +149,7 @@ impl State {
             surface_window_cache: RefCell::default(),
             next_id: 1,
             focused: None,
+            unclicked_focus: None,
             foreign_toplevels,
             foreign_toplevel_handles: HashMap::new(),
             shortcuts,

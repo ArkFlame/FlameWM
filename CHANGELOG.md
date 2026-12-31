@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.2.111
+
+- Fixed: the Start menu and Meta+Space box no longer refit and repaint on every keystroke.
+- Fixed: popups draw their new size before showing it, so searching no longer flashes an empty panel over the taskbar.
+- Fixed: clicking a window after switching workspace gives it the keyboard again.
+- Fixed: the taskbar no longer takes clicks under a fullscreen window.
+
 ## 0.2.110
 
 - Fixed: the scroll wheel works while the mouse is moving in Chromium-based browsers, qmmp and other X11 apps.

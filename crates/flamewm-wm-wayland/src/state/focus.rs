@@ -316,17 +316,18 @@ impl State {
         self.apply_focus_geometry(previous, id);
         let keyboard = self.seat.get_keyboard();
         let surface = id.and_then(|id| self.window_wl_surface(id));
-        if focus_needs_restack(previous, id, stack_changed) {
+        let mut keyboard_moved = false;
+        if !pinned && let Some(keyboard) = keyboard {
+            keyboard_moved = keyboard.current_focus() != surface;
+            keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        }
+        // After the keyboard moved: whether a fullscreen cover hides the Docks reads the seat focus
+        // (`scene::cover_active_on`), so an earlier restack leaves the taskbar above the game in X.
+        if keyboard_moved || focus_needs_restack(previous, id, stack_changed) {
             self.sync_xwayland_stacking();
         }
-        if !pinned {
-            if let Some(keyboard) = keyboard {
-                let serial = SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, surface, serial);
-            }
-            if let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
-                self.set_x11_input_focus(&window);
-            }
+        if !pinned && let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
+            self.set_x11_input_focus(&window);
         }
         // The model focus moved (keyboard focus only when not pinned): the old window's lock or
         // confine lets go, and the pointer re-syncs, releasing any capture the layer now holds.
@@ -340,6 +341,22 @@ impl State {
         // Repaint now. A focus change with an outstanding configure must not wait for the client's
         // commit: the geometry hold keeps a size-changing window's old frame until it draws the new size.
         self.request_redraw();
+    }
+
+    /// A press or tap on a window's content: activates it and makes sure its client has the
+    /// keyboard. `set_focus` alone is silent when the seat already focuses the surface, so a
+    /// window focused by `refocus` gets a leave and a fresh enter on its first click.
+    pub(crate) fn focus_on_click(&mut self, id: WindowId) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let surface = self.window_wl_surface(id);
+            let seat_on_window = surface.is_some() && keyboard.current_focus() == surface;
+            // A lock or a layer pin moves the seat off the window, so this never fires under one.
+            if click_needs_reenter(self.unclicked_focus, id, seat_on_window) {
+                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            }
+        }
+        self.unclicked_focus = None;
+        self.set_focus(Some(id));
     }
 
     /// Keeps the keyboard on the lock surface while locked.
@@ -429,6 +446,7 @@ impl State {
         }
         let next = self.model.visible_top_first_iter().next();
         self.set_focus(next);
+        self.unclicked_focus = next;
         if hidden_grab.is_some() {
             self.resolve_pointer_hover();
         }
@@ -466,6 +484,8 @@ impl State {
             let serial = SERIAL_COUNTER.next_serial();
             keyboard.set_focus(self, surface, serial);
         }
+        // Hover focus can (de)activate a fullscreen cover, which moves the Docks in X stacking.
+        self.sync_xwayland_stacking();
         if let Some(window) = self.x11_window(id).cloned() {
             self.set_x11_input_focus(&window);
         }
@@ -485,6 +505,27 @@ impl State {
         if let Some(id) = current {
             self.apply_geometry(id);
         }
+    }
+}
+
+/// Whether a click must send the keyboard enter again: only the first click on an automatically
+/// focused window that the seat already focuses. Later clicks never cause a leave (menus stay).
+fn click_needs_reenter(unclicked: Option<WindowId>, id: WindowId, seat_on_window: bool) -> bool {
+    seat_on_window && unclicked == Some(id)
+}
+
+#[cfg(test)]
+mod click_focus_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unclicked_focused_window_is_re_entered() {
+        assert!(click_needs_reenter(Some(1), 1, true));
+        // A seat on another surface gets its enter from `set_focus`.
+        assert!(!click_needs_reenter(Some(1), 1, false));
+        // Another window, or one already clicked, is left alone.
+        assert!(!click_needs_reenter(Some(2), 1, true));
+        assert!(!click_needs_reenter(None, 1, true));
     }
 }
 

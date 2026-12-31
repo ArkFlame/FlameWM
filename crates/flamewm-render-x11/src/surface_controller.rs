@@ -574,7 +574,12 @@ impl SurfaceController {
             unsafe {
                 instance
                     .app
-                    .commit_geometry(&instance.document, device_width, device_height)
+                    .commit_geometry(
+                        &instance.document,
+                        device_width,
+                        device_height,
+                        instance.shown.then(|| (to_x(x), to_x(y))),
+                    )
                     .map_err(mark_x_error)?
             };
         }
@@ -618,7 +623,7 @@ impl SurfaceController {
             )
         };
         x_request_checked(status, "XMoveResizeWindow")?;
-        unsafe { app.commit_geometry(document, width, height) }
+        unsafe { app.commit_geometry(document, width, height, None) }
     }
 
     /// Moves every active slide to `now`: one native move per changed pixel, the exact anchored

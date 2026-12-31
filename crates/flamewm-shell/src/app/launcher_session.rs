@@ -313,8 +313,11 @@ impl ShellLoop {
             document.surface_padding("launcher-popup", padding)?;
             launcher.project_at(document, model, loader, icon_px)
         })?;
-        if output.is_none() {
+        // Recorded on open too: the open path measures the popup itself.
+        let reshaped = self.launcher.note_fit(padding);
+        if output.is_none() && reshaped {
             if let Err(error) = self.surfaces.refit_launcher(runtime) {
+                self.launcher.forget_fit();
                 flamewm_api::diag_eprintln!(
                     "flamewm-shell: launcher refit failed (nonfatal): {error}"
                 );

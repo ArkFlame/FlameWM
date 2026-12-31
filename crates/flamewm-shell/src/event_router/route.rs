@@ -771,10 +771,11 @@ impl ShellLoop {
                     if let Some(view) = back {
                         self.start_model.view = view;
                     }
+                    let before = self.start_search_rows();
                     self.start_query.pop();
                     self.start_selection.reset();
                     self.start_scroll = 0;
-                    self.project_start(runtime)?;
+                    self.project_start_query(runtime, before)?;
                 }
                 "\u{1b}" => {
                     if let Some(view) = crate::projection::view_after_back(
@@ -800,10 +801,11 @@ impl ShellLoop {
                 // path; its typed copy must not also land in the query.
                 " " if self.start_session_keyboard_row().is_some() => {}
                 value if !value.is_empty() => {
+                    let before = self.start_search_rows();
                     if extend_start_query(&mut self.start_query, value) {
                         self.start_selection.reset();
                         self.start_scroll = 0;
-                        self.project_start(runtime)?;
+                        self.project_start_query(runtime, before)?;
                     }
                 }
                 _ => {}

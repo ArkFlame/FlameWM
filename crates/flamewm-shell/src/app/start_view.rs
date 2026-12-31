@@ -210,6 +210,34 @@ impl ShellLoop {
         self.project_start_selection_inner(runtime, true, true)
     }
 
+    /// Visible result rows of an active search, `None` while the query is blank. In search
+    /// mode this alone decides the popup geometry.
+    pub(crate) fn start_search_rows(&self) -> Option<usize> {
+        (!self.start_query.trim().is_empty()).then(|| {
+            projection::start_program_row_count(
+                &self.start_model,
+                self.start_category,
+                &self.start_query,
+            )
+            .min(async_projection::START_APP_SLOT_COUNT)
+        })
+    }
+
+    /// [`Self::project_start`] for a typed query edit; `before` is [`Self::start_search_rows`]
+    /// taken before the edit. While the popup geometry is unchanged the refit is skipped: it
+    /// re-reads the device scale, re-measures, resizes and re-raises the popup on every key.
+    pub(crate) fn project_start_query(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        before: Option<usize>,
+    ) -> Result<(), UiBackendError> {
+        self.project_start_documents(runtime)?;
+        if before.is_none() || before != self.start_search_rows() {
+            self.refit_start_surface(runtime);
+        }
+        self.project_start_selection_inner(runtime, true, true)
+    }
+
     /// [`Self::project_start`] for a caller that presents the group itself right after: it
     /// skips the refit, which would otherwise resize, re-raise and repaint the already open
     /// rail and flyout a second time on every category hover.
@@ -273,9 +301,10 @@ impl ShellLoop {
                 &self.start_query,
             ))
         };
+        // A search (`None`) has no flyout: unmap it before the rail resizes under it.
         if flyout_content
             .as_ref()
-            .is_some_and(|content| self.start_flyout_note.is_stale(content))
+            .is_none_or(|content| self.start_flyout_note.is_stale(content))
         {
             self.surfaces
                 .hide_start_flyout(runtime)

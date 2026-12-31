@@ -168,6 +168,10 @@ impl X11App {
         scale: f32,
         backdrop_radius: u32,
     ) {
+        // The new-size mask must not clip the old-size window; `commit_geometry` applies it.
+        if self.defer_window_output {
+            return;
+        }
         let Some(bridge) = self.xshape.as_ref() else {
             return;
         };

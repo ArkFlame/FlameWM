@@ -270,6 +270,9 @@ pub(crate) struct X11App {
     pub(crate) node_backdrops: surface_backdrop::NodeBackdropCache,
     /// Initial stand-alone window stays unmapped until the first complete scene copy.
     initial_map_pending: bool,
+    /// Set by `commit_geometry` while it paints the new-size frame: the window still has its old
+    /// geometry, so the paint stays in the backbuffer (no copy, map, shape or flush).
+    defer_window_output: bool,
     pub(crate) pointer_button: Option<u32>,
     /// Last pointer position inside this window (window px). Re-tested after relayout/scroll so
     /// hover follows the item under a still pointer. None when the pointer is outside.
@@ -830,6 +833,7 @@ impl X11App {
                 .map(window_backdrop::WindowBackdropState::new),
             node_backdrops: Default::default(),
             initial_map_pending: initially_visible,
+            defer_window_output: false,
             pointer_button: None,
             pointer_pos: None,
             pending_hover: Default::default(),

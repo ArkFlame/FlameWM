@@ -720,6 +720,9 @@ impl State {
         keyboard.set_focus(self, surface, serial);
         if changed {
             self.on_keyboard_focus_changed(previous);
+            // A layer or popup taking or returning the keyboard moves the Docks over or under a
+            // fullscreen game (`scene::cover_active_on`); X stacking must follow the drawn order.
+            self.sync_xwayland_stacking();
         }
     }
 

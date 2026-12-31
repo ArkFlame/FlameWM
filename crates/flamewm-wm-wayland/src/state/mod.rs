@@ -698,6 +698,9 @@ pub struct State {
         HashMap<WindowId, (ForeignToplevelHandle, ToplevelFacts, ToplevelFacts)>,
     pub next_id: WindowId,
     pub focused: Option<WindowId>,
+    /// Window given focus by `refocus` (workspace switch, minimise, close) and not clicked since.
+    /// Its client may have missed the keyboard enter, so the first click sends it again.
+    pub(crate) unclicked_focus: Option<WindowId>,
     pub shortcuts: Shortcuts,
     pub pointer: Point<f64, Logical>,
     /// Last position a backend reported. Equals `pointer` unless a pointer lock keeps the cursor

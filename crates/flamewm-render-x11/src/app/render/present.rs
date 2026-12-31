@@ -237,6 +237,10 @@ impl X11App {
     }
 
     pub(crate) unsafe fn present_scene(&mut self) -> Result<(), String> {
+        // A geometry commit presents after the window has its new geometry.
+        if self.defer_window_output {
+            return Ok(());
+        }
         // The first presentation maps the window, so its span is the window's first paint.
         let _first_paint = self
             .initial_map_pending

@@ -37,7 +37,7 @@ impl State {
     /// unless the scene owns the point.
     pub(super) fn press_focus_at(&mut self, hit: Option<Hit>, scene_hit: bool) {
         match touch_focus_window(hit) {
-            Some(id) => self.set_focus(Some(id)),
+            Some(id) => self.focus_on_click(id),
             None if !scene_hit => self.set_focus(None),
             None => {}
         }

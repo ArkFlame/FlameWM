@@ -459,7 +459,7 @@ impl State {
                         self.begin_pointer_grab(grab);
                     }
                 }
-                Some(Hit::Client(id)) => self.set_focus(Some(id)),
+                Some(Hit::Client(id)) => self.focus_on_click(id),
                 None if !scene_hit => self.set_focus(None),
                 None => {}
             }
@@ -472,7 +472,7 @@ impl State {
             && matches!(button, BTN_RIGHT | BTN_MIDDLE)
             && let Some(Hit::Client(id)) = managed_hit
         {
-            self.set_focus(Some(id));
+            self.focus_on_click(id);
         }
 
         // Clicks on decorations are consumed by the compositor; only client areas see them.

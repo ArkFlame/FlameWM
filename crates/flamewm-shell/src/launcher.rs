@@ -99,6 +99,8 @@ pub struct LauncherState {
     /// closed or already claimed. Keying by the popup lease sequence stops a claim
     /// from another session from consuming this one's activation.
     armed_generation: Option<u64>,
+    /// Popup geometry inputs last measured: shown rows and surface padding bits.
+    fitted: Option<(usize, Option<u32>)>,
 }
 
 impl Default for LauncherState {
@@ -115,6 +117,7 @@ impl Default for LauncherState {
             recents_path: None,
             order: None,
             armed_generation: None,
+            fitted: None,
         }
     }
 }
@@ -176,6 +179,18 @@ impl LauncherState {
             query.clear();
             true
         });
+    }
+
+    /// Records the popup geometry about to be measured; true when it differs from the last
+    /// one, so only then is a refit (re-measure, resize, full repaint) needed.
+    pub fn note_fit(&mut self, padding: Option<f32>) -> bool {
+        let shape = (self.count.min(LAUNCHER_ROWS), padding.map(f32::to_bits));
+        self.fitted.replace(shape) != Some(shape)
+    }
+
+    /// Drops the recorded geometry after a failed refit, so the next projection retries.
+    pub fn forget_fit(&mut self) {
+        self.fitted = None;
     }
 
     /// Records the device-pixel icon edge for the output the launcher opens
@@ -745,6 +760,20 @@ mod tests {
             recorded.attribute("launcher-row-2", "aria-selected"),
             Some("true")
         );
+    }
+
+    #[test]
+    fn refit_is_needed_only_when_shown_rows_or_padding_change() {
+        let mut state = LauncherState::default();
+        state.count = LAUNCHER_ROWS + 5;
+        assert!(state.note_fit(None));
+        state.count = LAUNCHER_ROWS;
+        assert!(!state.note_fit(None), "same shown rows");
+        state.count = 2;
+        assert!(state.note_fit(None));
+        assert!(state.note_fit(Some(8.0)));
+        state.forget_fit();
+        assert!(state.note_fit(Some(8.0)));
     }
 
     #[test]
