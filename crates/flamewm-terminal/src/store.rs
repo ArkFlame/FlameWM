@@ -547,7 +547,7 @@ mod tests {
         let defaults = TerminalConfig::from_toml("").unwrap();
         assert_eq!(defaults, TerminalConfig::default());
         let parsed = TerminalConfig::from_toml(
-            "theme = \"Nord\"\nfont_size = 99\nscrollback = 50\ncursor_style = \"bar\"\n",
+            "theme = \"Nord\"\nfont_size = 99\nscrollback = 50\ncursor_style = \"underline\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -557,7 +557,7 @@ mod tests {
                 parsed.scrollback,
                 parsed.cursor_style.as_str()
             ),
-            ("Nord", 40, 50, "bar")
+            ("Nord", 40, 50, "underline")
         );
         let round = TerminalConfig::from_toml(&parsed.to_toml()).unwrap();
         assert_eq!(round, parsed);

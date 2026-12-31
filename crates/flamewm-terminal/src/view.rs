@@ -910,6 +910,22 @@ mod tests {
     }
 
     #[test]
+    fn cursor_movement_over_unchanged_spaces_rebuilds_its_row() {
+        let p = palette();
+        let mut screen = Screen::new(20, 6, 100);
+        let mut cache = RunCache::default();
+        let options = opts(true);
+        let before = cache.update(&mut screen, &p, &options).to_vec();
+
+        feed(&mut screen, b"   ");
+
+        let after = cache.update(&mut screen, &p, &options).to_vec();
+        assert_eq!(cache.rebuilt, 1);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]));
+        assert!(Arc::ptr_eq(&before[1], &after[1]));
+    }
+
+    #[test]
     fn unchanged_rows_are_shared_allocations() {
         let p = palette();
         let mut screen = Screen::new(10, 4, 100);

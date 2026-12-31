@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.108
+
+- Changed: folder previews in the Thumbnails view show up to four pictures inside the folder; Details keeps the plain folder icon.
+- Fixed: a row that only partly fits in the file list is drawn partly, with its pictures, instead of being hidden.
+- Changed: the terminal cursor is a block by default.
+
 ## 0.2.107
 
 - Fixed: folder thumbnails show a folder with its pictures, and video thumbnails have visible film strips.

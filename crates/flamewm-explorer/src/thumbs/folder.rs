@@ -1,4 +1,5 @@
-//! Shallow directory previews assembled from a bounded set of child images.
+//! Shallow directory previews: up to four child images tiled inside a folder, as Plasma's
+//! `directorythumbnail` does.
 
 use crate::thumbs::THUMB_SIZE;
 use std::fs;
@@ -7,11 +8,14 @@ use std::time::SystemTime;
 
 use super::{ThumbKey, render_thumbnail_at};
 
-const CHILD_LIMIT: usize = 3;
+const TILES: usize = 2;
+const CHILD_LIMIT: usize = TILES * TILES;
 const SCAN_LIMIT: usize = 32;
+const TAB: [u8; 4] = [114, 131, 153, 255];
+const BODY: [u8; 4] = [138, 158, 181, 255];
 
-/// Builds a folder preview from up to three direct child images. Scanning is non-recursive and
-/// stops once the bounded candidate list has been collected.
+/// Builds a folder preview from direct child images. Scanning is non-recursive and stops once
+/// the bounded candidate list has been collected. `None` keeps the plain folder icon.
 #[must_use]
 #[allow(dead_code)] // wrapper used by tests
 pub fn render(path: &Path) -> Option<Vec<u8>> {
@@ -34,9 +38,7 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
     }
     candidates.sort_by_key(std::fs::DirEntry::file_name);
     let edge = edge as usize;
-    let inner = edge * 5 / 8;
     let mut canvas = vec![0; edge * edge * 4];
-    // Folder body with a tab, so a folder never reads as a plain stack of pictures.
     fill(
         &mut canvas,
         edge,
@@ -49,8 +51,12 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
         [edge / 16, edge / 5, edge * 15 / 16, edge * 7 / 8],
         BODY,
     );
-    let mut drawn = false;
-    for (index, entry) in candidates.iter().enumerate().rev() {
+    let gap = (edge / 64).max(1);
+    let (grid_left, grid_top) = (edge / 8, edge * 9 / 32);
+    let tile_w = (edge * 3 / 4 - gap) / TILES;
+    let tile_h = (edge * 17 / 32 - gap) / TILES;
+    let mut drawn = 0;
+    for entry in &candidates {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -59,32 +65,27 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
             modified: metadata.modified().ok().or(Some(SystemTime::UNIX_EPOCH)),
             size: metadata.len(),
         };
-        let Some(pixels) = render_thumbnail_at(&key, inner as u32, &mut || true).ready_pixels()
+        let Some(pixels) = render_thumbnail_at(&key, tile_w as u32, &mut || true).ready_pixels()
         else {
             continue;
         };
-        // The first child lands on top, centred; later ones peek out above and beside it.
-        let step = index * (edge / 16).max(1);
-        let (left, top) = (
-            (edge - inner) / 2 + step,
-            (edge * 9 / 32).saturating_sub(step),
-        );
-        for y in 0..inner.min(edge - top) {
-            for x in 0..inner.min(edge - left) {
-                let src = (y * inner + x) * 4;
+        let left = grid_left + drawn % TILES * (tile_w + gap);
+        let top = grid_top + drawn / TILES * (tile_h + gap);
+        // The child is letterboxed in a square; a tile shows its vertical middle.
+        let skip = (tile_w - tile_h) / 2;
+        for y in 0..tile_h {
+            for x in 0..tile_w {
+                let src = ((skip + y) * tile_w + x) * 4;
                 let dst = ((top + y) * edge + left + x) * 4;
                 if pixels.get(src + 3).is_some_and(|alpha| *alpha != 0) {
                     canvas[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
-                    drawn = true;
                 }
             }
         }
+        drawn += 1;
     }
-    drawn.then_some(canvas)
+    (drawn > 0).then_some(canvas)
 }
-
-const TAB: [u8; 4] = [150, 34, 40, 255];
-const BODY: [u8; 4] = [196, 48, 54, 255];
 
 fn fill(canvas: &mut [u8], edge: usize, [left, top, right, bottom]: [usize; 4], color: [u8; 4]) {
     for y in top..bottom {

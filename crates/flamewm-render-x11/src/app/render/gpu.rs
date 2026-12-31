@@ -349,22 +349,6 @@ impl X11App {
                 ..
             } => {
                 let (x, y, width, height) = snap_device_rect(*rect, scale);
-                // XRender blits an image only when it is wholly visible; a cut blit is skipped.
-                let device = Rect {
-                    x: x as f32,
-                    y: y as f32,
-                    width: width as f32,
-                    height: height as f32,
-                };
-                if visible_under(device, stack) != Visible::Whole {
-                    return Some(FrameSource::Image {
-                        x,
-                        y,
-                        width: 0,
-                        height: 0,
-                        rgba: Vec::new(),
-                    });
-                }
                 let (_, src_w, src_h, _, pixels) = document.image_for_node(*node)?;
                 // The XRender blit's own conversion: decoded pixels become premultiplied ARGB32
                 // words, so the GPU composites the same colours. Tint is the same default too.

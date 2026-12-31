@@ -204,8 +204,6 @@ impl X11App {
                 };
                 // Canonical scene target: XRender/Xft paint onto the scene
                 // backbuffer; composited path uses PictOpOver with true alpha.
-                // XRender ignores the GC clip stack. A blit cannot be cropped (no source
-                // offset in the XRender backend), so an image cut by a clip is skipped.
                 let visible = visible_under(
                     Rect {
                         x: dx as f32,
@@ -216,48 +214,70 @@ impl X11App {
                     &self.clip_stack,
                 );
                 // A region repaint copies only the image rows and columns inside the region.
-                let crop = self.region_text_clip.map(|region| {
-                    let x0 = dx.max(region.x);
-                    let y0 = dy.max(region.y);
-                    let x1 = (dx + width as i32).min(region.x + region.width as i32);
-                    let y1 = (dy + height as i32).min(region.y + region.height as i32);
-                    (x0, y0, x1, y1)
+                let part = match visible {
+                    Visible::Hidden => return Ok(()),
+                    Visible::Whole => None,
+                    Visible::Part(part) => Some(part),
+                };
+                let region = self.region_text_clip.map(|region| Rect {
+                    x: region.x as f32,
+                    y: region.y as f32,
+                    width: region.width as f32,
+                    height: region.height as f32,
                 });
+                let crop = match (part, region) {
+                    (None, None) => None,
+                    (Some(part), None) => Some(part),
+                    (None, Some(region)) => intersect(
+                        Rect {
+                            x: dx as f32,
+                            y: dy as f32,
+                            width: width as f32,
+                            height: height as f32,
+                        },
+                        region,
+                    ),
+                    (Some(part), Some(region)) => intersect(part, region),
+                };
                 if let Some(xrender) = self.xrender.as_mut() {
-                    if visible == Visible::Whole {
-                        match crop {
-                            None => {
-                                // SAFETY: same initialized backbuffer/display contract as `paint`.
-                                unsafe {
-                                    xrender.blit_argb32_over(
-                                        cached.pixmap,
-                                        dx,
-                                        dy,
-                                        width,
-                                        height,
-                                    )?
-                                };
-                            }
-                            Some((x0, y0, x1, y1)) if x1 > x0 && y1 > y0 => {
+                    match crop {
+                        None => {
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe {
+                                xrender.blit_argb32_over(cached.pixmap, dx, dy, width, height)?
+                            };
+                        }
+                        Some(crop) => {
+                            let (x, y, w, h) = crate::xrender_aa::raster_rect(crop);
+                            if w > 0 && h > 0 {
                                 // SAFETY: same initialized backbuffer/display contract as `paint`.
                                 unsafe {
                                     xrender.blit_argb32_over_from(
                                         cached.pixmap,
-                                        (x0 - dx, y0 - dy),
-                                        (x0, y0),
-                                        (x1 - x0) as u32,
-                                        (y1 - y0) as u32,
+                                        (x - dx, y - dy),
+                                        (x, y),
+                                        w,
+                                        h,
                                     )?
                                 };
                             }
-                            Some(_) => {}
                         }
                     }
                     return Ok(());
                 }
+                let (sx, sy, draw_x, draw_y, draw_width, draw_height) = match crop {
+                    None => (0, 0, dx, dy, width, height),
+                    Some(crop) => {
+                        let (x, y, w, h) = crate::xrender_aa::raster_rect(crop);
+                        if w == 0 || h == 0 {
+                            return Ok(());
+                        }
+                        (x - dx, y - dy, x, y, w, h)
+                    }
+                };
                 if cached.mask != 0 {
                     // SAFETY: display and GC are valid X11 resources owned by this app.
-                    unsafe { XSetClipOrigin(self.display, self.gc, dx, dy) };
+                    unsafe { XSetClipOrigin(self.display, self.gc, draw_x, draw_y) };
                     // SAFETY: display and GC are valid X11 resources owned by this app.
                     unsafe { XSetClipMask(self.display, self.gc, cached.mask) };
                     self.gc_clip = None;
@@ -269,12 +289,12 @@ impl X11App {
                         cached.pixmap,
                         self.backbuffer,
                         self.gc,
-                        0,
-                        0,
-                        width,
-                        height,
-                        dx,
-                        dy,
+                        sx,
+                        sy,
+                        draw_width,
+                        draw_height,
+                        draw_x,
+                        draw_y,
                     )
                 };
                 if cached.mask != 0 {

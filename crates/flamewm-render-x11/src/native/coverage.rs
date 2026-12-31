@@ -251,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn clipped_image_contributes_only_its_visible_coverage() {
+        let cmds = vec![
+            clip(2.0, 3.0, 4.0, 2.0),
+            image_at(0.0, 0.0, 8.0, 8.0),
+            PaintCommand::PopClip,
+        ];
+        assert_eq!(build_coverage(&cmds, 8, 8, 0.0), vec![(3, 2, 6), (4, 2, 6)]);
+    }
+
+    #[test]
     fn rounded_coverage_narrows_corners() {
         let cmds = vec![fill(0.0, 0.0, 8.0, 8.0, 255, 4.0)];
         let spans = build_coverage(&cmds, 8, 8, 0.0);

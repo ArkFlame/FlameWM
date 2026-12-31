@@ -922,7 +922,7 @@ fn muted_replacement_loop_keeps_one_entry_and_one_link() {
     assert_eq!(inbox.history.len(), 1);
     assert_eq!(inbox.history.entries().next().unwrap().view.summary, "499");
     assert_eq!(inbox.history_links.len(), 1);
-    assert!(inbox.updates.is_empty());
+    assert_eq!(inbox.updates, VecDeque::new());
 }
 
 #[test]

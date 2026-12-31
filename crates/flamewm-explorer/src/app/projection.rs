@@ -1534,7 +1534,11 @@ impl ExplorerApp {
         let grid_view = self.view_mode == prefs::ViewMode::Thumbnails;
         let lead = if grid_view { 0 } else { flamewm_explorer::scroll::OVERSCAN_ROWS };
         let lead_f = lead as f32;
-        let painted = if grid_view { rows.min(ROW_SLOTS) } else { flamewm_explorer::scroll::painted_slots(rows) };
+        let painted = if grid_view {
+            rows.saturating_add(self.grid_columns()).min(ROW_SLOTS)
+        } else {
+            flamewm_explorer::scroll::painted_slots(rows)
+        };
         let first = if grid_view { origin } else { origin.saturating_sub(lead) };
         let today = today_cached();
         // A scroll wheel repeats a full projection for the same window on every glide tick. This key
@@ -1598,10 +1602,10 @@ impl ExplorerApp {
         for (slot, shown) in visible.iter_mut().enumerate() {
             let y = top + (slot as f32 - lead_f + glide) * ROW_HEIGHT;
             *shown = if self.view_mode == prefs::ViewMode::Thumbnails {
-                top + slot as f32 / self.grid_columns() as f32 * GRID_CELL_HEIGHT + GRID_CELL_HEIGHT >= top
-                    && top + slot as f32 / self.grid_columns() as f32 * GRID_CELL_HEIGHT <= bottom
+                let cell_y = top + slot as f32 / self.grid_columns() as f32 * GRID_CELL_HEIGHT;
+                cell_y + GRID_CELL_HEIGHT >= top && cell_y < bottom
             } else {
-                y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5
+                y >= top - 0.5 && y < bottom
             };
         }
         // A full pass replaces the thumbnail requests, but only when the painted band changed: it follows the
@@ -1657,7 +1661,7 @@ impl ExplorerApp {
                     None
                 };
                 let in_view = if grid {
-                    cell_y + GRID_CELL_HEIGHT >= top && cell_y <= bottom
+                    cell_y + GRID_CELL_HEIGHT >= top && cell_y < bottom
                 } else {
                     visible[slot]
                 };
@@ -1668,11 +1672,16 @@ impl ExplorerApp {
                     let grid = self.view_mode == prefs::ViewMode::Thumbnails;
                     let _columns = self.grid_columns();
                     doc.position(&row.row, if grid { cell_x } else { SIDEBAR_WIDTH }, cell_y)?;
+                    let height = if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT };
+                    doc.size(
+                        &row.row,
+                        if grid { GRID_CELL_WIDTH } else { self.window.0 - SIDEBAR_WIDTH },
+                        height.min((bottom - cell_y).max(0.0)),
+                    )?;
                     // An inline edit rebinds the name cell, so it always rewrites.
                     if reuse && written[slot] == Some(index) && self.edit.is_none() {
                         continue;
                     }
-                    doc.size(&row.row, if grid { GRID_CELL_WIDTH } else { self.window.0 - SIDEBAR_WIDTH }, if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT })?;
                     let text = row_labels(&mut labels, slot, entry, today);
 
                     doc.text_ref(&row.size, &text.size)?;
@@ -1793,9 +1802,15 @@ impl ExplorerApp {
                 } else {
                     (SIDEBAR_WIDTH, top + (slot as f32 - flamewm_explorer::scroll::OVERSCAN_ROWS as f32 + glide) * ROW_HEIGHT)
                 };
-                let in_view = y >= top - 0.5 && y + if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT } <= bottom + 0.5;
+                let height = if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT };
+                let in_view = y >= top - 0.5 && y < bottom;
                 doc.visible(&row.row, in_view)?;
                 doc.position(&row.row, x, y)?;
+                doc.size(
+                    &row.row,
+                    if grid { GRID_CELL_WIDTH } else { self.window.0 - SIDEBAR_WIDTH },
+                    height.min((bottom - y).max(0.0)),
+                )?;
             }
             Ok(())
         })
@@ -1810,7 +1825,10 @@ impl ExplorerApp {
         thumb: Option<&ThumbKey>,
     ) -> Result<(), String> {
         // The key is built with the row labels, so a full pass no longer clones the path per image row.
-        let thumbnail = thumb.and_then(|key| self.row_thumbnail(key));
+        // Folders keep their icon in Details; only the Thumbnails grid previews their contents.
+        let thumbnail = thumb
+            .filter(|_| !entry.directory)
+            .and_then(|key| self.row_thumbnail(key));
         let ids = IdTables::get();
         let ids = &ids.rows[slot];
         let icon_size = match self.view_mode {

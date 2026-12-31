@@ -50,7 +50,7 @@ button:active { background:var(--pressed-fill); }
 
 /* Column header and rows are absolute siblings of body, so their coordinates are window coordinates. */
 .columns { position:absolute; left:201px; top:81px; width:200px; height:29px; display:flex; flex-direction:row; align-items:center; background:var(--card); overflow:hidden; }
-.entry { justify-content:flex-start; position:absolute; height:35px; display:flex; flex-direction:row; align-items:center; overflow:hidden; border-radius:0px; }
+.entry { justify-content:flex-start; position:absolute; height:35px; display:flex; flex-direction:row; align-items:flex-start; overflow:hidden; border-radius:0px; }
 .entry:hover { background:var(--accent-soft); }
 .entry:focus-visible { border:1px solid var(--focus-ring); }
 .entry { overflow:hidden; }

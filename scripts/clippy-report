@@ -18,7 +18,7 @@ status=0
 format=short
 [ "${1:-}" = --fix ] && format=json
 docker run --rm --init -u "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo \
-    -e CARGO_TARGET_DIR=/target -e PATH=/rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin \
+    -e CARGO_TARGET_DIR=/target -e PATH=/rustup/toolchains/${CLIPPY_TOOLCHAIN:-nightly}-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin \
     -v "$root:$root" -v "$git_dir:$git_dir" -v "$target:/target" -v "${RUSTUP_HOME:-$HOME/.rustup}:/rustup:ro" \
     -v "${CARGO_HOME:-$HOME/.cargo}/registry:/cargo/registry" -v /etc/passwd:/etc/passwd:ro -w "$root" \
     flamewm-ci-local:jammy cargo clippy --keep-going --workspace --all-targets --all-features \

@@ -55,7 +55,7 @@ pub const MIN_VISIBLE_ALPHA: u8 = 8;
 /// composition version and an older drawing is regenerated instead of reused.
 fn cache_name(path: &Path, uri: &str) -> String {
     let composed = path.is_dir() || thumb_format(path).is_some_and(|format| !format.is_image());
-    let version = if composed { "#flamewm-preview-2" } else { "" };
+    let version = if composed { "#flamewm-preview-5" } else { "" };
     format!("{}.png", md5_hex(format!("{uri}{version}").as_bytes()))
 }
 
