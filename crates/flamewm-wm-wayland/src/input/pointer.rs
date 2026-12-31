@@ -1026,7 +1026,10 @@ impl State {
         };
         let previous = pointer.current_focus();
         // A client-driven move or resize owns the pointer: no surface gets focus until it ends.
-        let focus = if self.grab.is_some_and(|grab| grab.client_owned()) {
+        let focus = if self
+            .grab
+            .is_some_and(super::super::state::Grab::client_owned)
+        {
             None
         } else {
             focus
@@ -2319,7 +2322,7 @@ mod swallowed_button_tests {
         record_swallowed_button(&mut swallowed, BTN_LEFT);
         assert!(take_swallowed_button(&mut swallowed, BTN_LEFT));
         assert!(!take_swallowed_button(&mut swallowed, BTN_LEFT));
-        assert_eq!(swallowed, [] as [u32; 0]);
+        assert_eq!(swallowed.len(), 0);
     }
 
     #[test]
@@ -2968,14 +2971,14 @@ mod constraint_gate_tests {
     fn prune_to_empty_closes_the_gate() {
         let mut recorded = vec![7, 9];
         prune_constraint_surfaces(&mut recorded, |_| false);
-        assert_eq!(recorded, [] as [i32; 0]);
+        assert_eq!(recorded.len(), 0);
     }
 
     #[test]
     fn prune_never_drops_a_holder_it_is_asked_about() {
         let mut recorded: Vec<u32> = Vec::new();
         prune_constraint_surfaces(&mut recorded, |_| true);
-        assert_eq!(recorded, [] as [u32; 0]);
+        assert_eq!(recorded.len(), 0);
         let mut recorded = vec![5];
         prune_constraint_surfaces(&mut recorded, |_| true);
         assert_eq!(recorded, vec![5]);

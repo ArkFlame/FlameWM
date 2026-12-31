@@ -192,7 +192,7 @@ impl Osk {
     }
 
     /// The four rows of the current page as `(start in units, slots)`.
-    fn rows(&self) -> [(f64, Vec<Slot>); 4] {
+    fn rows(self) -> [(f64, Vec<Slot>); 4] {
         let upper = self.shift;
         match self.page {
             Page::Letters => [
@@ -385,7 +385,7 @@ mod tests {
     fn hidden_keyboard_has_no_keys_and_no_hits() {
         let osk = Osk::new();
         assert!(!osk.is_visible());
-        assert!(osk.keys(PANEL).is_empty());
+        assert_eq!(osk.keys(PANEL).len(), 0);
         let key = shown().keys(PANEL)[0].rect;
         assert_eq!(osk.hit(PANEL, key.x + 1.0, key.y + 1.0), None);
     }
@@ -395,7 +395,7 @@ mod tests {
         for page in [Page::Letters, Page::Symbols, Page::MoreSymbols] {
             let mut osk = shown();
             // Reach the page through its own key, as a user would.
-            osk.press(Action::Page(page));
+            let _ = osk.press(Action::Page(page));
             let keys = osk.keys(PANEL);
             // MoreSymbols has 28 keys: its second row holds only the three ASCII faces `|`, `%` and `` ` ``.
             assert!(
@@ -474,7 +474,11 @@ mod tests {
         repeat.start(base);
         assert_eq!(repeat.next_at(), Some(base + REPEAT_DELAY));
         assert_eq!(
-            repeat.due(base + REPEAT_DELAY - Duration::from_millis(1)),
+            repeat.due(
+                (base + REPEAT_DELAY)
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
             0
         );
         assert_eq!(repeat.due(base + REPEAT_DELAY), 1);

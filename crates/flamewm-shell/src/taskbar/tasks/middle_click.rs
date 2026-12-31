@@ -72,8 +72,11 @@ mod tests {
     fn none_sends_nothing_for_any_target() {
         let app = DesktopAppId::new("editor");
         let none = MiddleClickAction::None;
-        assert!(middle_click_requests(none, &app, Some(window()), false).is_empty());
-        assert!(middle_click_requests(none, &app, None, false).is_empty());
+        assert_eq!(
+            middle_click_requests(none, &app, Some(window()), false).len(),
+            0
+        );
+        assert_eq!(middle_click_requests(none, &app, None, false).len(), 0);
     }
 
     #[test]
@@ -88,7 +91,10 @@ mod tests {
     #[test]
     fn close_on_a_pinned_launcher_without_a_window_sends_nothing() {
         let app = DesktopAppId::new("editor");
-        assert!(middle_click_requests(MiddleClickAction::Close, &app, None, false).is_empty());
+        assert_eq!(
+            middle_click_requests(MiddleClickAction::Close, &app, None, false).len(),
+            0
+        );
     }
 
     #[test]
@@ -115,6 +121,6 @@ mod tests {
     fn toggle_minimized_without_a_window_sends_nothing() {
         let app = DesktopAppId::new("editor");
         let toggle = MiddleClickAction::ToggleMinimized;
-        assert!(middle_click_requests(toggle, &app, None, false).is_empty());
+        assert_eq!(middle_click_requests(toggle, &app, None, false).len(), 0);
     }
 }

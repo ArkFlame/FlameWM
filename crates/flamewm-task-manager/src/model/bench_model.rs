@@ -846,7 +846,9 @@ fn bench_tree_search_sort_variants() {
         assign_depths(&mut list);
         let expected = depth_values(&list);
         for (name, assign) in depths {
-            list.iter_mut().for_each(|p| p.depth = u32::MAX);
+            for p in &mut list {
+                p.depth = u32::MAX;
+            }
             assign(&mut list);
             assert_eq!(depth_values(&list), expected, "{name}");
             bench("tm_depths", name, count, || {

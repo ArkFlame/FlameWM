@@ -48,10 +48,11 @@ pub(crate) fn set_live(minutes: u16) {
 /// Records an event from the event stream when it belongs to the armed dim pair. Other ids are ignored.
 pub(crate) fn note_alarm(alarm: u32) {
     STATE.with_borrow_mut(|state| {
-        if let Some((_, _, pair)) = state.armed {
-            if alarm != 0 && (alarm == pair.positive || alarm == pair.negative) {
-                state.edge = true;
-            }
+        if let Some((_, _, pair)) = state.armed
+            && alarm != 0
+            && (alarm == pair.positive || alarm == pair.negative)
+        {
+            state.edge = true;
         }
     });
 }
@@ -75,10 +76,11 @@ pub(crate) fn turn(conn: &RustConnection) -> Result<(), Box<dyn Error>> {
     }
     // An edge re-creates the pair, as the lock timer does: a transition alarm may go inactive once it
     // fires, and then no later idle period would be seen. The counter is read after the new pair exists.
-    if let Some((timeout, _, _)) = armed {
-        if timeout == desired && !edge {
-            return Ok(());
-        }
+    if let Some((timeout, _, _)) = armed
+        && timeout == desired
+        && !edge
+    {
+        return Ok(());
     }
     if failed == Some(desired) {
         return Ok(());

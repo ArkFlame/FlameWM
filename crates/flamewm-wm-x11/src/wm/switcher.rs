@@ -65,12 +65,11 @@ pub(crate) struct Mru(Vec<Window>);
 impl Mru {
     pub(crate) fn touch(&mut self, window: Window) {
         // The list never holds duplicates: a known window only rotates to the front.
-        match self.0.iter().position(|&known| known == window) {
-            Some(at) => self.0[..=at].rotate_right(1),
-            None => {
-                self.0.truncate(MRU_LIMIT - 1);
-                self.0.insert(0, window);
-            }
+        if let Some(at) = self.0.iter().position(|&known| known == window) {
+            self.0[..=at].rotate_right(1);
+        } else {
+            self.0.truncate(MRU_LIMIT - 1);
+            self.0.insert(0, window);
         }
     }
 
@@ -385,7 +384,7 @@ mod desktop_row_tests {
 
     #[test]
     fn desktop_row_is_last_and_absent_without_windows() {
-        assert_eq!(switcher_list(Vec::new()), [] as [u32; 0]);
+        assert_eq!(switcher_list(Vec::new()).len(), 0);
         assert_eq!(switcher_list(vec![0x10]), vec![0x10, DESKTOP_ENTRY]);
         assert_eq!(
             switcher_list(vec![0x10, 0x20]),
@@ -1096,7 +1095,7 @@ mod tests {
     fn batch_map_of_nothing_is_nothing() {
         let items: [u32; 0] = [];
         let out: Vec<Option<u32>> = batch_map(&items, |_| Some(0u32), Some);
-        assert_eq!(out, [] as [Option<u32>; 0]);
+        assert_eq!(out.len(), 0);
     }
 
     #[test]

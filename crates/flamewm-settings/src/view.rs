@@ -28,6 +28,7 @@ const DEFAULT_SURFACE_BLUR_PERCENT: u8 = 80;
 /// Window material of the Settings window, built from the same keys as Explorer
 /// (`surfaceOpacity`, `surfaceBlurPercent`, shared `wallpaper*`), so both windows publish one material.
 /// Reduce transparency resolves to opaque through the shared `window_backdrop_material` rule.
+#[must_use]
 pub fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
     let empty = SettingsSnapshot::new(0);
     let snapshot = snapshot.unwrap_or(&empty);

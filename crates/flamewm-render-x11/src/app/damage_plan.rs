@@ -50,7 +50,6 @@ mod visible_extent_tests;
 use self::command_support::*;
 use self::coverage_raster::*;
 use self::diff_regions::*;
-use self::paint_plan::*;
 use self::plan_types::*;
 use self::region_gate::*;
 use self::tile_strips::*;

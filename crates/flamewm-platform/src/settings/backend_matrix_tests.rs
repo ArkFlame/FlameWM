@@ -11,19 +11,9 @@
 //! (flamewm-api, flamewm-ui-core) count through their shell or desktop consumer.
 //!
 //! Citations are paths under `crates/<crate>/src/`. Rows were checked by rg, not
-//! by running the code. See docs/SETTINGS_BACKEND_MATRIX.md.
+//! by running the code. See `docs/SETTINGS_BACKEND_MATRIX.md`.
 
 use std::collections::BTreeSet;
-
-const HTML: &str = include_str!("../../../../ui/settings.html");
-const STABLE: &str = include_str!("stable.rs");
-
-/// Keys that are not `data-setting` attributes but are still settings.
-const ACTION_KEYS: &[&str] = &[
-    "startAnimation",
-    "windowOpenAnimation",
-    "windowCloseAnimation",
-];
 
 /// Rows with no Wayland-session consumer, each with the reason it is not served.
 const EXCEPTIONS: &[(&str, &str)] = &[
@@ -430,15 +420,6 @@ const MATRIX: &[(&str, &str, &str)] = &[
 
 fn served_on_wayland(backends: &str) -> bool {
     backends.chars().any(|letter| "WSLD".contains(letter))
-}
-
-/// Every key named in a `data-setting` attribute. One attribute may hold several keys.
-fn html_setting_keys() -> BTreeSet<&'static str> {
-    HTML.split("data-setting=\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-        .flat_map(|value| value.split_whitespace())
-        .collect()
 }
 
 #[test]

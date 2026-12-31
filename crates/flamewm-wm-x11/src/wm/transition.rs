@@ -467,7 +467,7 @@ mod end_drain_tests {
 
     #[test]
     fn the_first_error_is_the_one_reported() {
-        let result = run_every_end([1, 2, 3], |item| Err::<(), _>(item));
+        let result = run_every_end([1, 2, 3], Err::<(), _>);
         assert_eq!(result, Err(1));
     }
 

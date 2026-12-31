@@ -114,6 +114,7 @@ impl DmabufExport {
     }
 
     /// Selects the output served by the trait's `next_dmabuf`. Unknown names are ignored.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn set_primary(&mut self, name: &str) {
         if self.outputs.contains_key(name) {
             self.primary = Some(name.to_owned());

@@ -210,7 +210,7 @@ fn secret_agent_parser_marks_hintless_get_secrets_as_empty_key() {
     }
 }
 
-/// Parses a GetSecrets call carrying `flags` and returns `(may_interact, request_new)`.
+/// Parses a `GetSecrets` call carrying `flags` and returns `(may_interact, request_new)`.
 fn parsed_get_secrets_flags(flags: u32) -> (bool, bool) {
     let mut items = valid_get_secrets_items();
     items[4] = MessageItem::UInt32(flags);

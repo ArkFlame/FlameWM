@@ -1,6 +1,7 @@
 //! Scrollback line storage. A history line keeps its characters as UTF-8 text plus one run per stretch of equal
 //! style, which is far smaller than a `Cell` per column for ordinary output. A one-style line stores no run list at
 //! all; lines whose style changes too often to pay for the runs stay as plain cells. Every form round-trips exactly.
+#![cfg_attr(test, allow(dangling_pointers_from_temporaries))] // the strings move into the pool, not dropped
 use std::borrow::Cow;
 use std::mem::size_of;
 
@@ -92,7 +93,7 @@ impl FreeList {
 
     /// An empty string with room for `need` bytes, reused when a pooled one fits.
     fn text(&mut self, need: usize) -> String {
-        match take_fitting(&mut self.texts, need, |text| text.capacity()) {
+        match take_fitting(&mut self.texts, need, std::string::String::capacity) {
             Some(mut text) => {
                 text.clear();
                 text
@@ -103,7 +104,7 @@ impl FreeList {
 
     /// An empty run list with room for `need` runs, reused when a pooled one fits.
     fn runs(&mut self, need: usize) -> Vec<StyleRun> {
-        match take_fitting(&mut self.runs, need, |runs| runs.capacity()) {
+        match take_fitting(&mut self.runs, need, std::vec::Vec::capacity) {
             Some(mut runs) => {
                 runs.clear();
                 runs
@@ -114,7 +115,7 @@ impl FreeList {
 
     /// An empty cell line with room for `need` cells, reused when a pooled one fits.
     fn cells(&mut self, need: usize) -> Line {
-        match take_fitting(&mut self.cells, need, |cells| cells.capacity()) {
+        match take_fitting(&mut self.cells, need, std::vec::Vec::capacity) {
             Some(mut cells) => {
                 cells.clear();
                 cells

@@ -1,4 +1,6 @@
 //! Benchmarks for the per-frame WCAG ink solves. Run with `scripts/bench-areas`.
+//!
+#![allow(clippy::type_complexity)] // bench scaffolding
 
 use super::*;
 use std::hint::black_box;

@@ -26,6 +26,7 @@ impl Rect {
             .saturating_add(i32::try_from(self.height).unwrap_or(i32::MAX))
     }
 
+    #[cfg(test)]
     pub fn clamp_inside(self, bounds: Self) -> Self {
         let width = self.width.min(bounds.width.max(1));
         let height = self.height.min(bounds.height.max(1));

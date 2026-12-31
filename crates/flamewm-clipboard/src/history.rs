@@ -363,7 +363,7 @@ mod tests {
         assert!(history.newest().is_none());
         assert_eq!(history.bytes, 0);
         assert!(history.revision() > before);
-        assert!(history.listing().is_empty());
+        assert_eq!(history.listing().len(), 0);
     }
 
     #[test]

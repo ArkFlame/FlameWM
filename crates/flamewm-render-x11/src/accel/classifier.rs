@@ -81,6 +81,37 @@ pub(crate) fn choice_line(
     )
 }
 
+/// Applies the requested acceleration. An effective change starts a new generation, which
+/// invalidates every thread's slot; the calling thread releases its slot now.
+pub fn set_render_acceleration(mode: RenderAcceleration) {
+    let mode = apply_env_override(mode);
+    let previous = REQUESTED.swap(mode as u8, Ordering::Relaxed);
+    if previous == mode as u8 {
+        return;
+    }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    let before = if previous == RenderAcceleration::Gpu as u8 {
+        RenderAcceleration::Gpu
+    } else {
+        RenderAcceleration::Cpu
+    };
+    eprintln!(
+        "flamewm-render-x11: render acceleration: {} -> {}",
+        before.as_setting(),
+        mode.as_setting()
+    );
+    release_if_stale();
+}
+
+#[must_use]
+pub fn render_acceleration() -> RenderAcceleration {
+    if REQUESTED.load(Ordering::Relaxed) == RenderAcceleration::Gpu as u8 {
+        RenderAcceleration::Gpu
+    } else {
+        RenderAcceleration::Cpu
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,36 +184,5 @@ mod tests {
             ),
             "FLAMEWM_RENDER_BACKEND requested=opengl active=cpu device=none reason=no_libEGL"
         );
-    }
-}
-
-/// Applies the requested acceleration. An effective change starts a new generation, which
-/// invalidates every thread's slot; the calling thread releases its slot now.
-pub fn set_render_acceleration(mode: RenderAcceleration) {
-    let mode = apply_env_override(mode);
-    let previous = REQUESTED.swap(mode as u8, Ordering::Relaxed);
-    if previous == mode as u8 {
-        return;
-    }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    let before = if previous == RenderAcceleration::Gpu as u8 {
-        RenderAcceleration::Gpu
-    } else {
-        RenderAcceleration::Cpu
-    };
-    eprintln!(
-        "flamewm-render-x11: render acceleration: {} -> {}",
-        before.as_setting(),
-        mode.as_setting()
-    );
-    release_if_stale();
-}
-
-#[must_use]
-pub fn render_acceleration() -> RenderAcceleration {
-    if REQUESTED.load(Ordering::Relaxed) == RenderAcceleration::Gpu as u8 {
-        RenderAcceleration::Gpu
-    } else {
-        RenderAcceleration::Cpu
     }
 }

@@ -184,10 +184,10 @@ pub fn pam_failure_blast_radius() -> flamewm_session_core::diagnostics::BlastRad
 /// Unit tests drive the PAM flow with mocks and fault-injected names, many times per run. They
 /// must not append those records to the developer's live session log, so test builds skip the write.
 pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
+    use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
     if cfg!(test) {
         return;
     }
-    use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = failure_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),

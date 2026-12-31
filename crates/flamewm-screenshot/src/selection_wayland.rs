@@ -39,9 +39,11 @@ struct Output {
     dirty: bool,
     buffers: Vec<Buffer>,
     /// The selection the surface shows. `None` until the first commit, so the first frame is whole.
+    #[allow(clippy::option_option)]
     committed: Option<Option<Rect>>,
     /// The geometry the buffers were rendered for: root rect, surface size and buffer size. Any
     /// change makes the buffers stale even when the selection itself did not move.
+    #[allow(clippy::type_complexity)]
     layout: Option<(Rect, (u32, u32), (u32, u32))>,
 }
 
@@ -85,6 +87,7 @@ struct Buffer {
     file: File,
     busy: bool,
     /// The selection whose pixels this buffer holds. `None` until it is first written.
+    #[allow(clippy::option_option)]
     shown: Option<Option<Rect>>,
 }
 
@@ -224,6 +227,7 @@ impl Picker {
 /// The logical area whose pixels can differ between two selection states on one output, or `None`
 /// when they are identical. `old` is the state last drawn: `None` means nothing was drawn yet, so
 /// the whole output (`output`) is the area.
+#[allow(clippy::option_option)]
 fn changed(old: Option<Option<Rect>>, new: Option<Rect>, output: Rect) -> Option<Rect> {
     match old {
         None => Some(output),

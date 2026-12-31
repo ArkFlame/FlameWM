@@ -30,7 +30,7 @@ struct Entry {
     /// Path of the desktop file, for `%k`; set by the caller, which knows where it was read from.
     location: Option<String>,
     hidden: bool,
-    /// `Terminal=true`: the argv runs inside the terminal emulator FlameWM resolves for menu launches.
+    /// `Terminal=true`: the argv runs inside the terminal emulator `FlameWM` resolves for menu launches.
     terminal: bool,
     enabled: bool,
     only_show_in: Vec<String>,

@@ -670,11 +670,11 @@ impl Dispatch<wl_surface::WlSurface, ()> for App {
             wl_surface::Event::Enter { output } => state.set_entered(&output, true),
             wl_surface::Event::Leave { output } => state.set_entered(&output, false),
             // Surface version 6: the compositor's integer scale for this surface. It wins over the outputs.
-            wl_surface::Event::PreferredBufferScale { factor } => {
-                if factor >= 1 && state.preferred_scale != Some(factor) {
-                    state.preferred_scale = Some(factor);
-                    state.dirty = true;
-                }
+            wl_surface::Event::PreferredBufferScale { factor }
+                if factor >= 1 && state.preferred_scale != Some(factor) =>
+            {
+                state.preferred_scale = Some(factor);
+                state.dirty = true;
             }
             _ => {}
         }

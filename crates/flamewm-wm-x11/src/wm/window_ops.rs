@@ -126,7 +126,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Sends the two independent ICCCM 4.1.7 steps a delivery asks for. A client
-    /// with Input=True and WM_TAKE_FOCUS gets both `SetInputFocus` and the message.
+    /// with Input=True and `WM_TAKE_FOCUS` gets both `SetInputFocus` and the message.
     fn deliver_focus_request(
         &self,
         client: Window,

@@ -304,7 +304,7 @@ pub(crate) fn walk_active_cover_on(state: &State, output: &Output) -> Option<Win
     walk_cover_on(state, output).filter(|&id| cover_active_on(state, output, id))
 }
 
-/// Whether `cover` on `output` is the active fullscreen window. Mirrors KWin's
+/// Whether `cover` on `output` is the active fullscreen window. Mirrors `KWin`'s
 /// `Window::isActiveFullScreen` (`.vendor/kwin-master/src/window.cpp:2366`): the cover holds the
 /// keyboard, or it is a main window of the focused window, or the focused window is on another output.
 /// Keyboard focus is the seat's, so a layer surface, popup or on-screen keyboard that takes it leaves
@@ -323,7 +323,7 @@ pub(crate) fn cover_active_on(state: &State, output: &Output, cover: WindowId) -
     cover_is_active(holds_keyboard, focus_is_child, focus_on_other_output)
 }
 
-/// KWin's active-fullscreen rule as a pure decision, so it is testable without a `State`.
+/// `KWin`'s active-fullscreen rule as a pure decision, so it is testable without a `State`.
 fn cover_is_active(
     holds_keyboard: bool,
     focus_is_child: bool,
@@ -434,7 +434,7 @@ pub(crate) fn backdrop_hidden_by_cover_on(state: &State, output: &Output) -> boo
     opaque_cover_on(covering, top.map(|id| (id, above)))
 }
 
-/// A placed fullscreen override-redirect window (an XWayland game) that does not hold the keyboard.
+/// A placed fullscreen override-redirect window (an `XWayland` game) that does not hold the keyboard.
 /// It is still drawn, beneath the managed windows and the Docks (step 3c), and `pointer_target` gives
 /// it no input, so a game left behind by Alt+Tab cannot cover the taskbar or take desktop clicks.
 pub(crate) fn unmanaged_unfocused_fullscreen(
@@ -451,7 +451,7 @@ pub(crate) fn unmanaged_unfocused_fullscreen(
 }
 
 /// A Dock that `walk_scene_on` draws beneath the managed windows (step 3b): the output its rect sits on
-/// has an active fullscreen cover. XWayland routes pointer buttons by X stacking, so the X stack must put
+/// has an active fullscreen cover. `XWayland` routes pointer buttons by X stacking, so the X stack must put
 /// such a Dock beneath the game as well, or the hidden Dock takes the click where the game is drawn.
 pub(crate) fn dock_under_active_cover(state: &State, entry: &crate::xwayland::Unmanaged) -> bool {
     if entry.kind != Kind::Dock || entry.below {

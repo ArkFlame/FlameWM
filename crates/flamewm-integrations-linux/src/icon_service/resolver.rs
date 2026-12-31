@@ -342,18 +342,15 @@ impl ThemeRebuilder {
                 rebuild_loop(&rx, job_reader, &state, wake.as_ref(), &hook);
             },
         );
-        match handle {
-            Some(handle) => {
-                link.tx = Some(tx);
-                link.job_wake = Some(job_wake);
-                link.handle = Some(handle);
-                link.retry_at = None;
-                true
-            }
-            None => {
-                link.retry_at = Some(Instant::now() + RESTART_RETRY);
-                false
-            }
+        if let Some(handle) = handle {
+            link.tx = Some(tx);
+            link.job_wake = Some(job_wake);
+            link.handle = Some(handle);
+            link.retry_at = None;
+            true
+        } else {
+            link.retry_at = Some(Instant::now() + RESTART_RETRY);
+            false
         }
     }
 

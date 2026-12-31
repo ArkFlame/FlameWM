@@ -281,7 +281,7 @@ mod tests {
         let expired = ExitOffer {
             action: ExitAction::Logout,
             serial: 3,
-            opened: Instant::now() - FORCE_OFFER,
+            opened: Instant::now().checked_sub(FORCE_OFFER).unwrap(),
             clicked: Arc::new(AtomicBool::new(true)),
             ended: Arc::new(AtomicBool::new(false)),
         };

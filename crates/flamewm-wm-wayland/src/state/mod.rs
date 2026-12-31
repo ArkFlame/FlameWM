@@ -6,6 +6,8 @@ mod bench_surface;
 pub(crate) mod component_reload;
 mod focus;
 mod frame_pacing;
+#[cfg(test)]
+pub(crate) use frame_pacing::plan_frame;
 mod layout;
 mod spring;
 pub(crate) mod transition;

@@ -126,6 +126,7 @@ impl KeyMapper {
     /// Feeds a press's keysym to the compose sequence. `None` means no sequence is running and the
     /// press decodes as it always did. `Some(None)` means the press started a sequence or cancelled
     /// one, so it types nothing. `Some(Some(character))` means the sequence finished with `character`.
+    #[allow(clippy::option_option)]
     fn compose_press(&self, keysym: Keysym) -> Option<Option<char>> {
         // NoSymbol is no key at all; it must not advance a sequence.
         if keysym.raw() == 0 {
@@ -211,7 +212,7 @@ pub fn locale_compose_table(context: &xkb::Context) -> Option<xkb::compose::Tabl
 }
 
 /// The locale name a compose table is built for. The first set of `LC_ALL`, `LC_CTYPE` and `LANG`
-/// wins, as KWin reads it. A session without one, such as the greeter, which greetd starts with no
+/// wins, as `KWin` reads it. A session without one, such as the greeter, which greetd starts with no
 /// user environment, uses the system locale a login session would inherit (see
 /// [`SYSTEM_LOCALE_FILES`]), so the greeter types the same accents as the user's lock.
 #[must_use]
@@ -277,7 +278,7 @@ fn compose_table(context: &xkb::Context, locale: &OsStr) -> Option<xkb::compose:
 }
 
 /// Whether a keysym is a modifier: Shift, Control, Caps Lock, Alt, Super, Hyper, the ISO level and
-/// group locks (ISO Level 3 Shift is AltGr), Mode_switch and Num_Lock. These are the keysyms xkb's
+/// group locks (ISO Level 3 Shift is `AltGr`), `Mode_switch` and `Num_Lock`. These are the keysyms xkb's
 /// own `xkb_keysym_is_modifier` lists, so the X11 and Wayland paths agree. A modifier is not a
 /// character, and pressing one does not abandon an open dead-key sequence.
 #[must_use]
@@ -675,9 +676,11 @@ mod tests {
         )
         .expect("a compose table from a buffer");
         let compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
-        let mut input = Input::default();
-        input.mapper = KeyMapper::compile(&context, KEYMAP, Some(compose));
-        input
+
+        Input {
+            mapper: KeyMapper::compile(&context, KEYMAP, Some(compose)),
+            ..Input::default()
+        }
     }
 
     #[test]

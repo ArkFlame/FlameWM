@@ -2,9 +2,9 @@
 //! hit test and arrow-key neighbour rules that go with them. Pure geometry, no display, shared by
 //! both WM backends.
 //!
-//! The packing follows KWin's expo layout (`.vendor/kwin/src/plugins/private/expolayout.cpp`): each
+//! The packing follows `KWin`'s expo layout (`.vendor/kwin/src/plugins/private/expolayout.cpp`): each
 //! thumbnail keeps its window's aspect ratio, the screen is filled as far as the windows allow, and
-//! the best packing is the one with the most total thumbnail area. KWin packs by strips and searches
+//! the best packing is the one with the most total thumbnail area. `KWin` packs by strips and searches
 //! the strip width; this uses a uniform grid and searches the column count, which is the same
 //! trade-off for the few-window counts a desktop shows.
 
@@ -230,8 +230,8 @@ mod tests {
 
     #[test]
     fn empty_input_and_empty_screen_give_nothing() {
-        assert!(grid_layout(&[], SCREEN).is_empty());
-        assert!(grid_layout(&sizes_of(3), Rect::new(0, 0, 0, 0)).is_empty());
+        assert_eq!(grid_layout(&[], SCREEN).len(), 0);
+        assert_eq!(grid_layout(&sizes_of(3), Rect::new(0, 0, 0, 0)).len(), 0);
     }
 
     #[test]

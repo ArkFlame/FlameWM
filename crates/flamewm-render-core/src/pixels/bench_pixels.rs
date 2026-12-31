@@ -1,4 +1,6 @@
 //! Benchmarks for the blend and backdrop kernels. Run with `scripts/bench-areas`.
+//!
+#![allow(clippy::chunks_exact_to_as_chunks)] // bench scaffolding
 
 use super::*;
 use crate::soft::SoftPixels;

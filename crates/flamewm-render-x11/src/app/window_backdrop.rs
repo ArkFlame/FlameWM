@@ -347,6 +347,7 @@ pub(crate) fn changed_rect(
 /// Source origin, destination origin and extent of the pixels a `delta` move keeps: the pixel at
 /// `dst` takes the old pixel at `dst + delta`, as [`shift_words_in_place`] does. `None` when the
 /// move keeps nothing.
+#[allow(clippy::type_complexity)]
 pub(crate) fn overlap_copy(
     size: (u32, u32),
     delta: (i64, i64),

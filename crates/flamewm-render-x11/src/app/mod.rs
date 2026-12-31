@@ -9,8 +9,8 @@ use flamewm_api::graphics::{
     DisplayProtocol, GraphicsProvider, choose_provider, provider_request, provider_request_variable,
 };
 use flamewm_render_core::{
-    ActionEvent, ActionPhase, ChangeMark, Color, CursorKind, InteractionState, LayoutEngine,
-    LayoutResult, PaintCommand, PointerButton, Rect, RuntimeDocument, SurfaceDamage,
+    ActionEvent, ActionPhase, Color, CursorKind, InteractionState, LayoutEngine, LayoutResult,
+    PaintCommand, PointerButton, Rect, RuntimeDocument, SurfaceDamage,
     build_paint_commands_with_scroll,
 };
 

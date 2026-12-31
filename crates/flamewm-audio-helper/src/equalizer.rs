@@ -948,6 +948,6 @@ mod tests {
             "nothing else has expired"
         );
         assert!(drop_expired(&mut retiring, later));
-        assert_eq!(retiring, [] as [(&str, std::time::Instant); 0]);
+        assert_eq!(retiring.len(), 0);
     }
 }

@@ -297,8 +297,8 @@ mod tests {
             parse_uri_list(input),
             vec![path("/a"), path("/b c"), path("/d")]
         );
-        assert_eq!(parse_uri_list(b""), [] as [std::path::PathBuf; 0]);
-        assert_eq!(parse_uri_list(b"# only\r\n"), [] as [std::path::PathBuf; 0]);
+        assert_eq!(parse_uri_list(b"").len(), 0);
+        assert_eq!(parse_uri_list(b"# only\r\n").len(), 0);
     }
 
     #[test]
@@ -356,7 +356,7 @@ mod tests {
             text_plain(&[path("/a b"), path("/ü")]),
             "/a b\n/ü\n".as_bytes()
         );
-        assert_eq!(text_plain(&[]), [] as [u8; 0]);
+        assert_eq!(text_plain(&[]).len(), 0);
     }
 
     #[test]

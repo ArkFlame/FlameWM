@@ -440,7 +440,7 @@ mod tests {
         .unwrap();
         let selector = selector_with(&settings, slot).unwrap();
         assert_eq!(selector.none_installed, "No text editor installed");
-        assert!(selector.mimes[0].choices.is_empty());
+        assert_eq!(selector.mimes[0].choices.len(), 0);
         assert_eq!(
             selector.mimes[0].current,
             EffectiveHandler::Handler {

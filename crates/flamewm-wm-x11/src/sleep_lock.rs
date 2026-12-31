@@ -340,11 +340,11 @@ impl Inner {
 
     /// Adopts the reply to the pending `Inhibit` call. Returns `false` for any other message.
     fn take_inhibit_reply(&self, serial: u32, reply: &Message) -> bool {
-        if !self
+        if self
             .pending_inhibit
             .borrow()
             .as_ref()
-            .is_some_and(|pending| pending.serial == serial)
+            .is_none_or(|pending| pending.serial != serial)
         {
             return false;
         }

@@ -132,7 +132,7 @@ pub const PASSWORD: RefRect = RefRect::new(656.0, 512.0, 250.0, 34.0);
 pub const SUBMIT: RefRect = RefRect::new(910.0, 512.0, 34.0, 34.0);
 
 /// Power row: four actions, each a 120 px column with 8 px between columns (`largeSpacing`),
-/// so the centres are 128 px apart. Breeze's fifth action (Hibernate) has no FlameWM backend
+/// so the centres are 128 px apart. Breeze's fifth action (Hibernate) has no `FlameWM` backend
 /// and is left out, so the four columns centre on x 800.
 pub const POWER_CENTRES_X: [f64; 4] = [608.0, 736.0, 864.0, 992.0];
 /// Icon box: 48 px, the `iconSizes.large` of the Breeze buttons. Its top is at y 702.
@@ -155,7 +155,7 @@ pub const OTHER_CANCEL: RefRect = RefRect::new(916.0, 644.0, 152.0, 36.0);
 /// footer action that works, so this slot stays empty there.
 pub const FOOTER: RefRect = RefRect::new(8.0, 868.0, 260.0, 24.0);
 
-/// FlameGreet user selector: chevrons either side of the username (same box as [`USERNAME`]).
+/// `FlameGreet` user selector: chevrons either side of the username (same box as [`USERNAME`]).
 pub const USER_PREV: RefRect = RefRect::new(668.0, 459.0, 16.0, 29.0);
 pub const USER_NAME: RefRect = USERNAME;
 pub const USER_NEXT: RefRect = RefRect::new(916.0, 459.0, 16.0, 29.0);
@@ -167,7 +167,7 @@ pub const OSK_LABEL: RefRect = RefRect::new(30.0, 868.0, 112.0, 24.0);
 /// On-screen keyboard panel: bottom centre, above the footer. It is drawn over the power row,
 /// which the keyboard hides from view while it is up.
 pub const OSK_PANEL: RefRect = RefRect::new(320.0, 584.0, 960.0, 248.0);
-/// FlameGreet session selector: in the footer row, after the keyboard button (Breeze shows its session
+/// `FlameGreet` session selector: in the footer row, after the keyboard button (Breeze shows its session
 /// button there).
 pub const SESSION_PREV: RefRect = RefRect::new(150.0, 868.0, 12.0, 24.0);
 pub const SESSION_NAME: RefRect = RefRect::new(164.0, 868.0, 262.0, 24.0);
@@ -507,6 +507,6 @@ mod tests {
             assert!(rect.x + rect.w <= REF_W && rect.bottom() <= REF_H);
         }
         // The button shares the footer row with the session selector and must not cover it.
-        assert!(OSK_BUTTON.x + OSK_BUTTON.w <= SESSION_PREV.x);
+        const { assert!(OSK_BUTTON.x + OSK_BUTTON.w <= SESSION_PREV.x) };
     }
 }

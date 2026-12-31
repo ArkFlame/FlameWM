@@ -56,6 +56,7 @@ const fn paint_widths(out: &mut [u8; BMP_LEN], table: &[(u32, u32)], width: u8) 
     }
 }
 
+#[allow(clippy::large_stack_arrays)] // evaluated at compile time
 const fn bmp_widths() -> [u8; BMP_LEN] {
     let mut out = [1; BMP_LEN];
     // Later paints win, matching `search_width`: zero width is tested before wide.
@@ -66,6 +67,7 @@ const fn bmp_widths() -> [u8; BMP_LEN] {
 }
 
 /// Width of every basic-plane scalar, built at compile time: one load per character instead of two range searches.
+#[allow(clippy::large_stack_arrays)]
 static BMP_WIDTHS: [u8; BMP_LEN] = bmp_widths();
 
 /// Display width of one scalar: 0 for zero-width scalars (combining marks and format controls), 2 for East Asian

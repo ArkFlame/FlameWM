@@ -221,7 +221,7 @@ fn stop_apps_then_loop(signal: LoopSignal) {
 }
 
 /// The managed windows that hold the exit, each with its role: every window a close request reaches
-/// (`Asked`), and every X11 window that cannot take one (`Unclosable`). FlameWM's own components are
+/// (`Asked`), and every X11 window that cannot take one (`Unclosable`). `FlameWM`'s own components are
 /// in neither.
 fn exit_windows(state: &State) -> Vec<(WindowId, WindowRole)> {
     state
@@ -232,7 +232,7 @@ fn exit_windows(state: &State) -> Vec<(WindowId, WindowRole)> {
         .collect()
 }
 
-/// How a managed window takes the exit, or None for a FlameWM component, which the exit leaves alone.
+/// How a managed window takes the exit, or None for a `FlameWM` component, which the exit leaves alone.
 /// An X11 window that does not list `WM_DELETE_WINDOW` is `Unclosable`: smithay destroys such a window
 /// on close, so it is never sent one, but it still holds the exit until it closes or the grace cancels.
 fn exit_role(state: &State, id: WindowId) -> Option<WindowRole> {

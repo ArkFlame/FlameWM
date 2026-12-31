@@ -10,8 +10,8 @@
 //! and its own `RLIMIT_RTTIME` watchdog, and the priority is low, so a runaway thread cannot starve
 //! the machine. Children are not boosted: [`reset_child_priority`] puts every launched program back
 //! at nice 0 and `oom_score_adj` 0 before `exec`. Only the shell keeps the boost and the OOM shield.
-//! The shell and desktop components and XWayland are the exception: the compositor starts them
-//! without a reset, so they inherit its boost, and [`boost_process_threads`] raises XWayland's threads.
+//! The shell and desktop components and `XWayland` are the exception: the compositor starts them
+//! without a reset, so they inherit its boost, and [`boost_process_threads`] raises `XWayland`'s threads.
 
 use std::io;
 use std::time::Duration;

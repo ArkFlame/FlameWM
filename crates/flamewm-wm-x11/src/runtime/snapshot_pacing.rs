@@ -89,7 +89,11 @@ mod tests {
         assert!(!pacing.take_due_windows(inside));
         assert_eq!(
             pacing.wake_in(inside),
-            Some(snapshot_gate::SNAPSHOT_MIN_INTERVAL - Duration::from_millis(10))
+            Some(
+                snapshot_gate::SNAPSHOT_MIN_INTERVAL
+                    .checked_sub(Duration::from_millis(10))
+                    .unwrap()
+            )
         );
         let due = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
         assert!(pacing.take_due_windows(due));

@@ -1380,7 +1380,10 @@ fn stroke_scale(view: (u32, u32), source: (u32, u32)) -> f64 {
     if view.0 == 0 || view.1 == 0 {
         return 1.0;
     }
-    (f64::from(source.0) / f64::from(view.0) + f64::from(source.1) / f64::from(view.1)) / 2.0
+    f64::midpoint(
+        f64::from(source.0) / f64::from(view.0),
+        f64::from(source.1) / f64::from(view.1),
+    )
 }
 
 /// `s` with every point moved from the `view` frame into the `source` frame.
@@ -1590,14 +1593,12 @@ pub fn annotate<C: Connection + EventFd>(
                         x: e.event_x.max(0),
                         y: e.event_y.max(36),
                     };
-                    if !matches!(s.tool, Tool::Pen | Tool::Blackout | Tool::Pixelate) {
-                        if s.points.len() < 2 {
-                            s.points.push(p);
-                        } else {
-                            s.points[1] = p;
-                        }
-                    } else {
+                    if matches!(s.tool, Tool::Pen | Tool::Blackout | Tool::Pixelate)
+                        || s.points.len() < 2
+                    {
                         s.points.push(p);
+                    } else {
+                        s.points[1] = p;
                     }
                     bound_freehand(&mut s.points);
                     // The committed stroke may differ from the last motion drawn on the window.

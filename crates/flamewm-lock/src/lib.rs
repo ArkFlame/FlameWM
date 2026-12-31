@@ -39,7 +39,7 @@ pub mod wayland_preview;
 #[cfg(feature = "x11")]
 pub mod x11;
 
-/// What the lock UI is for. `Lock` is the session lock; `Greeter` is FlameGreet, the login
+/// What the lock UI is for. `Lock` is the session lock; `Greeter` is `FlameGreet`, the login
 /// screen, which adds the user and session selectors and never touches PAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LockMode {

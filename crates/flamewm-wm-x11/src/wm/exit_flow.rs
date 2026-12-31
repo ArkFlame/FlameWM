@@ -16,7 +16,7 @@ use flamewm_applications::session_exit::{
 use flamewm_applications::session_teardown;
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{AtomEnum, Window};
 
 use super::*;
 use crate::classifier::WindowKind;
@@ -36,7 +36,7 @@ pub(super) enum PendingExit {
 pub(super) struct Closing {
     wait: ExitWait,
     started: Instant,
-    /// The role of each normal client in the exit, or None for a FlameWM component. Judged once per
+    /// The role of each normal client in the exit, or None for a `FlameWM` component. Judged once per
     /// window, so a poll costs no round trip for a window it has already seen.
     judged: HashMap<Window, Option<WindowRole>>,
 }
@@ -227,7 +227,7 @@ impl<C: Connection> Wm<'_, C> {
             .collect()
     }
 
-    /// The role of a normal client in the exit, or None for a FlameWM component.
+    /// The role of a normal client in the exit, or None for a `FlameWM` component.
     fn window_role(&self, window: Window) -> Option<WindowRole> {
         if self.is_component_client(window) {
             return None;
@@ -242,7 +242,7 @@ impl<C: Connection> Wm<'_, C> {
         })
     }
 
-    /// Whether the client is one of FlameWM's own components, judged by its `_NET_WM_PID`.
+    /// Whether the client is one of `FlameWM`'s own components, judged by its `_NET_WM_PID`.
     fn is_component_client(&self, window: Window) -> bool {
         self.client_pid(window)
             .ok()
@@ -252,7 +252,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// The `_NET_WM_PID` of `window`, when the client sets it.
     fn client_pid(&self, window: Window) -> Result<Option<u32>, ReplyError> {
-        let atom = flamewm_x11_desktop::atoms::intern(&*self.conn, false, b"_NET_WM_PID")?;
+        let atom = flamewm_x11_desktop::atoms::intern(self.conn, false, b"_NET_WM_PID")?;
         let reply = self
             .conn
             .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?

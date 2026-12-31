@@ -128,8 +128,7 @@ pub(crate) mod touch;
 mod virtual_input;
 pub use self::buttons::TitleClick;
 pub use self::keyboard::{
-    apply_keyboard_layout, install_seat_keyboard, resolved_layout, saved_keyboard_layout,
-    startup_keyboard_layout,
+    apply_keyboard_layout, install_seat_keyboard, resolved_layout, startup_keyboard_layout,
 };
 use self::move_feedback::*;
 pub use self::settings::{saved_drag_feedback, saved_focus_follows_mouse, saved_model_settings};

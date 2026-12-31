@@ -1,4 +1,4 @@
-//! Expression evaluator for the FlameWM calculator. Pure: no windowing, no I/O, no dependencies.
+//! Expression evaluator for the `FlameWM` calculator. Pure: no windowing, no I/O, no dependencies.
 //!
 //! Values are `f64`. Number literals take an optional fraction and exponent (`1.5`, `2e-7`), so
 //! `format_number` output reads back. The grammar takes `+ - * / ^`, the postfix percent `%` (which

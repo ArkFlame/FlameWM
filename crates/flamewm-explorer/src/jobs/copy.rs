@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -23,8 +23,8 @@ pub(crate) fn rename_into(from: &Path, to: &Path, replace: bool) -> io::Result<(
         .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
 }
 
-/// Test seam: makes every flush of a copied file or folder fail, so the error path that reports a write the
-/// disk refused can be exercised.
+// Test seam: makes every flush of a copied file or folder fail, so the error path that reports a write the
+// disk refused can be exercised.
 #[cfg(test)]
 thread_local! {
     pub(super) static SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

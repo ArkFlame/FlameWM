@@ -20,7 +20,6 @@ fn output(name: &str) -> Output {
             subpixel: Subpixel::Unknown,
             make: "bench".into(),
             model: "bench".into(),
-            serial_number: "0".into(),
         },
     )
 }

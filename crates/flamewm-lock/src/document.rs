@@ -33,7 +33,7 @@ const POWER_ICONS: [&[u8]; 4] = [
     include_bytes!("../../../assets/web/breeze/lock/system-switch-user.svg"),
 ];
 const OSK_ICON_SVG: &[u8] = include_bytes!("../../../assets/web/breeze/lock/input-keyboard.svg");
-/// Light rim of the dialog strips and the Other rows: the FlameWM rim at 38%.
+/// Light rim of the dialog strips and the Other rows: the `FlameWM` rim at 38%.
 const RIM: UiColor = UiColor {
     r: 255,
     g: 255,
@@ -69,7 +69,7 @@ const FIELD_FAILED_RIM: UiColor = UiColor {
     a: 140,
 };
 
-/// The FlameWM surface: the default `surfaceColor` at its default `surfaceOpacity`, the owner in
+/// The `FlameWM` surface: the default `surfaceColor` at its default `surfaceOpacity`, the owner in
 /// `flamewm_api::settings_groups`. The password field, the strips and the Other rows take it.
 fn surface() -> UiColor {
     let [r, g, b] = parse_hex_rgb(DEFAULT_SURFACE_COLOR).unwrap_or([0, 0, 0]);
@@ -90,7 +90,7 @@ fn accent_colour(rgb: [u8; 3]) -> UiColor {
     }
 }
 
-/// The password field's fill and focus border: the FlameWM surface with the accent border, or
+/// The password field's fill and focus border: the `FlameWM` surface with the accent border, or
 /// the red-tinted glass when the last attempt failed.
 fn apply_field_colours<V: UiDocumentAccess>(
     view: &mut V,
@@ -356,7 +356,7 @@ pub fn apply_document<V: UiDocumentAccess>(
     Ok(())
 }
 
-/// FlameGreet labels: fills the selector slots that `apply_document` placed. Call only in
+/// `FlameGreet` labels: fills the selector slots that `apply_document` placed. Call only in
 /// `LockMode::Greeter`; in lock mode the slots stay empty and draw nothing.
 pub fn apply_greeter<V: UiDocumentAccess>(
     view: &mut V,
@@ -446,6 +446,7 @@ struct PowerIcon {
 const POWER_ICON_CACHE_LEN: usize = 32;
 
 thread_local! {
+    #[allow(clippy::type_complexity)]
     static POWER_ICON_CACHE: RefCell<Vec<((u32, u32, usize, bool), PowerIcon)>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -1201,7 +1202,10 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         // The keyboard panel and its key slots are hidden by `set_lock_ui_shown(false)` too.
-        let mut hidden: Vec<String> = LOCK_UI_IDS.iter().map(|id| id.to_string()).collect();
+        let mut hidden: Vec<String> = LOCK_UI_IDS
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         hidden.push("lock-osk-panel".to_string());
         hidden.extend((0..OSK_SLOTS).map(osk_key_id));
         hidden.sort_unstable();

@@ -179,7 +179,11 @@ mod tests {
         let mut hover = TipHover::default();
         hover.enter(2, now);
         assert_eq!(
-            hover.poll(now + SHOW_DELAY - Duration::from_millis(1)),
+            hover.poll(
+                (now + SHOW_DELAY)
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
             TipStep::Idle
         );
         assert_eq!(hover.poll(now + SHOW_DELAY), TipStep::Show(2));

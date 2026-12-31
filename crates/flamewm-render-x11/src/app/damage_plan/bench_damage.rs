@@ -1,4 +1,6 @@
 //! Benchmarks for damage computation: command diffing, strip unions, coverage XOR and planning.
+//!
+#![allow(clippy::type_complexity, clippy::chunks_exact_to_as_chunks)] // bench scaffolding
 
 use std::collections::HashSet;
 use std::hint::black_box;
@@ -650,7 +652,9 @@ fn snake_zip(a: &[PaintCommand], b: &[PaintCommand], x: usize, y: usize) -> usiz
 /// Compares whole blocks of four before finishing one by one.
 fn snake_chunked(a: &[PaintCommand], b: &[PaintCommand], x: usize, y: usize) -> usize {
     let blocks = a[x..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(b[y..].chunks_exact(4))
         .take_while(|(p, q)| p == q)
         .count();
@@ -972,7 +976,7 @@ fn bench_coverage_xor() {
         let mut scratch = Vec::new();
         let mut kept = Vec::new();
         let mut memo: Option<(Vec<PaintCommand>, Vec<PaintCommand>, Vec<PixelRegion>)> = None;
-        let mut run = |name: &str, variant: &mut dyn FnMut() -> Vec<PixelRegion>| {
+        let run = |name: &str, variant: &mut dyn FnMut() -> Vec<PixelRegion>| {
             assert_eq!(variant(), expected, "{name} {width}x{height}");
             harness::bench("coverage_xor", name, scale, || {
                 black_box(variant());

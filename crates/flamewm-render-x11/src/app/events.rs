@@ -346,6 +346,7 @@ fn typed_key_payload(state: u32, symbol: u64, input_text: Option<&str>, payload:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_typed_key<F>(
     app: &mut X11App,
     key: &XKeyEvent,

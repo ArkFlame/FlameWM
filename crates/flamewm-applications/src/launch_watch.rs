@@ -6,7 +6,7 @@
 //! user. Both window managers count here; the compositor checks the count on its loop, the X11
 //! manager on the thread that waits for the child.
 //!
-//! Only a window manager process can see that count move. Every other FlameWM process that launches
+//! Only a window manager process can see that count move. Every other `FlameWM` process that launches
 //! applications (the explorer, for one) shares this code, so it must not judge its launches by a
 //! count that never changes there. Such a process never calls [`observe_windows`].
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,7 +198,9 @@ mod tests {
     #[test]
     fn only_a_quick_clean_exit_is_judged_for_a_missing_window() {
         assert!(is_quick_clean_exit(Duration::ZERO));
-        assert!(is_quick_clean_exit(WINDOW_GRACE - Duration::from_millis(1)));
+        assert!(is_quick_clean_exit(
+            WINDOW_GRACE.checked_sub(Duration::from_millis(1)).unwrap()
+        ));
         // The boundary is a child that ran the full grace: it had its time, so it is not judged.
         assert!(!is_quick_clean_exit(WINDOW_GRACE));
         // A child that ran a long session and then exited 0 is not a failed launch.

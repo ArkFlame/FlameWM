@@ -1106,7 +1106,7 @@ pub(crate) fn title_baseline(bar_h: i32, px: f32) -> i32 {
 /// taking the left neighbour's coverage. The loaded face is a single file with no bold variant.
 pub(crate) fn emboldened(coverage: &[u8], index: usize, width: usize) -> u8 {
     let own = coverage[index];
-    if index % width == 0 {
+    if index.is_multiple_of(width) {
         own
     } else {
         own.max(coverage[index - 1])

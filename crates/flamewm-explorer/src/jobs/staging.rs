@@ -203,6 +203,7 @@ pub fn await_staging_idle(timeout: std::time::Duration) -> bool {
 /// when that name is taken; it is never deleted. A purge (a set-aside original whose delete had started) is
 /// finished: its copy was verified and is durable, and a partly deleted tree must not come back. Each entry it
 /// could not clear gets one warning. Nothing happens without `/proc`, where liveness cannot be checked.
+#[must_use]
 pub fn sweep_dead_parts(dir: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     if !Path::new("/proc/self").exists() {

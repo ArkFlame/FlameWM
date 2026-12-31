@@ -51,7 +51,7 @@ pub(super) fn drag_edge_destination(
 }
 
 /// Dwell step at the pointer: a pointer that drifts beyond the reset distance from where the dwell
-/// began restarts it, as KWin does.
+/// began restarts it, as `KWin` does.
 pub(super) fn drag_edge_ready_at(
     previous: Option<EdgeDragPending>,
     client: Window,
@@ -173,7 +173,9 @@ mod tests {
             CLIENT,
             DragEdge::Right,
             RootPoint::new(1919, 531),
-            drift_at + dwell() - Duration::from_millis(1),
+            (drift_at + dwell())
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
         );
         assert!(!ready);
         let (_, ready) = drag_edge_ready_at(

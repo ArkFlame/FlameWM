@@ -687,7 +687,7 @@ fn dirty_keys(
     after: &ProductSettings,
     mut resets: BTreeSet<String>,
 ) -> BTreeSet<String> {
-    for row in STABLE_SETTINGS.iter() {
+    for row in STABLE_SETTINGS {
         if (row.get)(before) != (row.get)(after) {
             resets.insert(row.key.to_owned());
         }

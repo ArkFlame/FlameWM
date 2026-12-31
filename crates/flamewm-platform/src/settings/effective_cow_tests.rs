@@ -13,9 +13,11 @@ fn default_settings_borrow_because_no_reset_is_needed() {
 
 #[test]
 fn off_switch_over_a_non_default_member_resets_into_an_owned_copy() {
-    let mut settings = ProductSettings::default();
-    settings.surface_custom = false;
-    settings.surface_opacity = 10;
+    let settings = ProductSettings {
+        surface_custom: false,
+        surface_opacity: 10,
+        ..ProductSettings::default()
+    };
 
     let effective = settings.effective_cow();
     assert!(matches!(effective, Cow::Owned(_)));
@@ -30,9 +32,11 @@ fn off_switch_over_a_non_default_member_resets_into_an_owned_copy() {
 
 #[test]
 fn on_switch_keeps_stored_members_and_stays_borrowed() {
-    let mut settings = ProductSettings::default();
-    settings.surface_custom = true;
-    settings.surface_opacity = 10;
+    let settings = ProductSettings {
+        surface_custom: true,
+        surface_opacity: 10,
+        ..ProductSettings::default()
+    };
 
     let effective = settings.effective_cow();
     assert!(matches!(effective, Cow::Borrowed(_)));
@@ -42,8 +46,10 @@ fn on_switch_keeps_stored_members_and_stays_borrowed() {
 
 #[test]
 fn owned_effective_is_idempotent_and_matches_the_borrowed_form() {
-    let mut settings = ProductSettings::default();
-    settings.surface_opacity = 10;
+    let settings = ProductSettings {
+        surface_opacity: 10,
+        ..ProductSettings::default()
+    };
     let once = settings.effective();
     assert_eq!(once.effective(), once);
     assert!(matches!(once.effective_cow(), Cow::Borrowed(_)));

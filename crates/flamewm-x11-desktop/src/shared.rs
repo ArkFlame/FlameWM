@@ -462,10 +462,10 @@ mod tests {
         assert_eq!(snapshot.count, 1);
         assert_eq!(snapshot.active_index, 0);
         // Two names for one desktop is a mismatch: the list is dropped rather than truncated.
-        assert!(snapshot.names.is_empty());
+        assert_eq!(snapshot.names.len(), 0);
         let snapshot = workspace_snapshot(4, 8, b"", 9);
         assert_eq!(snapshot.active_index, 3);
-        assert!(snapshot.names.is_empty());
+        assert_eq!(snapshot.names.len(), 0);
     }
 
     #[test]

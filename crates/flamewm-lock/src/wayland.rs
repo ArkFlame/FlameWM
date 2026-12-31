@@ -1498,7 +1498,7 @@ impl LockClient {
         match outcome {
             crate::pam::Outcome::Unlocked => flamewm_api::diag_eprintln!("flamewm-lock: unlocked"),
             crate::pam::Outcome::Denied => {
-                flamewm_api::diag_eprintln!("flamewm-lock: authentication denied")
+                flamewm_api::diag_eprintln!("flamewm-lock: authentication denied");
             }
             crate::pam::Outcome::PasswordExpired => {
                 flamewm_api::diag_eprintln!(

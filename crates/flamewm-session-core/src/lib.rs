@@ -735,10 +735,11 @@ pub fn cursor_environment(
     let resolved_theme = resolve_cursor_theme(requested_theme, &cursor_roots.join(":"));
     // The runtime `default` theme goes first so a fallback to `default` inherits the selection.
     // An explicit FlameWM cursor path stays isolated and gets no fallback root.
-    if explicit_cursor_path.is_none() && fallback_theme_valid(&resolved_theme) {
-        if let Some(root) = cursor_fallback_root(non_empty("XDG_RUNTIME_DIR").map(String::as_str)) {
-            cursor_roots.insert(0, root.display().to_string());
-        }
+    if explicit_cursor_path.is_none()
+        && fallback_theme_valid(&resolved_theme)
+        && let Some(root) = cursor_fallback_root(non_empty("XDG_RUNTIME_DIR").map(String::as_str))
+    {
+        cursor_roots.insert(0, root.display().to_string());
     }
     environment.insert("XCURSOR_THEME".to_owned(), resolved_theme);
     environment.insert("XCURSOR_PATH".to_owned(), cursor_roots.join(":"));

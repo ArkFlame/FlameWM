@@ -333,7 +333,7 @@ impl State {
     /// ends, as the X11 `MoveWindowNextMonitor` and `MoveWindowPrevMonitor` actions do. The window
     /// keeps its offset from its output's origin, a maximized or snapped window is laid out again in
     /// the target work area, and each surface's output tag follows it. A fullscreen window moves with
-    /// its cover: it is fullscreen on the target output (KWin `Window::sendToOutput` keeps the
+    /// its cover: it is fullscreen on the target output (`KWin` `Window::sendToOutput` keeps the
     /// requested fullscreen state across outputs).
     pub(super) fn move_focused_to_monitor(&mut self, forward: bool) {
         let Some(id) = self.focused else {
@@ -401,18 +401,17 @@ impl State {
             .model
             .visible_top_first_iter()
             .find(|id| self.window_output_name(*id) == to_name.as_str());
-        match candidate {
-            Some(id) => self.set_focus(Some(id)),
-            None => {
-                let target = self.work_area_on(&to_name);
-                let centre_x = f64::from(target.x) + f64::from(target.w) / 2.0;
-                let centre_y = f64::from(target.y) + f64::from(target.h) / 2.0;
-                self.pointer = smithay::utils::Point::from((centre_x, centre_y));
-                self.raw_pointer = self.pointer;
-                self.pointer_hit = None;
-                self.request_cursor_paint();
-                self.resolve_pointer_hover();
-            }
+        if let Some(id) = candidate {
+            self.set_focus(Some(id));
+        } else {
+            let target = self.work_area_on(&to_name);
+            let centre_x = f64::from(target.x) + f64::from(target.w) / 2.0;
+            let centre_y = f64::from(target.y) + f64::from(target.h) / 2.0;
+            self.pointer = smithay::utils::Point::from((centre_x, centre_y));
+            self.raw_pointer = self.pointer;
+            self.pointer_hit = None;
+            self.request_cursor_paint();
+            self.resolve_pointer_hover();
         }
         self.monitor_focus_cursor = Some((to_name, self.focused));
         self.request_full_redraw();

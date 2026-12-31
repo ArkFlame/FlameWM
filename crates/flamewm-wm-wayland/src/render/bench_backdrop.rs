@@ -1,5 +1,6 @@
 //! Benchmarks of the desktop backdrop's per-recapture CPU work: blur, change detection, crop and
 //! stamp matching. Stored sizes are those of a 1080p and a 4K output.
+#![allow(clippy::items_after_statements)] // test and bench scaffolding
 
 use super::super::backdrop_tiles::tile_grid;
 use super::*;
@@ -469,7 +470,7 @@ fn bench_backdrop_assemble() {
             ),
             (
                 "to_vec",
-                Box::new(move |out: &mut Vec<u8>| *out = black_box(parts).quarter.to_vec()),
+                Box::new(move |out: &mut Vec<u8>| *out = black_box(parts).quarter.clone()),
             ),
             (
                 "reused_extend",
@@ -506,7 +507,7 @@ fn bench_backdrop_assemble() {
             (
                 "iter_copied",
                 Box::new(move |out: &mut Vec<u8>| {
-                    *out = black_box(parts).quarter.iter().copied().collect();
+                    *out = black_box(parts).quarter.clone();
                 }),
             ),
             (
@@ -778,7 +779,7 @@ fn bench_backdrop_titlebar_crop() {
                                 for (dy, row) in chunk.chunks_exact_mut(width * 4).enumerate() {
                                     let (y0, y1, ty) = line(band * 7 + dy);
                                     for (pixel, &(x0, x1, tx)) in
-                                        row.chunks_exact_mut(4).zip(columns)
+                                        row.as_chunks_mut::<4>().0.iter_mut().zip(columns)
                                     {
                                         for (c, value) in pixel.iter_mut().enumerate() {
                                             let a = texel(x0, y0, c) * (1024 - ty)
@@ -853,7 +854,7 @@ fn bench_backdrop_stamp_match() {
                     && a.iter().zip(b).all(|(x, y)| x.1 == y.1)
             }),
             ("no_early_exit", |a, b| {
-                a.len() == b.len() && a.iter().zip(b).fold(true, |same, (x, y)| same & (x == y))
+                a.len() == b.len() && a.iter().zip(b).fold(true, |same, (x, y)| same && (x == y))
             }),
             ("chunks8", |a, b| {
                 a.len() == b.len() && a.chunks(8).zip(b.chunks(8)).all(|(x, y)| x == y)

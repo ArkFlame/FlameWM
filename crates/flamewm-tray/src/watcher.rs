@@ -2264,15 +2264,15 @@ mod request_timeout_tests {
             state.take_expired(later),
             vec![Pending::Layout(silent.clone())]
         );
-        assert!(state.sent_at.is_empty());
-        assert!(state.take_expired(later).is_empty());
+        assert_eq!(state.sent_at.len(), 0);
+        assert_eq!(state.take_expired(later).len(), 0);
     }
 
     #[test]
     fn a_fresh_request_is_not_taken() {
         let mut state = WatcherState::default();
         state.track(50, Pending::Layout(item(":1.8")));
-        assert!(state.take_expired(Instant::now()).is_empty());
+        assert_eq!(state.take_expired(Instant::now()).len(), 0);
         assert_eq!(state.pending.len(), 1);
     }
 
@@ -2552,7 +2552,7 @@ mod tests {
         let mut cache = ThemeIconCache::default();
         let first_text = first.to_str().expect("utf-8 path").to_owned();
         assert_eq!(cache.resolve(&root, "app-status"), Some(first_text.clone()));
-        assert!(cache.lookups.is_empty());
+        assert_eq!(cache.lookups.len(), 0);
         let key = (root.clone(), "app-status".to_owned());
         let walked_at = cache.uncached[&key].at;
         // The repeat lookup reuses the stored walk: the entry keeps its timestamp.
@@ -2787,7 +2787,7 @@ mod foreign_watcher_tests {
         let added = adopt_foreign_items(&mut registry, &entries);
         assert_eq!(added, vec![first.clone(), second.clone()]);
         // A second listing adds nothing new: the items are already known.
-        assert!(adopt_foreign_items(&mut registry, &entries).is_empty());
+        assert_eq!(adopt_foreign_items(&mut registry, &entries).len(), 0);
     }
 
     #[test]

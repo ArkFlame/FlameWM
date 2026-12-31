@@ -22,7 +22,7 @@ pub fn format_number(value: f64) -> String {
     if (1e-6..1e15).contains(&magnitude) {
         let exponent = magnitude.log10().floor() as i32;
         let decimals = (SIGNIFICANT_DIGITS - 1 - exponent).max(0) as usize;
-        trim_fraction(&format!("{:.*}", decimals, value))
+        trim_fraction(&format!("{value:.decimals$}"))
     } else {
         let text = format!("{:.*e}", (SIGNIFICANT_DIGITS - 1) as usize, value);
         match text.split_once('e') {

@@ -459,6 +459,7 @@ fn breadcrumbs_cached(path: &Path) -> Rc<Vec<(String, PathBuf)>> {
 // measure. Measuring a candidate fold lays the document out, so all four inputs can affect its
 // result; the measure carries the output scale and the backend that widths came from.
 thread_local! {
+    #[allow(clippy::type_complexity)]
     static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,i32,flamewm_ui_document::MeasureSource,usize)>>=const { RefCell::new(None) };
 }
 /// Right inset of the address field's content box: 9px padding plus the 1px border
@@ -1665,7 +1666,7 @@ impl ExplorerApp {
                     // Contents are set even off-view, so a row that glides into view later already shows its entry.
                     doc.visible(&row.row, in_view)?;
                     let grid = self.view_mode == prefs::ViewMode::Thumbnails;
-                    let columns = self.grid_columns();
+                    let _columns = self.grid_columns();
                     doc.position(&row.row, if grid { cell_x } else { SIDEBAR_WIDTH }, cell_y)?;
                     // An inline edit rebinds the name cell, so it always rewrites.
                     if reuse && written[slot] == Some(index) && self.edit.is_none() {

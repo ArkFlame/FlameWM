@@ -1,7 +1,7 @@
 //! Logout and power-off that first ask every application window to close.
 //!
 //! Shape follows Plasma's `ksmserver` (`logout.cpp`): clients are asked to quit before anything is
-//! killed. ksmserver proceeds after its client timeout; FlameWM cancels instead, because it has no
+//! killed. ksmserver proceeds after its client timeout; `FlameWM` cancels instead, because it has no
 //! save protocol and a window still open at the grace may hold unsaved work. The session stays up,
 //! the user is told which windows stayed open, and nothing is killed on that path. A request repeated
 //! during the wait never ends it early: it asks the open windows again and names them in a fresh
@@ -16,7 +16,7 @@
 //!
 //! Only after the windows are gone does the compositor stop the launched applications, through
 //! [`crate::session_teardown::stop_launched_apps_in_background`] so its loop keeps serving meanwhile.
-//! FlameWM's own components (the desktop, the shell and the on-screen keyboard) are never asked to
+//! `FlameWM`'s own components (the desktop, the shell and the on-screen keyboard) are never asked to
 //! close; see [`is_component_executable`].
 
 use std::path::Path;
@@ -221,7 +221,7 @@ pub fn unclosable_notice(action: ExitAction, titles: &[String]) -> (String, Stri
     (summary, body)
 }
 
-/// Whether an executable file name belongs to FlameWM's own components, which are never asked to
+/// Whether an executable file name belongs to `FlameWM`'s own components, which are never asked to
 /// close and never counted as open application windows.
 #[must_use]
 pub fn is_component_executable(name: &str) -> bool {
@@ -237,7 +237,7 @@ pub fn executable_name(path: &Path) -> Option<String> {
     Some(name.trim_end_matches(" (deleted)").to_owned())
 }
 
-/// Whether the process `pid` runs one of FlameWM's own components. A pid that cannot be read is
+/// Whether the process `pid` runs one of `FlameWM`'s own components. A pid that cannot be read is
 /// not a component, so an unknown window is treated as an application.
 #[must_use]
 pub fn is_component_pid(pid: u32) -> bool {
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(exit_step(0, grace * 2), ExitStep::Proceed);
         assert_eq!(exit_step(1, Duration::ZERO), ExitStep::Wait);
         assert_eq!(
-            exit_step(3, grace - Duration::from_millis(1)),
+            exit_step(3, grace.checked_sub(Duration::from_millis(1)).unwrap()),
             ExitStep::Wait
         );
         assert_eq!(exit_step(1, grace), ExitStep::Cancel);
@@ -331,7 +331,10 @@ mod tests {
         // The request did not end the wait: the windows still decide.
         assert_eq!(exit_step(2, Duration::ZERO), ExitStep::Wait);
         assert_eq!(
-            exit_step(2, CLOSE_GRACE - Duration::from_millis(1)),
+            exit_step(
+                2,
+                CLOSE_GRACE.checked_sub(Duration::from_millis(1)).unwrap()
+            ),
             ExitStep::Wait
         );
         assert_eq!(exit_step(2, CLOSE_GRACE), ExitStep::Cancel);
@@ -385,7 +388,7 @@ mod tests {
 
     #[test]
     fn a_forced_choice_counts_only_while_the_offer_is_live() {
-        let live = FORCE_OFFER - Duration::from_millis(1);
+        let live = FORCE_OFFER.checked_sub(Duration::from_millis(1)).unwrap();
         assert_eq!(offer_step(false, Duration::ZERO), OfferStep::Wait);
         assert_eq!(offer_step(false, live), OfferStep::Wait);
         assert_eq!(offer_step(true, Duration::ZERO), OfferStep::Force);
@@ -424,7 +427,7 @@ mod tests {
         ];
         assert_eq!(windows_with_role(&windows, WindowRole::Asked), vec![1, 3]);
         assert_eq!(windows_with_role(&windows, WindowRole::Unclosable), vec![2]);
-        assert!(windows_with_role::<u32>(&[], WindowRole::Asked).is_empty());
+        assert_eq!(windows_with_role::<u32>(&[], WindowRole::Asked).len(), 0);
     }
 
     #[test]

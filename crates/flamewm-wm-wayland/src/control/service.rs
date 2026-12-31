@@ -352,7 +352,7 @@ impl Service {
             server,
             host: RefCell::new(host),
             mirror,
-            catalog: catalog.into(),
+            catalog,
             commands,
             published: RefCell::new(Vec::new()),
             published_workspaces: RefCell::new(None),
@@ -480,6 +480,7 @@ impl Service {
         self.scale_stamp.set(stamp);
     }
 
+    #[allow(clippy::option_option)]
     /// The settings file parsed for `stamp`. Returns the finished parse when it matches `stamp`;
     /// otherwise starts one on a worker and returns `None`, so the loop never reads and parses it.
     fn parsed_scales(
@@ -952,7 +953,7 @@ impl Service {
         let delay_ms = self.bus_backoff_ms.get();
         self.bus_backoff_ms.set(next_bus_backoff_ms(delay_ms));
         let timer = Timer::from_duration(Duration::from_millis(delay_ms));
-        match state.loop_handle.insert_source(timer, |_, _, state| {
+        match state.loop_handle.insert_source(timer, |_, (), state| {
             if let Some(service) = state.control.clone() {
                 service.bus_retry.set(None);
                 service.reconnect_bus(state);
@@ -961,7 +962,7 @@ impl Service {
         }) {
             Ok(token) => self.bus_retry.set(Some(token)),
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: bus reconnect timer failed: {error}")
+                flamewm_api::diag_eprintln!("flamewm-wayland: bus reconnect timer failed: {error}");
             }
         }
     }

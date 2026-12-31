@@ -485,15 +485,12 @@ pub fn fs_path(text: &str) -> PathBuf {
     bytes.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
     for part in parts {
         // A backslash starts `xHH`, one byte in hex. Any other backslash stays as it is.
-        match escaped_byte(part) {
-            Some(byte) => {
-                bytes.push(byte);
-                bytes.extend_from_slice(&part.as_bytes()[3..]);
-            }
-            None => {
-                bytes.push(b'\\');
-                bytes.extend_from_slice(part.as_bytes());
-            }
+        if let Some(byte) = escaped_byte(part) {
+            bytes.push(byte);
+            bytes.extend_from_slice(&part.as_bytes()[3..]);
+        } else {
+            bytes.push(b'\\');
+            bytes.extend_from_slice(part.as_bytes());
         }
     }
     PathBuf::from(OsString::from_vec(bytes))
@@ -1013,10 +1010,7 @@ mod tests {
     fn duplicate_groups_match_the_reference_on_crowded_indexes() {
         for seed in 1..=8 {
             let index = crowded_index(400, seed);
-            assert_ne!(
-                reference_groups(&index, usize::MAX),
-                [] as [std::vec::Vec<usize>; 0]
-            );
+            assert_ne!(reference_groups(&index, usize::MAX).len(), 0);
             for limit in [0, 1, 3, 6, usize::MAX] {
                 assert_eq!(
                     duplicate_groups(&index, limit),

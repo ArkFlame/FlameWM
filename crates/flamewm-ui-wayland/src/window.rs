@@ -679,20 +679,19 @@ impl Window {
     /// the fractional scale and the viewport maps it back. Without one, the buffer holds the logical
     /// size times the integer buffer scale, and `set_buffer_scale` maps it back.
     fn physical(&self) -> (u32, u32, f32) {
-        match self.viewport {
-            Some(_) => (
+        if self.viewport.is_some() {
+            (
                 scaled(self.width, self.scale_120),
                 scaled(self.height, self.scale_120),
                 self.scale_120 as f32 / SCALE_ONE as f32,
-            ),
-            None => {
-                let scale = self.integer_scale.max(1) as u32;
-                (
-                    self.width.saturating_mul(scale),
-                    self.height.saturating_mul(scale),
-                    scale as f32,
-                )
-            }
+            )
+        } else {
+            let scale = self.integer_scale.max(1) as u32;
+            (
+                self.width.saturating_mul(scale),
+                self.height.saturating_mul(scale),
+                scale as f32,
+            )
         }
     }
 
@@ -824,7 +823,7 @@ fn end_press(open: &mut [Option<OpenPress>; 2], pending_releases: &mut u32, devi
 
 /// Ends `device`'s open press when the seat withdraws the device. The compositor sends no release
 /// for it, so the owner would hold it for good (a repeating key, for one). The owner gets the
-/// release after any click still queued, since deliver_input sends clicks before releases.
+/// release after any click still queued, since `deliver_input` sends clicks before releases.
 fn end_device_press(
     open: &mut [Option<OpenPress>; 2],
     pending_releases: &mut u32,

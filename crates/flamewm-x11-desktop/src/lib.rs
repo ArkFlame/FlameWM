@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};

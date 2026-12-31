@@ -86,7 +86,7 @@ pub fn commit(slot: &mut Option<DndIcon>, surface: &WlSurface, delta: Option<Poi
 }
 
 /// The icon offset after one commit: each commit moves the icon by its buffer offset, which is
-/// absent (no move) for most commits. Matches anvil and KWin `DragAndDropIcon::commit`.
+/// absent (no move) for most commits. Matches anvil and `KWin` `DragAndDropIcon::commit`.
 pub fn accumulate_offset(
     offset: Point<i32, Logical>,
     delta: Option<Point<i32, Logical>>,

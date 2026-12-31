@@ -490,6 +490,7 @@ pub fn unpremultiply_swapped_in_place(pixels: &mut [u8]) {
 /// `UNPREMULTIPLY[a][c]` is `c * 255 / a`, rounded and clamped; a lookup replaces three divisions.
 static UNPREMULTIPLY: [[u8; 256]; 256] = unpremultiply_table();
 
+#[allow(clippy::large_stack_arrays)] // evaluated at compile time into a static
 const fn unpremultiply_table() -> [[u8; 256]; 256] {
     let mut table = [[0u8; 256]; 256];
     let mut a = 1;

@@ -107,20 +107,20 @@ pub const POLL_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Waits up to `pause` for the stop pipe and reports whether the watch must end. A failed wait sleeps
 /// the same pause and reports no stop, so the caller's retry loop stays paced.
+#[must_use]
 pub fn stop_requested_within(stop_rx: &OwnedFd, pause: Duration) -> bool {
     let mut fds = [PollFd::new(stop_rx, PollFlags::IN)];
     let timeout = Timespec {
         tv_sec: pause.as_secs() as _,
         tv_nsec: pause.subsec_nanos().into(),
     };
-    match poll(&mut fds, Some(&timeout)) {
-        Ok(_) => fds[0]
+    if poll(&mut fds, Some(&timeout)).is_ok() {
+        fds[0]
             .revents()
-            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
-        Err(_) => {
-            thread::sleep(pause);
-            false
-        }
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+    } else {
+        thread::sleep(pause);
+        false
     }
 }
 

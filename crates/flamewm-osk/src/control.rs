@@ -338,9 +338,9 @@ mod tests {
         let start = Instant::now();
         let mut connections = Connections::default();
         connections.accept(&listener, start);
-        assert!(connections.drain(start).is_empty());
+        assert_eq!(connections.drain(start).len(), 0);
         assert!(connections.is_waiting(), "still inside its deadline");
-        assert!(connections.drain(start + READ_TIMEOUT).is_empty());
+        assert_eq!(connections.drain(start + READ_TIMEOUT).len(), 0);
         assert!(
             !connections.is_waiting(),
             "dropped once its deadline passes"
@@ -429,7 +429,7 @@ mod tests {
         let mut connections = Connections::default();
         // Paused: the listener is not polled, so nothing is taken from the backlog yet.
         connections.pause_for_descriptors(start);
-        assert!(connections.drain(start).is_empty());
+        assert_eq!(connections.drain(start).len(), 0);
         // Resumed: the same connection is accepted and its command read.
         assert!(connections.resume_due(start + ACCEPT_BACKOFF));
         connections.accept(&listener, start + ACCEPT_BACKOFF);

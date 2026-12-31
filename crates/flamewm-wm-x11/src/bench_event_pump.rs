@@ -1,4 +1,6 @@
 //! Benchmarks for event coalescing (`scripts/bench-areas`). Pure in-process.
+//!
+#![allow(clippy::suspicious_map, irrefutable_let_patterns)] // bench scaffolding
 
 use std::collections::VecDeque;
 use std::hint::black_box;

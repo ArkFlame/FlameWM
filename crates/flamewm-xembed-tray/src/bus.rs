@@ -394,10 +394,11 @@ fn bus_signal(state: &RefCell<State>, message: &Message) -> MessageDisposition {
         return MessageDisposition::Unhandled;
     }
     let items = message.get_items();
-    if let [MessageItem::Str(name), _, MessageItem::Str(new_owner)] = items.as_slice() {
-        if name.as_str() == WATCHER_NAME && !new_owner.is_empty() {
-            state.borrow_mut().watcher_arrived = true;
-        }
+    if let [MessageItem::Str(name), _, MessageItem::Str(new_owner)] = items.as_slice()
+        && name.as_str() == WATCHER_NAME
+        && !new_owner.is_empty()
+    {
+        state.borrow_mut().watcher_arrived = true;
     }
     MessageDisposition::Handled
 }

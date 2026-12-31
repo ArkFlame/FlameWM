@@ -1,4 +1,11 @@
 //! Benchmarks for hit testing, id lookup, damage, paint-command lowering, window shadows and image
+//!
+#![allow(
+    clippy::type_complexity,
+    clippy::iter_cloned_collect,
+    clippy::redundant_slicing,
+    clippy::manual_clear
+)] // bench scaffolding
 //! scaling. Run with `scripts/bench-areas`.
 
 use crate::*;

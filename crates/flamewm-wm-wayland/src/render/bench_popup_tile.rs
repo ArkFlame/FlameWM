@@ -1,4 +1,5 @@
 //! Hover popup backdrop tile: the CPU work of one cache miss, per rounding and packing variant.
+#![allow(clippy::chunks_exact_to_as_chunks)] // test and bench scaffolding
 
 use std::hint::black_box;
 
@@ -100,7 +101,7 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
         .collect();
     let table = &table;
     let lut: Vec<u8> = (0..=u16::MAX)
-        .map(|i| (((i >> 8) as u32 * (i & 255) as u32 + 127) / 255).min(255) as u8)
+        .map(|i| ((u32::from(i >> 8) * u32::from(i & 255) + 127) / 255).min(255) as u8)
         .collect();
     let lut = &lut;
     // Corner pixels of an already swizzled opaque buffer, redone with their coverage.
@@ -133,7 +134,9 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
             Box::new(move || {
                 work.copy_from_slice(source);
                 round_popup_rgba(&mut work, w, h, radius);
-                work.chunks_exact(4)
+                work.as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|px| premultiply(px, px[3]))
                     .collect::<Vec<u8>>()
             })
@@ -144,7 +147,7 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
                 work.copy_from_slice(source);
                 round_popup_rgba(&mut work, w, h, radius);
                 let mut out = Vec::with_capacity(work.len());
-                for px in work.chunks_exact(4) {
+                for px in work.as_chunks::<4>().0 {
                     let a = usize::from(px[3]) << 8;
                     out.extend_from_slice(&[
                         lut[a | usize::from(px[2])],
@@ -193,7 +196,12 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
         ("recycled_buffer", {
             let mut buffer = source.to_vec();
             Box::new(move || {
-                for (dst, px) in buffer.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                for (dst, px) in buffer
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.chunks_exact(4))
+                {
                     dst.copy_from_slice(&[px[2], px[1], px[0], 255]);
                 }
                 patch(&mut buffer);
@@ -221,7 +229,7 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
                 let mut out = Vec::with_capacity(source.len());
                 for (y, row) in source.chunks_exact(w * 4).enumerate() {
                     let cornered = y < n || y + n >= h;
-                    for (x, px) in row.chunks_exact(4).enumerate() {
+                    for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
                         let alpha = if cornered && (x < n || x + n >= w) {
                             rounded_alpha(px[3], coverage(y * w + x, w, h, radius))
                         } else {
@@ -241,7 +249,12 @@ fn miss_variants(area: &str, source: &[u8], w: usize, h: usize, radius: u32) {
                 let (top, low) = out.split_at_mut(half);
                 let (a, b) = source.split_at(half);
                 let swizzle = |dst: &mut [u8], src: &[u8]| {
-                    for (dst, px) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    for (dst, px) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.chunks_exact(4))
+                    {
                         dst.copy_from_slice(&[px[2], px[1], px[0], 255]);
                     }
                 };

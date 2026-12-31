@@ -17,7 +17,7 @@ fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// O_NONBLOCK keeps a FIFO from blocking the open; the fstat check then refuses it.
+/// `O_NONBLOCK` keeps a FIFO from blocking the open; the fstat check then refuses it.
 fn file_flags() -> OFlags {
     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
 }
@@ -81,7 +81,7 @@ pub(crate) fn check_export_dir(dir: &Path, owner: u32) -> Result<(), ExportError
 
 /// Writes `bytes` to `dir/name` through a temp file: write, fsync, rename over the final name, fsync
 /// the directory. The greeter sees the old file or the new one, never a partial one. `create_new`
-/// (O_EXCL) never follows a planted symlink, and `rename` replaces a symlink at the final name rather
+/// (`O_EXCL`) never follows a planted symlink, and `rename` replaces a symlink at the final name rather
 /// than writing through it.
 pub(crate) fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ExportError> {
     let tmp = dir.join(format!("{name}.tmp"));

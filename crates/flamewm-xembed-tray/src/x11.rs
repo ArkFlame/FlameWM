@@ -1,11 +1,11 @@
 //! X11 owner of `_NET_SYSTEM_TRAY_S<n>`. It docks legacy tray clients into a container window,
-//! redirects them through XComposite, watches their pixels with XDamage, and forwards tray clicks.
+//! redirects them through `XComposite`, watches their pixels with `XDamage`, and forwards tray clicks.
 //!
 //! Follows KDE's `xembed-sni-proxy` (`fdoselectionmanager.cpp`, `sniproxy.cpp`). A docked container
 //! waits off-screen with no input region. A click moves it under the pointer with the icon's centre
 //! on the pointer, takes input and stacks above, then delivers the press and release as KDE does:
-//! synthetic `SendEvent` when the client selected ButtonPress (or a descendant did), XTest otherwise.
-//! The container is then hidden again at once, or after 300 ms under Wayland for XTest clicks.
+//! synthetic `SendEvent` when the client selected `ButtonPress` (or a descendant did), `XTest` otherwise.
+//! The container is then hidden again at once, or after 300 ms under Wayland for `XTest` clicks.
 //!
 //! Deliberate differences: the selection is claimed with `CurrentTime` (ICCCM-permitted, and it
 //! avoids a blocking timestamp round trip at login); the off-screen placement stands in for KDE's
@@ -57,13 +57,13 @@ const TITLE_UNITS: u32 = 512;
 /// Where a docked container waits between clicks: one pixel past the widest icon to the left and
 /// above the screen, so the whole container is off every screen and cannot be hit.
 const HIDDEN_POSITION: i16 = -257;
-/// How long an XTest click keeps its container under the pointer on Wayland, where the event must
-/// pass through XWayland and the compositor before it reaches the client (KDE uses the same delay).
+/// How long an `XTest` click keeps its container under the pointer on Wayland, where the event must
+/// pass through `XWayland` and the compositor before it reaches the client (KDE uses the same delay).
 pub const WAYLAND_RELEASE_DELAY: Duration = Duration::from_millis(300);
-/// Deepest window tree the ButtonPress check descends. Real icon trees are two or three levels deep.
+/// Deepest window tree the `ButtonPress` check descends. Real icon trees are two or three levels deep.
 const BUTTON_CHECK_DEPTH: u8 = 8;
 
-/// What the owner did with one X event. The caller mirrors these into the StatusNotifierItem export.
+/// What the owner did with one X event. The caller mirrors these into the `StatusNotifierItem` export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     /// A client docked: its container exists, and the client is redirected, damaged and mapped.
@@ -77,7 +77,7 @@ pub enum TrayEvent {
 }
 
 /// How a click reaches a docked client, chosen once at dock time as KDE does: synthetic events when
-/// the client (or a descendant) selected ButtonPress, XTest for the rest.
+/// the client (or a descendant) selected `ButtonPress`, `XTest` for the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClickMode {
     Direct,
@@ -113,7 +113,7 @@ pub struct XEmbedTray {
     visual: ContainerVisual,
     black_pixel: u32,
     docked: BTreeMap<u32, Docked>,
-    /// True in a Wayland session, where KDE warps the pointer and delays the XTest release.
+    /// True in a Wayland session, where KDE warps the pointer and delays the `XTest` release.
     wayland: bool,
     net_wm_name: u32,
     utf8_string: u32,
@@ -381,7 +381,7 @@ impl XEmbedTray {
     /// Injects a tray click into a docked client, as KDE's proxy does. The container moves so the
     /// icon's centre is under the reported pointer position, takes input and stacks above; the press
     /// and release follow; then the container is hidden again. Returns `Ok(true)` when the hide is
-    /// left to the caller: an XTest click under Wayland, which must wait [`WAYLAND_RELEASE_DELAY`]
+    /// left to the caller: an `XTest` click under Wayland, which must wait [`WAYLAND_RELEASE_DELAY`]
     /// before [`Self::release_click`]. Returns `Ok(false)` for a window that is not docked.
     pub fn forward_click(&self, click: Click) -> FlameResult<bool> {
         let Some(docked) = self.docked.get(&click.window).copied() else {
@@ -744,8 +744,8 @@ impl XEmbedTray {
 }
 
 /// KDE's test for whether a client takes button presses itself: its own event mask selects
-/// ButtonPress, or a descendant's does. A window whose `do_not_propagate` mask blocks ButtonPress
-/// stops the search there, as KDE does. Any X error counts as "no", which sends the click by XTest.
+/// `ButtonPress`, or a descendant's does. A window whose `do_not_propagate` mask blocks `ButtonPress`
+/// stops the search there, as KDE does. Any X error counts as "no", which sends the click by `XTest`.
 fn wants_button_press(conn: &RustConnection, window: u32, depth: u8) -> bool {
     let press = u32::from(EventMask::BUTTON_PRESS);
     let Ok(cookie) = conn.get_window_attributes(window) else {
@@ -771,7 +771,7 @@ fn wants_button_press(conn: &RustConnection, window: u32, depth: u8) -> bool {
         .any(|child| wants_button_press(conn, child, depth + 1))
 }
 
-/// The visual the containers use. `argb` is true when it is a 32-bit TrueColor visual.
+/// The visual the containers use. `argb` is true when it is a 32-bit `TrueColor` visual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VisualPick {
     id: u32,

@@ -1305,7 +1305,10 @@ mod tests {
         let mut provider = test_provider();
         provider.snapshot.available = ServiceAvailability::Available;
         provider.stop();
-        assert!(provider.snapshot().available == ServiceAvailability::Unavailable);
+        assert_eq!(
+            provider.snapshot().available,
+            ServiceAvailability::Unavailable
+        );
         assert!(!provider.snapshot().present);
     }
 

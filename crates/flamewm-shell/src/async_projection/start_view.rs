@@ -882,7 +882,7 @@ fn project_app_window(
     }
     // Background prefetch: the app rows outside the window, nearest first. Re-queued on every
     // window projection, so a scroll, category or search change re-prioritises the queue.
-    if let Some(loader) = loader.as_deref_mut() {
+    if let Some(loader) = loader {
         loader.set_prefetch(prefetch_names_outside(rows, first, last), icon_device_px);
         pump_start_prefetch(loader);
     }

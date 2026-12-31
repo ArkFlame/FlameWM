@@ -309,9 +309,8 @@ fn bench_rubber_toggle_variants() {
                     for i in 0..count {
                         let hit = |b: Rect| {
                             (x0[i] < b.right())
-                                & (b.x < x1[i])
-                                & (y0[i] < b.bottom())
-                                & (b.y < y1[i])
+                                && (b.x < x1[i]) & (y0[i] < b.bottom())
+                                && (b.y < y1[i])
                         };
                         out[len] = i as u32;
                         len += usize::from(hit(old) != hit(new));

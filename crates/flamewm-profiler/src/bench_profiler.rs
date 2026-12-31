@@ -1,4 +1,6 @@
 //! Benchmarks of the instrumentation that sits on every hot path, and of the memory report parser.
+//!
+#![allow(deprecated, clippy::semicolon_if_nothing_returned)] // bench scaffolding
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

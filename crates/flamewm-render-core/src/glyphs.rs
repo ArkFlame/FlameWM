@@ -805,6 +805,7 @@ static FALLBACK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Every installed fallback wake, keyed by its subscription id. Every open window registers one, so
 /// the worker calls all of them after an answer that changes paint.
+#[allow(clippy::type_complexity)]
 static FALLBACK_WAKES: Mutex<Vec<(u64, Box<dyn Fn() + Send>)>> = Mutex::new(Vec::new());
 
 /// Next subscription id for [`add_fallback_wake`].

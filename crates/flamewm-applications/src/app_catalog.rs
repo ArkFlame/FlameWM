@@ -2328,7 +2328,7 @@ mod localized_search_tests {
         assert_eq!(catalog.search("einstellungen").len(), 1);
         assert_eq!(catalog.search("text editor").len(), 1);
         assert_eq!(catalog.search("editor einstell").len(), 1);
-        assert!(catalog.search("editor browser").is_empty());
+        assert_eq!(catalog.search("editor browser").len(), 0);
     }
 }
 

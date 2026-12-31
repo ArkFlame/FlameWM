@@ -6,7 +6,7 @@
 //! the `org.freedesktop.ScreenSaver` service on the session bus. That is the service `flamewm-inhibit`
 //! serves inside the window manager, or whichever desktop service owns the name. The inhibition is held
 //! under this process's own unique name, so the service drops it if this process exits. The logout, user
-//! switch and suspend flags have no FlameWM effect and are accepted without a hold.
+//! switch and suspend flags have no `FlameWM` effect and are accepted without a hold.
 //!
 //! An inhibition ends when the caller closes its request `handle` with `org.freedesktop.impl.portal.Request.Close`
 //! (sent by the frontend), or when the frontend's unique name leaves the bus. `CreateMonitor` is not served.
@@ -168,7 +168,7 @@ fn parse_inhibit(items: &[MessageItem]) -> Result<Request, String> {
     let MessageItem::UInt32(flags) = flags else {
         return Err("flags must be a uint32".into());
     };
-    let handle: &str = &**handle;
+    let handle: &str = handle;
     Ok(Request {
         handle: handle.to_owned(),
         app_id: app_id.clone(),
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn only_the_idle_flag_takes_a_hold() {
         assert_eq!(8 & FLAG_IDLE, FLAG_IDLE);
-        assert_eq!(12 & FLAG_IDLE, FLAG_IDLE);
+        assert_eq!(0b1100 & FLAG_IDLE, FLAG_IDLE);
         assert_eq!(1 & FLAG_IDLE, 0);
         assert_eq!(4 & FLAG_IDLE, 0);
     }
@@ -351,7 +351,7 @@ mod tests {
         ];
         assert_eq!(release_holder(&mut holds, ":1.5"), vec![11, 13]);
         assert_eq!(holds, vec![hold(":1.6", "/h/b", 12)]);
-        assert!(release_holder(&mut holds, ":1.5").is_empty());
+        assert_eq!(release_holder(&mut holds, ":1.5").len(), 0);
     }
 
     #[test]

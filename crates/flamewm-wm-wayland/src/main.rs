@@ -29,7 +29,7 @@
 //!   and nothing on `PATH`, so the packaging gate can run it before installing dependencies.
 //! - `--probe`: read-only prerequisite report, exit 0 when every required prerequisite exists.
 //! - `--greeter [--variant wayland] [--config <path>]`: greetd greeter host only. Runs the greeter
-//!   client, no XWayland, shell, control API or user-config reads; exits with the client's status
+//!   client, no `XWayland`, shell, control API or user-config reads; exits with the client's status
 //!   (0 after a started session). Refuses to start unless `GREETD_SOCK` is reachable (exit 1).
 //!
 //! Startup diagnostics: every stage writes

@@ -148,26 +148,6 @@ fn tile_geometry_stays_centered_in_generated_tile() {
     assert_eq!(DESKTOP_TILE_HEIGHT, 82.0);
 }
 
-/// Reads an integer `prop:Npx` declaration from the body of `.<selector> { ... }`.
-fn css_px(css: &str, selector: &str, prop: &str) -> i32 {
-    let head = format!(".{selector} {{");
-    let start = css
-        .find(&head)
-        .unwrap_or_else(|| panic!("missing rule {head}"))
-        + head.len();
-    let body = &css[start..start + css[start..].find('}').expect("unclosed rule")];
-    let key = format!("{prop}:");
-    let value_start = body
-        .find(&key)
-        .unwrap_or_else(|| panic!("missing {prop} in {selector}"))
-        + key.len();
-    let value: String = body[value_start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    value.parse().expect("integer px value")
-}
-
 #[test]
 fn launcher_metadata_prefers_icon_value_then_kind_default() {
     assert_eq!(
@@ -538,7 +518,7 @@ fn transient_visibility_hides_all_transient_nodes_before_first_paint() {
     for id in TRANSIENT_HIDDEN_IDS {
         assert!(probe.hidden.contains(&id.to_owned()), "hides {id}");
     }
-    assert_eq!(probe.shown, [] as [std::string::String; 0]);
+    assert_eq!(probe.shown.len(), 0);
     // Showing one restores its authored display; unrelated nodes untouched.
     probe
         .visible("desktop-menu", true)

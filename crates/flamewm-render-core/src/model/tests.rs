@@ -174,14 +174,18 @@ mod paint_revision_tests {
             ],
             vec![],
         );
-        let mut paint_only = Style::default();
-        paint_only.opacity = 0.5;
+        let paint_only = Style {
+            opacity: 0.5,
+            ..Style::default()
+        };
         doc.document.nodes[0].hover_style = Some(std::sync::Arc::new(paint_only));
         assert!(!doc.hover_moves_layout(None, Some(0)));
         assert!(!doc.hover_moves_layout(Some(0), None));
 
-        let mut box_change = Style::default();
-        box_change.width = Length::Px(40.0);
+        let box_change = Style {
+            width: Length::Px(40.0),
+            ..Style::default()
+        };
         doc.document.nodes[0].hover_style = Some(std::sync::Arc::new(box_change));
         assert!(doc.hover_moves_layout(None, Some(0)));
         assert!(doc.hover_moves_layout(Some(0), Some(1)));

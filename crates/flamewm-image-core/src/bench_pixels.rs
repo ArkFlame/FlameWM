@@ -1,4 +1,10 @@
 //! Decode, scale, composition and blur benchmarks (`scripts/bench-areas`).
+//!
+#![allow(
+    clippy::type_complexity,
+    clippy::needless_range_loop,
+    clippy::chunks_exact_to_as_chunks
+)] // bench scaffolding
 
 use std::hint::black_box;
 

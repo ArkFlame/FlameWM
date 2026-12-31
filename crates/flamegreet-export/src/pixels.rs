@@ -23,6 +23,7 @@ pub enum Format {
 }
 
 /// Identifies the format by magic bytes only. The file name and extension are ignored.
+#[must_use]
 pub fn sniff(bytes: &[u8]) -> Option<Format> {
     if bytes.starts_with(PNG_SIG) {
         Some(Format::Png)
@@ -50,7 +51,7 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Walks JPEG marker segments up to the first frame header (SOF). Standalone markers (SOI, RSTn,
+/// Walks JPEG marker segments up to the first frame header (SOF). Standalone markers (SOI, `RSTn`,
 /// TEM) have no length; fill bytes (0xFF) are skipped. Stops at EOI or SOS, which come too late.
 fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut pos = 2;
@@ -143,7 +144,7 @@ pub fn check_output(png: &[u8]) -> Result<(), ExportError> {
 /// checks above read only lengths and types.
 #[cfg(test)]
 pub(crate) fn minimal_png(w: u32, h: u32, extra: &[&[u8; 4]]) -> Vec<u8> {
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
         out.extend((data.len() as u32).to_be_bytes());
         out.extend(kind);
         out.extend(data);
@@ -154,11 +155,11 @@ pub(crate) fn minimal_png(w: u32, h: u32, extra: &[&[u8; 4]]) -> Vec<u8> {
     ihdr.extend(w.to_be_bytes());
     ihdr.extend(h.to_be_bytes());
     ihdr.extend([8, 2, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, *b"IHDR", &ihdr);
     for kind in extra {
-        chunk(&mut out, kind, &[]);
+        chunk(&mut out, **kind, &[]);
     }
-    chunk(&mut out, b"IEND", &[]);
+    chunk(&mut out, *b"IEND", &[]);
     out
 }
 

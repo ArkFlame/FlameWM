@@ -8,7 +8,7 @@
 //! The file is read on every call. [`ColorSchemeWatch`] watches it and emits `SettingChanged` when the
 //! value changes, so a switch reaches open apps without a restart. Accent colour and contrast are not
 //! served: a `Read` of them is refused with `NotFound`, and the frontend falls through to the next
-//! backend. This backend never writes settings or GSettings state.
+//! backend. This backend never writes settings or `GSettings` state.
 
 use std::ffi::CString;
 use std::io::Read as _;
@@ -45,7 +45,7 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// Answers a call on the Settings interface. `None` when the message is not one this backend serves.
 #[must_use]
 pub fn answer(message: &Message) -> Option<MessageDisposition> {
-    if !message.interface().is_some_and(|i| &*i == INTERFACE) {
+    if message.interface().is_none_or(|i| &*i != INTERFACE) {
         return None;
     }
     let member = message.member()?;

@@ -45,6 +45,34 @@ fn logical_area(area: Rect, device_scale: f64) -> Rect {
     Rect::new(left, top, right - left, bottom - top)
 }
 
+/// The `RandR` monitor that contains `point`, if `RandR` answers.
+fn monitor_at(conn: &RustConnection, root: Window, point: Point) -> Option<Rect> {
+    let reply = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
+    reply
+        .monitors
+        .iter()
+        .map(|monitor| {
+            Rect::new(
+                i32::from(monitor.x),
+                i32::from(monitor.y),
+                i32::from(monitor.width),
+                i32::from(monitor.height),
+            )
+        })
+        .find(|area| area.contains(point))
+}
+
+/// Reads a root-window CARDINAL property as 32-bit words, for `root_work_area`.
+fn root_cardinals(conn: &RustConnection, root: Window, name: &str) -> FlameResult<Vec<u32>> {
+    let atom = intern(conn, true, name.as_bytes()).map_err(FlameError::io)?;
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1024)
+        .map_err(FlameError::io)?
+        .reply()
+        .map_err(FlameError::io)?;
+    Ok(reply.value32().into_iter().flatten().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::logical_area;
@@ -73,32 +101,4 @@ mod tests {
             Rect::new(0, 0, 667, 400)
         );
     }
-}
-
-/// The `RandR` monitor that contains `point`, if `RandR` answers.
-fn monitor_at(conn: &RustConnection, root: Window, point: Point) -> Option<Rect> {
-    let reply = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
-    reply
-        .monitors
-        .iter()
-        .map(|monitor| {
-            Rect::new(
-                i32::from(monitor.x),
-                i32::from(monitor.y),
-                i32::from(monitor.width),
-                i32::from(monitor.height),
-            )
-        })
-        .find(|area| area.contains(point))
-}
-
-/// Reads a root-window CARDINAL property as 32-bit words, for `root_work_area`.
-fn root_cardinals(conn: &RustConnection, root: Window, name: &str) -> FlameResult<Vec<u32>> {
-    let atom = intern(conn, true, name.as_bytes()).map_err(FlameError::io)?;
-    let reply = conn
-        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1024)
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?;
-    Ok(reply.value32().into_iter().flatten().collect())
 }

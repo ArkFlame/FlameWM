@@ -60,6 +60,7 @@ impl<H: PartialEq> GammaHolders<H> {
 
     /// Whether a live control holds `output`. The compositor's built-in Night Light table checks this
     /// and stays out of the output while it is `true`.
+    #[must_use]
     pub fn output_held(&self, output: &str) -> bool {
         self.holders.iter().any(|(name, _)| name.as_str() == output)
     }

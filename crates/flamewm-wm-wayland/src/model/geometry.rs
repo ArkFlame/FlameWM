@@ -22,6 +22,7 @@ impl Grips {
     }
 
     /// The 100 % grips, the reference every test expects unless it sets a scale.
+    #[cfg(test)]
     pub const UNIT: Self = Self {
         band: RESIZE_GRIP,
         corner: CORNER_GRIP,

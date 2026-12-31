@@ -138,11 +138,11 @@ fn text_layout_survives_seeded_odd_input() {
         let plain = layout_styled(&text, size, weight, width, wrap, break_anywhere, overflow);
         assert_finite(&plain, case);
 
-        if case % 8 == 0 {
-            if let Some(carets) = caret_positions(&text, size) {
-                for caret in carets {
-                    assert!(caret.is_finite(), "case {case}: caret {caret}");
-                }
+        if case % 8 == 0
+            && let Some(carets) = caret_positions(&text, size)
+        {
+            for caret in carets {
+                assert!(caret.is_finite(), "case {case}: caret {caret}");
             }
         }
     }

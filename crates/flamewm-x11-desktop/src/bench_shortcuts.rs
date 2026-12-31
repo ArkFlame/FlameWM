@@ -1,4 +1,6 @@
 //! Benchmarks for keysym to keycode resolution (`scripts/bench-areas`).
+//!
+#![allow(clippy::type_complexity)] // bench scaffolding
 
 use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;

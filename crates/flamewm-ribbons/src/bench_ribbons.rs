@@ -1,4 +1,6 @@
 //! Lock-screen animation: one simulation step plus one CPU frame.
+//!
+#![allow(clippy::chunks_exact_to_as_chunks, unused_mut)] // bench scaffolding
 
 use std::hint::black_box;
 

@@ -146,6 +146,7 @@ const GRID_CELL_HEIGHT: f32 = 142.0;
 fn grid_columns_for_width(width: f32) -> usize {
     (width.max(GRID_CELL_WIDTH) / GRID_CELL_WIDTH).floor().max(1.0) as usize
 }
+#[cfg(test)]
 fn grid_step_target(current: usize, count: usize, columns: usize) -> usize {
     current.saturating_add(columns).min(count.saturating_sub(1))
 }
@@ -902,7 +903,7 @@ enum Pending {
         sources: Vec<PathBuf>,
         directory: PathBuf,
     },
-    /// An executable or AppImage the user chose to run from its prompt (never run by a double-click).
+    /// An executable or `AppImage` the user chose to run from its prompt (never run by a double-click).
     /// The identity is the file the prompt showed; the run goes ahead only while the path still names it.
     Run(PathBuf, flamewm_explorer::run_file::RunIdentity),
 }

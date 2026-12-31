@@ -66,7 +66,7 @@ fn reactor_error(error: impl std::fmt::Display) -> FlameError {
     FlameError::unavailable(error.to_string())
 }
 
-/// Under Wayland the tray runs on XWayland, and XWayland publishes `DISPLAY` only once it is up.
+/// Under Wayland the tray runs on `XWayland`, and `XWayland` publishes `DISPLAY` only once it is up.
 /// Without it there is no X server to claim the tray on, so the tray refuses to start rather than
 /// guessing; the autostart entry tries again.
 fn check_display() -> FlameResult<()> {
@@ -165,10 +165,10 @@ fn on_bus_ready(session: &Rc<RefCell<Session>>) -> FdAction {
         schedule_redial(session, &mut s);
         return FdAction::Continue;
     }
-    if s.sni.take_watcher_arrival() {
-        if let Err(error) = s.sni.register_all() {
-            eprintln!("flamewm-xembed-tray: registering icons with the watcher failed: {error}");
-        }
+    if s.sni.take_watcher_arrival()
+        && let Err(error) = s.sni.register_all()
+    {
+        eprintln!("flamewm-xembed-tray: registering icons with the watcher failed: {error}");
     }
     forward_clicks(session, &mut s);
     FdAction::Continue
@@ -202,7 +202,7 @@ fn schedule_redial(session: &Rc<RefCell<Session>>, s: &mut Session) {
     }
 }
 
-/// Injects the clicks the item methods queued since the last bus turn. An XTest click under Wayland
+/// Injects the clicks the item methods queued since the last bus turn. An `XTest` click under Wayland
 /// keeps its container open for a while, so its hide is a timer; the others hide at once.
 fn forward_clicks(session: &Rc<RefCell<Session>>, s: &mut Session) {
     for click in s.sni.take_clicks() {
@@ -221,7 +221,7 @@ fn schedule_release(session: &Rc<RefCell<Session>>, s: &mut Session, click: Clic
     let timer_session = Rc::clone(session);
     let window = click.window;
     if let Err(error) = s.handle.register_timer(WAYLAND_RELEASE_DELAY, move || {
-        release(&timer_session, window)
+        release(&timer_session, window);
     }) {
         eprintln!("flamewm-xembed-tray: release of icon {window:#x} scheduled late: {error}");
         if let Err(error) = s.tray.release_click(window) {
@@ -250,10 +250,10 @@ fn flush(session: &Rc<RefCell<Session>>) {
             Err(error) => eprintln!("flamewm-xembed-tray: icon {window:#x} not refreshed: {error}"),
         }
     }
-    if changed.any() {
-        if let Err(error) = s.sni.announce(changed) {
-            eprintln!("flamewm-xembed-tray: icon signal not sent: {error}");
-        }
+    if changed.any()
+        && let Err(error) = s.sni.announce(changed)
+    {
+        eprintln!("flamewm-xembed-tray: icon signal not sent: {error}");
     }
 }
 

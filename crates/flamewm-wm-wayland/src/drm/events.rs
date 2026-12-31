@@ -245,7 +245,7 @@ fn driver_name(device: &DrmDevice) -> String {
     }
 }
 
-/// `Instant` of a kernel CLOCK_MONOTONIC flip stamp `tv`. The clock is read once, right after
+/// `Instant` of a kernel `CLOCK_MONOTONIC` flip stamp `tv`. The clock is read once, right after
 /// `observed` (the wake), so the flip happened `now - tv` before `observed`. `None` for a stamp that
 /// is zero, in the future, or more than a second old: such a stamp does not describe this flip.
 fn kernel_flip_instant(tv: Duration, observed: std::time::Instant) -> Option<std::time::Instant> {
@@ -1408,7 +1408,7 @@ fn send_frame_callbacks_with(
             let hidden = match layer.layer() {
                 Layer::Top => opaque_top_cover,
                 Layer::Bottom | Layer::Background => opaque_cover,
-                _ => false,
+                Layer::Overlay => false,
             };
             let throttle = toplevel_throttle(hidden, millihertz);
             send_frames_surface_tree(surface, layer_output, time, throttle, |_, _| {

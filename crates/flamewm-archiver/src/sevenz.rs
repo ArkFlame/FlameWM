@@ -1268,10 +1268,7 @@ pub(crate) fn rollback_moved(root: &OwnedFd, moved: &mut Vec<MovedNode>, made: &
             continue;
         };
         let is_dir = FileType::from_raw_mode(meta.st_mode) == FileType::Directory;
-        if is_dir != node.is_dir
-            || u64::from(meta.st_dev) != node.dev
-            || u64::from(meta.st_ino) != node.ino
-        {
+        if is_dir != node.is_dir || meta.st_dev != node.dev || meta.st_ino != node.ino {
             continue;
         }
         let flags = if node.is_dir {

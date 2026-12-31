@@ -3,7 +3,7 @@
 //! A responsive client is always asked to close with `WM_DELETE_WINDOW`, so an application with
 //! unsaved data can show its own prompt. Only a client that missed its `_NET_WM_PING` can be
 //! force-quit, and only by a second close within [`FORCE_QUIT_WINDOW`] of the first. The double
-//! press is the confirmation: a stray press cannot lose work. KWin draws the same line: its
+//! press is the confirmation: a stray press cannot lose work. `KWin` draws the same line: its
 //! ping-timeout dialog kills a process only when the user picks Force Quit.
 
 use std::time::{Duration, Instant};
@@ -81,7 +81,9 @@ mod tests {
     #[test]
     fn a_press_just_inside_the_window_still_force_quits() {
         let armed = Instant::now();
-        let edge = armed + FORCE_QUIT_WINDOW - Duration::from_millis(1);
+        let edge = (armed + FORCE_QUIT_WINDOW)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(
             decide_close(true, Some(armed), edge),
             CloseDecision::ForceKill

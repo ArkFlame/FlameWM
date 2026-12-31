@@ -256,18 +256,17 @@ pub(super) fn compose_tiles(
     let mut out = vec![0u8; sw * sh * 4];
     let mut cursor = 0;
     for TilePlan { rect, key, pixels } in plans {
-        match pixels {
-            Some(pixels) => copy_tile(&mut out, sw, rect, &pixels)?,
-            None => {
-                let end = cursor + rect.w * rect.h * 4;
-                let tile = blurred
-                    .get(cursor..end)
-                    .ok_or("the blur returned too few backdrop tiles")?;
-                cursor = end;
-                copy_tile(&mut out, sw, rect, tile)?;
-                let owned = tile.to_vec();
-                TILE_CACHE.with_borrow_mut(|cache| cache.insert(key, owned));
-            }
+        if let Some(pixels) = pixels {
+            copy_tile(&mut out, sw, rect, &pixels)?;
+        } else {
+            let end = cursor + rect.w * rect.h * 4;
+            let tile = blurred
+                .get(cursor..end)
+                .ok_or("the blur returned too few backdrop tiles")?;
+            cursor = end;
+            copy_tile(&mut out, sw, rect, tile)?;
+            let owned = tile.to_vec();
+            TILE_CACHE.with_borrow_mut(|cache| cache.insert(key, owned));
         }
     }
     if cursor != blurred.len() {

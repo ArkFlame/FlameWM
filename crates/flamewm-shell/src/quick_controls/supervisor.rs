@@ -630,7 +630,7 @@ mod tests {
             write_available(&mut pipe, b"OPEN\n"),
             Err(SupervisorError::WouldBlock)
         ));
-        assert!(pipe.taken.is_empty());
+        assert_eq!(pipe.taken.len(), 0);
     }
 
     fn req() -> OpenRequest {
@@ -710,7 +710,7 @@ mod tests {
         }
         assert!(exited, "fixture host should exit");
         assert!(sup.take_host_exit());
-        assert!(sup.take_open_results().expect("drain").is_empty());
+        assert_eq!(sup.take_open_results().expect("drain").len(), 0);
         sup.shutdown().expect("shutdown");
     }
 
@@ -934,7 +934,7 @@ mod tests {
             sup.child.is_some(),
             "host is not killed before the ack timeout"
         );
-        assert!(sup.take_open_results().expect("drain").is_empty());
+        assert_eq!(sup.take_open_results().expect("drain").len(), 0);
         // Past the deadline the host is killed and the OPEN resolves as HostExited.
         sup.ack_timeout = Duration::ZERO;
         assert!(

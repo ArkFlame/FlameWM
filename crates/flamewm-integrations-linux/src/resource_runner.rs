@@ -1609,7 +1609,7 @@ fn wait_budget(deadlines: [Option<Duration>; 3]) -> Duration {
     deadlines
         .into_iter()
         .flatten()
-        .fold(IDLE_CAP, |budget, deadline| budget.min(deadline))
+        .fold(IDLE_CAP, std::cmp::Ord::min)
 }
 
 /// Returns the registered scope for a policy unit only when its control group still matches.

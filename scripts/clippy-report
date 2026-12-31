@@ -3,6 +3,9 @@
 # cores and --keep-going reports every broken crate in one pass. `cargo clippy --fix` fixes crates one
 # at a time and rechecks each target, so it takes many times longer; do not use it on the workspace.
 # The target directory persists, so only changed crates are rechecked on the next run.
+# `--fix` then applies the compiler's own suggested replacements from that one pass to files under
+# crates/. Review the diff and run again: some suggestions need a hand edit, and each pass may reveal
+# crates the earlier errors hid.
 set -euo pipefail
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/cargo-lock.sh"
 flamewm_cargo_lock_acquire
@@ -12,13 +15,42 @@ target="${FLAMEWM_CLIPPY_TARGET:-$HOME/.cache/flamewm-ci-target}"
 mkdir -p "$target"
 log="$target/clippy.log"
 status=0
+format=short
+[ "${1:-}" = --fix ] && format=json
 docker run --rm --init -u "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo \
     -e CARGO_TARGET_DIR=/target -e PATH=/rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin \
     -v "$root:$root" -v "$git_dir:$git_dir" -v "$target:/target" -v "${RUSTUP_HOME:-$HOME/.rustup}:/rustup:ro" \
     -v "${CARGO_HOME:-$HOME/.cargo}/registry:/cargo/registry" -v /etc/passwd:/etc/passwd:ro -w "$root" \
     flamewm-ci-local:jammy cargo clippy --keep-going --workspace --all-targets --all-features \
-    --message-format=short -- -D warnings >"$log" 2>&1 || status=$?
-grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$log" | sort -u || true
-grep -E '^error: (failed|could not)' "$log" | sort -u || true
-printf 'clippy exit %s, full log: %s\n' "$status" "$log"
+    --message-format="$format" -- -D warnings >"$log" 2>&1 || status=$?
+if [ "$format" = short ]; then
+    grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$log" | sort -u || true
+    grep -E '^error: (failed|could not)' "$log" | sort -u || true
+    printf 'clippy exit %s, full log: %s\n' "$status" "$log"
+    exit "$status"
+fi
+
+# One line per replacement, last first within each file, so earlier byte offsets stay valid.
+edits="$target/clippy-edits.tsv"
+grep '^{' "$log" | jq -r 'select(.reason == "compiler-message") | .message
+    | first(.children[] | select(any(.spans[]; .suggested_replacement != null))) // empty
+    | .spans[] | select(.suggested_replacement != null and .suggestion_applicability != "HasPlaceholders"
+        and (.file_name | startswith("crates/"))
+        and .suggestion_applicability != "Unspecified"
+        and (.suggested_replacement | test("^(mod|use) |\\] as \\[") | not))
+    | [.file_name, .byte_start, .byte_end, (.suggested_replacement | @base64)] | @tsv' \
+    | sort -u | sort -t$'\t' -k1,1 -k2,2nr -k3,3nr >"$edits"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+applied=0 last_file= last_start=0
+while IFS=$'\t' read -r file start end replacement; do
+    [ "$file" = "$last_file" ] && [ "$end" -gt "$last_start" ] && continue
+    { head -c "$start" "$root/$file"; base64 -d <<<"$replacement"; tail -c "+$((end + 1))" "$root/$file"; } >"$tmp"
+    cat "$tmp" >"$root/$file"
+    last_file="$file" last_start="$start" applied=$((applied + 1))
+done <"$edits"
+grep '^{' "$log" | jq -r 'select(.reason == "compiler-message") | .message | select(.level == "error")
+    | select(all(.children[]; all(.spans[]; .suggested_replacement == null)))
+    | (.spans[] | select(.is_primary)) as $s | "\($s.file_name):\($s.line_start): \(.message)"' | sort -u
+printf 'clippy exit %s, applied %s replacements; unfixed errors are listed above\n' "$status" "$applied"
 exit "$status"

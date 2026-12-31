@@ -1,7 +1,7 @@
 //! Window-manager actions for recognised touchpad swipes.
 //!
 //! `swipe.rs` classifies a gesture; this module decides what the classified gesture does. A
-//! three-finger horizontal swipe steps the workspace grid, as KWin's virtual desktop switcher does
+//! three-finger horizontal swipe steps the workspace grid, as `KWin`'s virtual desktop switcher does
 //! (`.vendor/kwin-master/src/virtualdesktops.cpp`, `registerTouchpadSwipeShortcut`): a left swipe
 //! reveals the workspace to the right, so it goes to the next one. Four-finger swipes, vertical
 //! swipes and every other gesture stay with the clients that received the events.

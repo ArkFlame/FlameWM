@@ -155,7 +155,10 @@ mod tests {
         }
         let now = start + secs(90);
         assert!(!governor.take(now));
-        assert!(governor.is_open(now) && !governor.ready(now + COOL_DOWN - secs(1)));
+        assert!(
+            governor.is_open(now)
+                && !governor.ready((now + COOL_DOWN).checked_sub(secs(1)).unwrap())
+        );
         assert!(governor.ready(now + COOL_DOWN));
         governor.reset();
         assert!(governor.ready(now));

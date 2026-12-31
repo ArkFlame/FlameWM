@@ -773,9 +773,9 @@ mod tests {
     /// Re-pinned for the Resolution and Refresh rate rows on the Displays page.
     /// Re-pinned for the Screensaver page switch and mode-dependent rows.
     /// Re-pinned for the Settings slider rows (#629).
-    /// Re-pinned 960_845 -> 1_001_453 for the intended Settings changes since 545657bc6 (the window
+    /// Re-pinned `960_845` -> `1_001_453` for the intended Settings changes since 545657bc6 (the window
     /// shadows row hidden on Wayland, 0957c3bec; the unused style rules removed, 5dae070c7).
-    /// Re-pinned 1_001_453 / 0xbb70_632c_8fc3_794b -> 1_001_453 / 0x804c_6558_0a7f_f79b for the
+    /// Re-pinned `1_001_453` / `0xbb70_632c_8fc3_794b` -> `1_001_453` / `0x804c_6558_0a7f_f79b` for the
     /// window shadows row shown directly in the Desktop Windows card.
     /// Re-pinned for the 0.2.106 Settings changes (taskbar entry titles row).
     #[test]

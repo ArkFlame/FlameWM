@@ -1,4 +1,6 @@
 //! Capture slot bookkeeping: one publish, lease and release cycle.
+//!
+#![allow(clippy::zero_sized_map_values)] // bench scaffolding
 
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque};
 use std::hint::black_box;

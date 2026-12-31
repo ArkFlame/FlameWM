@@ -135,11 +135,11 @@ pub enum Kind {
 /// The `RESOURCE_MANAGER` lines [`Props::publish_device_scale`] last merged.
 #[derive(Clone, Default, PartialEq)]
 struct ResourceLines {
-    /// The `Xft.dpi` value FlameWM last wrote, if any; a return to 1.0 clears only that write.
+    /// The `Xft.dpi` value `FlameWM` last wrote, if any; a return to 1.0 clears only that write.
     dpi: Option<u32>,
     /// The `Xft.*` lines and scaled `Xcursor.size` last asked for.
     xft: Vec<(&'static str, String)>,
-    /// The resource keys FlameWM wrote itself. A line of any other key is the user's and is kept.
+    /// The resource keys `FlameWM` wrote itself. A line of any other key is the user's and is kept.
     owned: Vec<&'static str>,
 }
 
@@ -713,7 +713,7 @@ impl Props {
     }
 
     /// Root window size in X pixels as the connection setup reports it (no round trip). It is the size
-    /// XWayland had when this connection opened, which is what a startup log line needs.
+    /// `XWayland` had when this connection opened, which is what a startup log line needs.
     fn root_px(&self) -> (u16, u16) {
         let screen = &self.conn.setup().roots[0];
         (screen.width_in_pixels, screen.height_in_pixels)
@@ -791,7 +791,7 @@ impl Props {
         let existing = if dpi.is_some() || previous.dpi.is_some() {
             merge_xft_dpi(&current.value, dpi)
         } else {
-            current.value.to_vec()
+            current.value.clone()
         };
         let (merged, written) = merge_xft_lines(&existing, xft, &previous.owned);
         if merged.is_empty() {
@@ -1184,8 +1184,8 @@ fn request_extent(asked: Option<u32>, current: i32) -> i32 {
 
 /// The geometry of a managed X11 window, in logical units. Smithay's `X11Surface::geometry()` and
 /// `configure()` are logical (X pixels divided by the client scale; `configure` multiplies back on
-/// the way out), so the model rect is the value to send and XWayland gets `logical * scale`. A
-/// fullscreen client keeps the size it asked for (`asked`, already logical from its ConfigureRequest,
+/// the way out), so the model rect is the value to send and `XWayland` gets `logical * scale`. A
+/// fullscreen client keeps the size it asked for (`asked`, already logical from its `ConfigureRequest`,
 /// else its current size); the model rect only places it. `window_stretch` fills the output.
 fn managed_x11_geometry(
     window: &X11Surface,
@@ -1308,7 +1308,7 @@ fn x11_to_logical(rect: Rectangle<i32, Logical>, scale: Scale) -> Rectangle<i32,
 }
 
 /// An X window's client rect in logical root coordinates. `geometry()` is already logical (Smithay
-/// divides XWayland's native pixels by the client scale), so this only changes the type.
+/// divides `XWayland`'s native pixels by the client scale), so this only changes the type.
 fn x11_logical_probe(window: &X11Surface) -> Rect {
     let geometry = window.geometry();
     Rect::new(
@@ -1473,7 +1473,7 @@ fn placement_reread_needed(
 impl Unmanaged {
     /// Where this entry is drawn and hit-tested, logical root coordinates: the placed output rect
     /// for a fullscreen override-redirect window, else the window's geometry. Smithay already
-    /// converted XWayland's native pixels to logical, so no client-scale division happens here.
+    /// converted `XWayland`'s native pixels to logical, so no client-scale division happens here.
     #[must_use]
     pub fn placed_geometry(&self) -> Rectangle<i32, Logical> {
         match self.placed {
@@ -1789,7 +1789,7 @@ thread_local! {
 }
 
 impl State {
-    /// Runs the X11 WM setup on a helper thread so the compositor loop keeps dispatching Wayland. XWayland
+    /// Runs the X11 WM setup on a helper thread so the compositor loop keeps dispatching Wayland. `XWayland`
     /// answers the setup's X replies only while that dispatch runs, so a blocking setup on the loop stalls it.
     ///
     /// The loop side has a deadline. The first of {result, deadline} settles the start; a late result is dropped.
@@ -3315,8 +3315,8 @@ fn is_xft_dpi_line(line: &[u8]) -> bool {
 }
 
 /// Merges the `Xft.*` lines in `wanted` into `existing` and returns the bytes and the keys written.
-/// A key in `owned` (FlameWM wrote it last time) is replaced. A key with no line is written. A line
-/// the user wrote for a key FlameWM does not own is kept as it is, and that key is not written.
+/// A key in `owned` (`FlameWM` wrote it last time) is replaced. A key with no line is written. A line
+/// the user wrote for a key `FlameWM` does not own is kept as it is, and that key is not written.
 fn merge_xft_lines(
     existing: &[u8],
     wanted: &[(&'static str, String)],
@@ -3328,7 +3328,7 @@ fn merge_xft_lines(
         let key = line
             .split(|&byte| byte == b':')
             .next()
-            .map(|key| key.trim_ascii());
+            .map(<[u8]>::trim_ascii);
         match wanted.iter().find(|(name, _)| key == Some(name.as_bytes())) {
             Some((name, _)) if owned.contains(name) => {}
             Some((name, _)) => {
@@ -3375,7 +3375,7 @@ mod resource_manager_tests {
 
     #[test]
     fn removing_the_only_line_leaves_nothing_to_write() {
-        assert_eq!(merge_xft_dpi(b"Xft.dpi:\t144\n", None), [] as [u8; 0]);
+        assert_eq!(merge_xft_dpi(b"Xft.dpi:\t144\n", None).len(), 0);
     }
 
     #[test]

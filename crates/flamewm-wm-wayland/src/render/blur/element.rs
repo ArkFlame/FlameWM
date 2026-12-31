@@ -36,6 +36,7 @@ impl BlurElement {
     }
 
     /// Replaces the blurred texture (after a re-run). Bumps the commit so the rect is damaged.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn set_texture(&mut self, texture: GlesTexture) {
         self.texture = Some(texture);
         self.commit.increment();

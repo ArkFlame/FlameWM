@@ -900,7 +900,7 @@ fn x_extent_to_logical(width: u32, height: u32, device_scale: f64) -> (u32, u32)
     } else {
         1.0
     };
-    let cover = |extent: u32| (extent as f64 / device_scale).ceil().max(1.0) as u32;
+    let cover = |extent: u32| (f64::from(extent) / device_scale).ceil().max(1.0) as u32;
     (cover(width), cover(height))
 }
 
@@ -1124,7 +1124,7 @@ fn checked_size(value: i32) -> Result<u32, String> {
 
 /// Panel and X-geometry scale in percent for an output: the larger of the native X device scale
 /// (`_FLAMEWM_DEVICE_SCALE`, the largest live output scale) and the output's own `shell_scale_percent`.
-/// XWayland clients render at the native scale, so a 100% output on a 125% X root still gets 125 X px
+/// `XWayland` clients render at the native scale, so a 100% output on a 125% X root still gets 125 X px
 /// per logical px. Plain X11 (no device property) falls back to the output's own scale.
 #[must_use]
 pub fn x_px_scale_percent(output_scale_percent: u16) -> u16 {
@@ -1136,7 +1136,7 @@ pub fn x_px_scale_percent(output_scale_percent: u16) -> u16 {
 
 /// Shared X scale for shell surfaces on `output` (no output in view: 100). Every X-coordinate size
 /// uses this, never the output's own `shell_scale_percent` alone, so one bar/menu/popup matches
-/// the XWayland root on every output.
+/// the `XWayland` root on every output.
 #[must_use]
 pub fn output_x_scale_percent(output: Option<&flamewm_api::display::OutputSnapshot>) -> u16 {
     x_px_scale_percent(output.map_or(PANEL_UI_SCALE_PERCENT_MIN, |output| {
@@ -1240,7 +1240,7 @@ pub fn surface_root_point_at(
     flamewm_api::Point::new(x.round() as i32, y.round() as i32)
 }
 
-/// [`surface_root_point_at`] at the live XWayland device scale.
+/// [`surface_root_point_at`] at the live `XWayland` device scale.
 #[must_use]
 pub fn surface_root_point(
     origin_device: (f32, f32),

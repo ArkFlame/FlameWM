@@ -1,4 +1,6 @@
 //! Benchmarks of clipboard payload encoding, parsing and the keeper history.
+//!
+#![allow(clippy::manual_assert_eq, clippy::naive_bytecount, clippy::linkedlist)] // bench scaffolding
 
 use std::collections::{BTreeMap, LinkedList, VecDeque};
 use std::hint::black_box;

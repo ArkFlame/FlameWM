@@ -871,7 +871,7 @@ fn report_activation_publish(result: std::io::Result<Output>) {
             );
         }
         Err(error) => {
-            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}")
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}");
         }
     }
 }
@@ -935,7 +935,7 @@ pub(super) fn withdraw_unit_identity() {
         Ok(true) => reload_user_manager(),
         Ok(false) => (),
         Err(error) => {
-            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: unit identity not removed: {error}")
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: unit identity not removed: {error}");
         }
     }
 }
@@ -1022,7 +1022,7 @@ pub(super) fn run_pre_wm_commands(
         ] {
             match done.get(&step) {
                 Some(Err(error)) => {
-                    flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}")
+                    flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}");
                 }
                 Some(Ok(output)) if !output.status.success() => {
                     flamewm_api::diag_eprintln!(
@@ -1234,7 +1234,7 @@ pub(super) fn write_ready_marker() {
     match std::fs::write(&path, format!("pid={}\n", std::process::id())) {
         Ok(()) => flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
         Err(error) => {
-            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}")
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}");
         }
     }
 }
@@ -1382,7 +1382,7 @@ mod competing_session_tests {
         fs::write(dir.join("1.tmp"), "DISPLAY=:8\n").expect("live temporary");
         fs::write(&own, "DISPLAY=:7\n").expect("own temporary");
 
-        assert_eq!(me.prune_dead(), [] as [std::string::String; 0]);
+        assert_eq!(me.prune_dead().len(), 0);
         assert!(!dir.join("4000000000.tmp").exists());
         assert!(dir.join("1.tmp").exists());
         assert!(own.exists());

@@ -580,12 +580,11 @@ impl DirWatch {
                             pending_events.clear();
                             pending = None;
                             burst_start = None;
-                            match open_watch(&watched) {
-                                Ok(fresh) => inotify = fresh,
-                                Err(_) => {
-                                    notify(None);
-                                    break;
-                                }
+                            if let Ok(fresh) = open_watch(&watched) {
+                                inotify = fresh;
+                            } else {
+                                notify(None);
+                                break;
                             }
                             notify(None);
                             continue;

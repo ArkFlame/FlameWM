@@ -729,7 +729,7 @@ impl ExplorerApp {
         }
     }
 
-    /// Asks before an executable or AppImage runs. The prompt offers Run and Open with…; a double-click never runs it.
+    /// Asks before an executable or `AppImage` runs. The prompt offers Run and Open with…; a double-click never runs it.
     /// Returns false, changing nothing, when the file cannot run here (not an executable, or a no-exec
     /// mount); the caller then opens it like any other file.
     pub(crate) fn request_run(&mut self, path: &Path) -> bool {

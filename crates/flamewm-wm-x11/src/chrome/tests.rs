@@ -90,7 +90,7 @@ fn solid_wallpaper_colour_follows_the_desktop_rule() {
         );
         match wallpaper_source_from_settings(&snapshot) {
             WallpaperSource::Solid(rgb) => rgb,
-            _ => panic!("solid mode must not blur an image"),
+            WallpaperSource::Image { .. } => panic!("solid mode must not blur an image"),
         }
     };
     assert_eq!(solid("#123456"), [0x12, 0x34, 0x56]);

@@ -12,6 +12,7 @@ pub(crate) fn startup_settings() -> Option<flamewm_platform::settings::ProductSe
     if crate::greeter::is_active() {
         return None;
     }
+    #[allow(clippy::items_after_statements)]
     static STARTUP: std::sync::OnceLock<Option<flamewm_platform::settings::ProductSettings>> =
         std::sync::OnceLock::new();
     STARTUP

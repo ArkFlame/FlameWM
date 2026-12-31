@@ -5673,6 +5673,8 @@ impl Drm {
 /// frame; it is what makes repeated passes end in `SyncWait::Fail` instead of waiting forever.
 #[cfg(test)]
 mod tests {
+    use crate::state::plan_frame as plan_output_frame;
+
     use super::{
         CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, REJECTION_REASONS,
         REJECTION_SLOTS, RenderTimeJournal, ScanoutEligibility, SyncWait, VrrSupport,
@@ -5753,10 +5755,10 @@ mod tests {
     /// cached frame and still receive frame callbacks.
     #[test]
     fn cursor_scope_and_callback_accounting() {
-        assert!(cursor_affected(Some("DP-1"), "DP-2", "DP-1"));
-        assert!(cursor_affected(Some("DP-1"), "DP-2", "DP-2"));
-        assert!(!cursor_affected(Some("DP-1"), "DP-2", "DP-3"));
-        assert!(!cursor_affected(None, "DP-2", "DP-1"));
+        assert!(cursor_affected(Some("DP-1"), "DP-2", "DP-1", false));
+        assert!(cursor_affected(Some("DP-1"), "DP-2", "DP-2", false));
+        assert!(!cursor_affected(Some("DP-1"), "DP-2", "DP-3", false));
+        assert!(!cursor_affected(None, "DP-2", "DP-1", false));
         assert!(
             callback_owes_paint(false, false, false),
             "unscoped paints owe every output"
@@ -5822,9 +5824,12 @@ mod tests {
         let output = "HDMI-1";
         assert!(cursor_affected(previous, current, output, false));
         // A cursor redraw while HDMI-1 is queued must set dirty; queued+clean would plan Idle.
-        assert_eq!(plan_frame(true, false, false, false), FrameDecision::Idle);
         assert_eq!(
-            plan_frame(true, true, false, false),
+            plan_output_frame(true, false, false, false),
+            FrameDecision::Idle
+        );
+        assert_eq!(
+            plan_output_frame(true, true, false, false),
             FrameDecision::Deferred
         );
         // After the owner cache advances, dirty debt keeps HDMI-1 in the wake set until vblank replans it.

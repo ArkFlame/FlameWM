@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn empty_input_has_no_tokens() {
-        assert_eq!(tokens(""), [] as [&str; 0]);
-        assert_eq!(tokens("   "), [] as [&str; 0]);
+        assert_eq!(tokens("").len(), 0);
+        assert_eq!(tokens("   ").len(), 0);
     }
 }

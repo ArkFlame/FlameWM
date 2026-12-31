@@ -586,6 +586,7 @@ fn lock_store_dir(dir: &Path) -> Result<File, AssistantError> {
     }
 }
 
+#[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

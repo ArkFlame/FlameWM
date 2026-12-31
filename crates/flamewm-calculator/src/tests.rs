@@ -473,7 +473,7 @@ fn format_hides_binary_rounding_noise() {
 fn format_keeps_twelve_significant_digits() {
     assert_eq!(format_number(1.0 / 3.0), "0.333333333333");
     assert_eq!(format_number(2.0 / 3.0), "0.666666666667");
-    assert_eq!(format_number(123_456_789.123_456_789), "123456789.123");
+    assert_eq!(format_number(123_456_789.123_456_79), "123456789.123");
 }
 
 #[test]

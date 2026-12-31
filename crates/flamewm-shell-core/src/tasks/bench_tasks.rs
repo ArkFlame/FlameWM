@@ -1,4 +1,4 @@
-//! task_states10: taskbar update, production `task_visual_states_on_output_and_workspace`.
+//! `task_states10`: taskbar update, production `task_visual_states_on_output_and_workspace`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;

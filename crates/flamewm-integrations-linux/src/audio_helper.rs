@@ -801,12 +801,11 @@ fn read_events(
         return;
     };
     // A helper that already exited keeps its real status; only a live one is killed first.
-    let status = match child.try_wait() {
-        Ok(Some(status)) => Ok(status),
-        _ => {
-            kill_helper_tree(&mut child);
-            child.wait()
-        }
+    let status = if let Ok(Some(status)) = child.try_wait() {
+        Ok(status)
+    } else {
+        kill_helper_tree(&mut child);
+        child.wait()
     };
     // The verdict and the cleared flag share one critical section, so a waiting request wakes to
     // either a backoff or a clean slate, never to the gap between them. Any exit while the owner is

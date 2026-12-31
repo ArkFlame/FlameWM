@@ -2240,7 +2240,7 @@ mod tests {
             archive: archive.clone(),
             total: 3,
         });
-        assert_eq!(app.entries, [] as [flamewm_archiver::Entry; 0]);
+        assert_eq!(app.entries.len(), 0);
         assert_eq!(app.status, "Reading archive");
         app.reply(Reply::ListingDone {
             generation: 2,

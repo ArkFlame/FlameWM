@@ -1451,7 +1451,7 @@ mod tests {
         let escape = parse_binding("Keysym(0xff1b)").expect("parses");
         assert!(!is_bare_typing_chord(escape));
         let escape_entries = resolve(SHOW_DESKTOP, escape, &lookup).expect("resolves");
-        assert!(!escape_entries.is_empty());
+        assert_ne!(escape_entries.len(), 0);
     }
 
     #[test]

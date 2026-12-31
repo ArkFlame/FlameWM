@@ -1560,17 +1560,16 @@ fn native_popup_rect(surface: &WlSurface, origin: Point<i32, Logical>) -> Rect {
         let current = cached.current();
         current.geometry
     });
-    match geometry {
-        Some(geometry) => Rect::new(
+    if let Some(geometry) = geometry {
+        Rect::new(
             origin.x + geometry.loc.x,
             origin.y + geometry.loc.y,
             geometry.size.w,
             geometry.size.h,
-        ),
-        None => {
-            let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface, origin);
-            Rect::new(bbox.loc.x, bbox.loc.y, bbox.size.w, bbox.size.h)
-        }
+        )
+    } else {
+        let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface, origin);
+        Rect::new(bbox.loc.x, bbox.loc.y, bbox.size.w, bbox.size.h)
     }
 }
 

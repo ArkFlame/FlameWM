@@ -393,7 +393,7 @@ mod tests {
             far.0 <= (1280.0 * SCALE) as i32 && far.1 <= (800.0 * SCALE) as i32,
             "the band stays inside the output's 1600x1000 physical px, got {far:?}"
         );
-        assert_eq!(far.0, ((1685 + 300 - 1536) as f64 * SCALE).round() as i32);
+        assert_eq!(far.0, (f64::from(1685 + 300 - 1536) * SCALE).round() as i32);
     }
 
     #[test]

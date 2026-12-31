@@ -359,6 +359,7 @@ impl State {
     /// (a DRM connector such as `eDP-1`, `winit`, `headless`). Smithay outputs cannot be renamed, so
     /// the old global is withdrawn and a new one created; backends call this before any client can
     /// have bound the output. A no-op when the name already matches.
+    #[allow(clippy::items_after_statements)]
     pub fn rename_primary_output(&mut self, name: &str, model: &str, size_mm: (i32, i32)) {
         // `primary_name` is the cached copy of `output.name()` (updated below on every rename), so
         // the no-op check costs no `Output` lock and no `String` clone.

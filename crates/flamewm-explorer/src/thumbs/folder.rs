@@ -1,10 +1,11 @@
 //! Shallow directory previews assembled from a bounded set of child images.
 
+use crate::thumbs::THUMB_SIZE;
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::{THUMB_SIZE, ThumbKey, render_thumbnail_at};
+use super::{ThumbKey, render_thumbnail_at};
 
 const CHILD_LIMIT: usize = 3;
 const SCAN_LIMIT: usize = 32;
@@ -12,6 +13,7 @@ const SCAN_LIMIT: usize = 32;
 /// Builds a folder preview from up to three direct child images. Scanning is non-recursive and
 /// stops once the bounded candidate list has been collected.
 #[must_use]
+#[allow(dead_code)] // wrapper used by tests
 pub fn render(path: &Path) -> Option<Vec<u8>> {
     render_at(path, THUMB_SIZE)
 }
@@ -30,7 +32,7 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
     if candidates.is_empty() {
         return None;
     }
-    candidates.sort_by_key(|entry| entry.file_name());
+    candidates.sort_by_key(std::fs::DirEntry::file_name);
     let edge = edge as usize;
     let mut canvas = vec![0; edge * edge * 4];
     for (index, entry) in candidates.iter().enumerate() {
@@ -63,7 +65,9 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
         }
     }
     canvas
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|pixel| pixel[3] != 0)
         .then_some(canvas)
 }

@@ -1285,7 +1285,7 @@ mod tests {
                 1,
                 "overflow must leave only the rebuild sentinel"
             );
-            assert!(notes[0].0.is_empty());
+            assert_eq!(notes[0].0, "");
         }
         for i in 0..10_000 {
             push_note(&queue, (format!("late{i}"), false, true));

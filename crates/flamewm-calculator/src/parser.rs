@@ -52,7 +52,7 @@ struct Parser<'t, 'a> {
     depth: usize,
 }
 
-impl<'t, 'a> Parser<'t, 'a> {
+impl Parser<'_, '_> {
     /// The next token, if it is a symbol.
     fn peek_symbol(&self) -> Option<char> {
         match self.tokens.get(self.next) {

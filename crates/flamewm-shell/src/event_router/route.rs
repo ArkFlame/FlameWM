@@ -453,7 +453,7 @@ impl ShellLoop {
                         Ok(crate::entry::app::SessionRow::ALL
                             .into_iter()
                             .find(|row| row.available(capabilities) && hit(row.node_id()))
-                            .map(|row| row.action_id()))
+                            .map(crate::entry::app::SessionRow::action_id))
                     })?;
                     if let Some(action) = action {
                         self.shell

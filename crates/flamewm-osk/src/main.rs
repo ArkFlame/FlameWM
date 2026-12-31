@@ -1,4 +1,4 @@
-//! FlameWM Keyboard: an on-screen keyboard for the FlameWM Wayland session.
+//! `FlameWM` Keyboard: an on-screen keyboard for the `FlameWM` Wayland session.
 //!
 //! `flamewm-osk` with no argument (or `toggle`) shows the keyboard, or hides it if it is already
 //! running. `show`, `hide` and `quit` do the same by name, so a script or a taskbar item can use them.

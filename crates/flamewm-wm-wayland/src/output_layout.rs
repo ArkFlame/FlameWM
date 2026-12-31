@@ -198,7 +198,7 @@ impl<K: Eq + std::hash::Hash> SurfaceOutputs<K> {
         let mut moved = Vec::new();
         for (key, output) in &mut self.map {
             if output.as_str() == from {
-                *output = to.to_owned();
+                to.clone_into(output);
                 moved.push(key.clone());
             }
         }
@@ -797,7 +797,7 @@ mod displacement_tests {
         let removed = Rect::new(1536, 0, 1920, 1080);
         memory.record("HDMI-1", Mode::Normal, 7, home, removed, away);
         // A layout without HDMI-1 leaves the window filed.
-        assert!(memory.take_returning(&names(&["eDP-1"])).is_empty());
+        assert_eq!(memory.take_returning(&names(&["eDP-1"])).len(), 0);
         // The output back in a larger layout, in any connector order, returns it.
         assert_eq!(
             memory.take_returning(&names(&["DP-1", "HDMI-1", "eDP-1"])),
@@ -861,7 +861,7 @@ mod displacement_tests {
             Rect::new(0, 0, 1280, 800),
             Rect::new(10, 10, 800, 600),
         );
-        assert!(memory.take_returning(&names(&["HDMI-1"])).is_empty());
+        assert_eq!(memory.take_returning(&names(&["HDMI-1"])).len(), 0);
         assert_eq!(memory.take_returning(&names(&["DP-1"])).len(), 1);
     }
 
@@ -1422,8 +1422,8 @@ mod tests {
     fn retag_without_entries_on_the_old_name_moves_nothing() {
         let mut outputs: SurfaceOutputs<u32> = SurfaceOutputs::default();
         outputs.assign(7, "DP-1".to_owned());
-        assert!(outputs.retag("eDP-1", "DP-3").is_empty());
+        assert_eq!(outputs.retag("eDP-1", "DP-3").len(), 0);
         assert_eq!(outputs.output_of(&7), Some("DP-1"));
-        assert!(SurfaceOutputs::<u32>::default().retag("a", "b").is_empty());
+        assert_eq!(SurfaceOutputs::<u32>::default().retag("a", "b").len(), 0);
     }
 }

@@ -858,7 +858,7 @@ fn record_video(
 }
 
 /// Runs the annotation editor on a screencopy frame. The editor is an X11 client, so this needs
-/// XWayland; the error says so instead of discarding the captured image. `None` means cancelled.
+/// `XWayland`; the error says so instead of discarding the captured image. `None` means cancelled.
 fn annotate_native(image: Image) -> Result<Option<Image>, String> {
     let (conn, screen) =
         x11rb::connect(None).map_err(|e| format!("annotation requires XWayland: {e}"))?;

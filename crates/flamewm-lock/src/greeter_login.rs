@@ -1,4 +1,4 @@
-//! FlameGreet's login step and key handling. Authentication is greetd's job: this module sends the
+//! `FlameGreet`'s login step and key handling. Authentication is greetd's job: this module sends the
 //! typed password through the greetd flow, records the choice on success, and maps key presses to
 //! greeter actions. It never opens PAM and never reads a home directory.
 

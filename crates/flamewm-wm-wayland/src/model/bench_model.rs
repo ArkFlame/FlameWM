@@ -1,5 +1,6 @@
 //! Window-model hot paths: lookup, scene walk, commit limit sync, pointer hit, workspace switch,
 //! open/close, raise, occlusion, Alt+Tab, directional focus and show desktop.
+#![allow(clippy::type_complexity)] // test and bench scaffolding
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -34,12 +35,10 @@ fn chunked_get(windows: &[Managed], id: WindowId) -> Option<&Managed> {
 }
 
 fn loop_get(windows: &[Managed], id: WindowId) -> Option<&Managed> {
-    for window in windows {
-        if window.id == id {
-            return Some(window);
-        }
-    }
-    None
+    windows
+        .iter()
+        .find(|&window| window.id == id)
+        .map(|v| v as _)
 }
 
 type Reorder = fn(&mut Vec<Managed>, WindowId);
@@ -135,9 +134,13 @@ const HIDE_SHOW: [(&str, Toggle); 8] = [
         }
     }),
     ("for_each", |w| {
-        w.iter_mut().for_each(|x| x.minimized = true);
+        for x in w.iter_mut() {
+            x.minimized = true;
+        }
         black_box(&mut *w);
-        w.iter_mut().for_each(|x| x.minimized = false);
+        for x in w.iter_mut() {
+            x.minimized = false;
+        }
     }),
     ("hidden_ids_rescan", |w| {
         let mut hidden = Vec::new();
@@ -176,11 +179,15 @@ const HIDE_SHOW: [(&str, Toggle); 8] = [
     }),
     ("chunks8", |w| {
         for chunk in w.chunks_mut(8) {
-            chunk.iter_mut().for_each(|x| x.minimized = true);
+            for x in chunk.iter_mut() {
+                x.minimized = true;
+            }
         }
         black_box(&mut *w);
         for chunk in w.chunks_mut(8) {
-            chunk.iter_mut().for_each(|x| x.minimized = false);
+            for x in chunk.iter_mut() {
+                x.minimized = false;
+            }
         }
     }),
     ("take_and_rebuild", |w| {
@@ -228,11 +235,7 @@ const TOP_ID: [(&str, TopId); 7] = [
             .map(|at| m.windows[at].id)
     }),
     ("filter_next_back", |m| {
-        m.windows
-            .iter()
-            .filter(|w| visible(m, w))
-            .next_back()
-            .map(|w| w.id)
+        m.windows.iter().rfind(|w| visible(m, w)).map(|w| w.id)
     }),
     ("forward_fold", |m| {
         m.windows
@@ -897,7 +900,7 @@ fn bench_window_hit_variants() {
                     for (chunk_at, chunk) in boxes.chunks(64).enumerate() {
                         let mut mask = 0_u64;
                         for (bit, (_, b)) in chunk.iter().enumerate() {
-                            let inside = (x >= b[0]) & (x <= b[2]) & (y >= b[1]) & (y <= b[3]);
+                            let inside = (x >= b[0]) && (x <= b[2]) && (y >= b[1]) && (y <= b[3]);
                             mask |= u64::from(inside) << bit;
                         }
                         while mask != 0 {
@@ -1235,7 +1238,7 @@ fn bench_occlusion() {
                 (
                     "allocating",
                     Box::new(move |out: &mut Vec<WindowId>| {
-                        *out = occlusion::occluded(black_box(stack))
+                        *out = occlusion::occluded(black_box(stack));
                     }),
                 ),
                 (
@@ -1318,7 +1321,7 @@ fn bench_occlusion() {
                             }
                             let [x0, y0, x1, y1] = edges(rect);
                             if boxes.iter().rev().any(|b: &[i32; 4]| {
-                                (x0 >= b[0]) & (y0 >= b[1]) & (x1 <= b[2]) & (y1 <= b[3])
+                                (x0 >= b[0]) && (y0 >= b[1]) && (x1 <= b[2]) && (y1 <= b[3])
                             }) {
                                 out.push(id);
                             } else {
@@ -1762,7 +1765,7 @@ fn bench_motion_over_empty() {
                 Box::new(|px: f64, py: f64| -> Option<Hit> {
                     let (x, y) = floored(px, py);
                     let any = boxes.iter().fold(false, |any, (_, b)| {
-                        any | ((x >= b[0]) & (x <= b[2]) & (y >= b[1]) & (y <= b[3]))
+                        any || ((x >= b[0]) && (x <= b[2]) && (y >= b[1]) && (y <= b[3]))
                     });
                     if !any {
                         return None;

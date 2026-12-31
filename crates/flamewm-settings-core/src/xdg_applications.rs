@@ -131,7 +131,7 @@ impl ApplicationSettings {
 
     /// Override an existing autostart entry in the user config directory.
     ///
-    /// Only FlameWM's own show-in lists change. `Hidden` and `X-GNOME-Autostart-enabled` belong to
+    /// Only `FlameWM`'s own show-in lists change. `Hidden` and `X-GNOME-Autostart-enabled` belong to
     /// the host desktop (KDE reads the same directory), so they are never written here.
     pub fn set_startup_enabled(&self, id: &str, enabled: bool) -> io::Result<()> {
         let not_found = || io::Error::new(io::ErrorKind::NotFound, "autostart entry not found");

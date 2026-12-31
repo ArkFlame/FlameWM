@@ -172,7 +172,7 @@ mod tests {
             argb: vec![1, 2, 3, 4, 5, 6, 7, 8],
         };
         assert_eq!(pixmaps(Some(&icon)), vec![(2, 1, icon.argb.clone())]);
-        assert!(pixmaps(None).is_empty());
+        assert_eq!(pixmaps(None).len(), 0);
     }
 
     #[test]
@@ -182,7 +182,7 @@ mod tests {
             height: 1,
             argb: Vec::new(),
         };
-        assert!(pixmaps(Some(&icon)).is_empty());
+        assert_eq!(pixmaps(Some(&icon)).len(), 0);
     }
 
     #[test]

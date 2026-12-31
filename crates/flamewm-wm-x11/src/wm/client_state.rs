@@ -672,18 +672,6 @@ const PROPERTY_CAP_BYTES: usize = 64 * 1024;
 /// CARD32 units requested per page: 4096 bytes, the single-request read this replaces.
 const PROPERTY_PAGE_UNITS: u32 = 1024;
 
-/// Reads a whole window property: the first page, then further pages while the server reports
-/// bytes left, up to [`PROPERTY_CAP_BYTES`]. A short value still costs one round trip.
-pub(super) fn read_full_property<C: Connection>(
-    conn: &C,
-    window: Window,
-    property: Atom,
-    property_type: Atom,
-) -> Result<Vec<u8>, ReplyError> {
-    let first = request_property_page(conn, window, property, property_type, 0);
-    finish_full_property(conn, first, window, property, property_type)
-}
-
 fn request_property_page<C: Connection>(
     conn: &C,
     window: Window,
@@ -701,7 +689,8 @@ fn request_property_page<C: Connection>(
     )
 }
 
-/// `read_full_property` whose first page was already requested.
+/// Reads a whole window property from an already requested first page: further pages while the
+/// server reports bytes left, up to [`PROPERTY_CAP_BYTES`].
 fn finish_full_property<C: Connection>(
     conn: &C,
     first: PropertyRequest<'_, C>,

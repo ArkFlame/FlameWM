@@ -356,7 +356,7 @@ fn open_slot(provider: &mut MprisProvider, bus: &str, owner: &str, base: u32, ag
     provider.pending_players.insert(
         bus.to_owned(),
         PendingPlayer {
-            since: Some(Instant::now() - age),
+            since: Some(Instant::now().checked_sub(age).unwrap()),
             ..PendingPlayer::default()
         },
     );
@@ -456,5 +456,5 @@ fn owner_replacement_drops_previous_owner_metadata_until_new_owner_answers() {
         snapshot.availability,
         flamewm_api::system::ServiceAvailability::Unavailable
     );
-    assert!(snapshot.active_bus_name.is_empty());
+    assert_eq!(snapshot.active_bus_name, "");
 }

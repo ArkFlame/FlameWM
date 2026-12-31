@@ -1,6 +1,6 @@
 //! `--greeter`: run the compositor as a greetd greeter host and nothing else.
 //!
-//! The compositor starts the greeter client (`FlameGreet`), skips XWayland, the shell autostart, the
+//! The compositor starts the greeter client (`FlameGreet`), skips `XWayland`, the shell autostart, the
 //! control API and every user-config read, and exits with the client's status: 0 when the greeter
 //! exits after a started session, anything else otherwise.
 //!
@@ -20,7 +20,7 @@ use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 
 use crate::state::State;
 
-/// The greeter client program. It takes no arguments: FlameGreet exits with a usage error on any, so
+/// The greeter client program. It takes no arguments: `FlameGreet` exits with a usage error on any, so
 /// the compositor's `--config` is accepted here and never forwarded.
 const CLIENT_PROGRAM: &str = "/usr/bin/FlameGreet";
 

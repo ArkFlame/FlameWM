@@ -1,4 +1,5 @@
 //! Benchmarks of scrollback storage: packing a departing line, decoding it back and rotating the grid.
+#![allow(clippy::ptr_arg, clippy::needless_for_each)] // bench scaffolding
 
 use std::collections::VecDeque;
 use std::hint::black_box;
@@ -286,7 +287,9 @@ fn enc_collect(s: &[Cell], t: &mut String) {
 fn enc_reserve(s: &[Cell], t: &mut String) {
     t.clear();
     t.reserve(s.len());
-    s.iter().for_each(|c| t.push(c.ch));
+    for c in s {
+        t.push(c.ch);
+    }
 }
 fn enc_utf8_checked(s: &[Cell], t: &mut String) {
     let bytes: Vec<u8> = s.iter().map(|c| c.ch as u8).collect();

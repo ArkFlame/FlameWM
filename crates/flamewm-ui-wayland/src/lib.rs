@@ -254,8 +254,7 @@ mod tests {
             calloop::EventLoop::try_new().expect("event loop");
         event_loop
             .handle()
-            .insert_source(source.0, |(), _, woken: &mut bool| *woken = true)
-            .ok()
+            .insert_source(source.0, |(), (), woken: &mut bool| *woken = true)
             .expect("wake source registered");
         std::thread::spawn(move || waker.wake())
             .join()

@@ -1470,6 +1470,7 @@ fn budget_until(deadline: Instant) -> Duration {
 /// subscription and the snapshot call. The signal connection is the one the retry chain needs, so
 /// when it is still open or dialing at the bound it is returned in the failure, never dropped. The
 /// control connection serves only the snapshot call; it is dropped with the failure.
+#[allow(clippy::result_large_err)]
 fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), BootstrapFailure> {
     let deadline = Instant::now() + BOOTSTRAP_CALL_TIMEOUT;
     let signal_dial = start_session_dial().map_err(BootstrapFailure::new)?;
@@ -1816,6 +1817,7 @@ struct HostLink<H> {
     label: &'static str,
     bus: BusKind,
     watch: fn(&H) -> flamewm_dbus_reactor::BusWatch,
+    #[allow(clippy::type_complexity)]
     ready: Rc<dyn Fn(&mut H) -> Result<(), String>>,
     reconnect: Option<HostReconnect<H>>,
 }

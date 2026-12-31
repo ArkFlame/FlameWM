@@ -625,7 +625,7 @@ mod tests {
         }
         // The eviction caused by the shrink parks its buffer in the pool; the shrink then frees it.
         ring.set_budget(8);
-        assert_eq!(ring.pool, [] as [std::vec::Vec<u8>; 0]);
+        assert_eq!(ring.pool.len(), 0);
         // A push at the shrunken budget evicts one frame and reuses its buffer; growing the budget
         // back leaves the queue alone.
         ring.push(1, 1, 4, &[4; 4]).unwrap();

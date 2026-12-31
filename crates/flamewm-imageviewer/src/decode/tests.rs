@@ -761,7 +761,7 @@ fn full_decode_replaces_a_held_preview_with_its_own_stamp() {
     let mut shared = Shared::default();
     shared.insert_preview(path, old, raster(2, 2, 1));
     shared.insert(path, new, raster(4, 4, 9));
-    assert_eq!(shared.previews, [] as [std::path::PathBuf; 0]);
+    assert_eq!(shared.previews.len(), 0);
     assert_eq!(shared.stored_stamp(path), new);
     let held = shared.touch(path, new).expect("full decode is served");
     assert_eq!((held.width, held.height), (4, 4));

@@ -85,6 +85,7 @@ fn startup_read<T>(
     }
 }
 
+#[allow(clippy::result_large_err)] // the error is the unexpected response itself
 pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> WorkspaceSnapshot {
     startup_read(
         client,
@@ -107,6 +108,7 @@ pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> Wor
 
 /// Startup read of the shell's cached forecast. Live changes arrive as `WeatherFeedChanged`;
 /// an unreachable host leaves the widget in its "No data" state.
+#[allow(clippy::result_large_err)]
 pub(crate) fn query_weather_feed_on(
     client: &Result<ControlClient, String>,
 ) -> flamewm_api::weather::WeatherFeedSnapshot {
@@ -122,6 +124,7 @@ pub(crate) fn query_weather_feed_on(
     )
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) fn query_settings_on(client: &Result<ControlClient, String>) -> SettingsSnapshot {
     startup_read(
         client,

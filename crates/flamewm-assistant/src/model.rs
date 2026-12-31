@@ -628,7 +628,7 @@ fn sync_stream(stream: &mut StreamLayout, text: &str, width: f32) {
         stream.carriage = true;
         stream.open = None;
         stream.lines.clear();
-        stream.tail = layout_lines(text, width).lines.clone();
+        stream.tail.clone_from(&layout_lines(text, width).lines);
         return;
     }
     let Some(open) = stream.open.as_mut() else {

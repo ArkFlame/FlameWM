@@ -1,6 +1,6 @@
 //! Brightness of the external outputs on X11. The output under the pointer takes the brightness keys:
 //! a DDC/CI monitor is written through `ddcutil` on a worker thread, and any other output gets a
-//! software gain on its RandR gamma ramp (`blue_light` applies it on the next upload). Levels persist
+//! software gain on its `RandR` gamma ramp (`blue_light` applies it on the next upload). Levels persist
 //! per connector in the same store the Wayland session uses. The panel never comes through here.
 //!
 //! Nothing polls. A DDC bus is probed when its output is first needed and again on a key press after
@@ -82,10 +82,10 @@ impl State {
         self.buses.insert(connector.to_owned(), bus);
         self.revision += 1;
         let level = self.store.level(connector);
-        if level < 100 {
-            if let Some(ddc) = &self.ddc {
-                ddc.submit(bus, level);
-            }
+        if level < 100
+            && let Some(ddc) = &self.ddc
+        {
+            ddc.submit(bus, level);
         }
         Some(bus)
     }
@@ -127,10 +127,10 @@ impl State {
             self.dimmed = self.store.entries().any(|(_, level)| level < 100);
             self.persist();
         }
-        if let Some(bus) = self.bus(connector) {
-            if let Some(ddc) = &self.ddc {
-                ddc.submit(bus, percent);
-            }
+        if let Some(bus) = self.bus(connector)
+            && let Some(ddc) = &self.ddc
+        {
+            ddc.submit(bus, percent);
         }
         percent
     }

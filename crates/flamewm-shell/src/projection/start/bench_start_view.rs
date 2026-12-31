@@ -35,12 +35,12 @@ fn model(count: usize) -> StartModel {
     )
 }
 
-type RailScan = fn(&StartModel, &SessionCapabilities) -> Vec<StartCategory>;
+type RailScan = fn(&StartModel, SessionCapabilities) -> Vec<StartCategory>;
 
 /// Shared filter: bucket categories ask `present`, the rest keep the production rule.
 fn rail_with(
     model: &StartModel,
-    session: &SessionCapabilities,
+    session: SessionCapabilities,
     mut present: impl FnMut(StartBucket) -> bool,
 ) -> Vec<StartCategory> {
     PRESENTATION_CATEGORIES
@@ -48,7 +48,7 @@ fn rail_with(
         .map(|&(_, category)| category)
         .filter(|&category| match category_bucket(category) {
             Some(bucket) => present(bucket),
-            None => start_category_visible(category, model, session),
+            None => start_category_visible(category, model, &session),
         })
         .collect()
 }
@@ -57,30 +57,30 @@ fn buckets(model: &StartModel) -> impl DoubleEndedIterator<Item = StartBucket> +
     (0..model.applications().len()).map(|index| model.bucket_at(index))
 }
 
-fn rail_bucket_at_any(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_bucket_at_any(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     rail_with(model, session, |wanted| buckets(model).any(|b| b == wanted))
 }
 
-fn rail_reverse_scan(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_reverse_scan(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     rail_with(model, session, |wanted| {
         buckets(model).rev().any(|b| b == wanted)
     })
 }
 
-fn rail_full_count(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_full_count(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     rail_with(model, session, |wanted| {
         buckets(model).filter(|&b| b == wanted).count() > 0
     })
 }
 
-fn rail_collect_buckets(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_collect_buckets(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     let all: Vec<StartBucket> = buckets(model).collect();
     rail_with(model, session, |wanted| all.contains(&wanted))
 }
 
 fn rail_distinct_single_pass(
     model: &StartModel,
-    session: &SessionCapabilities,
+    session: SessionCapabilities,
 ) -> Vec<StartCategory> {
     let mut seen: Vec<StartBucket> = Vec::with_capacity(8);
     for bucket in buckets(model) {
@@ -92,7 +92,7 @@ fn rail_distinct_single_pass(
 }
 
 /// One lazy cursor shared by every category: each app is read at most once.
-fn rail_lazy_cursor(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_lazy_cursor(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     let mut cursor = buckets(model);
     let mut seen: Vec<StartBucket> = Vec::with_capacity(8);
     rail_with(model, session, |wanted| {
@@ -111,7 +111,7 @@ fn rail_lazy_cursor(model: &StartModel, session: &SessionCapabilities) -> Vec<St
     })
 }
 
-fn rail_derive_from_apps(model: &StartModel, session: &SessionCapabilities) -> Vec<StartCategory> {
+fn rail_derive_from_apps(model: &StartModel, session: SessionCapabilities) -> Vec<StartCategory> {
     rail_with(model, session, |wanted| {
         model
             .applications()
@@ -161,9 +161,9 @@ fn bench_start_category_rail() {
         });
         let expected = visible_categories_uncached(&model, &session);
         for (name, scan) in RAIL_VARIANTS {
-            assert_eq!(scan(&model, &session), expected, "{name}");
+            assert_eq!(scan(&model, session), expected, "{name}");
             harness::bench("start_category_rail", name, scale, || {
-                black_box(scan(black_box(&model), &session));
+                black_box(scan(black_box(&model), session));
             });
         }
     }

@@ -24,7 +24,7 @@ fn pid_list_stays_sorted_and_unique_across_samples() {
     let mut sampler = Sampler::default();
     let _ = sampler.collect();
     let _ = sampler.collect();
-    assert_ne!(sampler.pids, [] as [u32; 0]);
+    assert_ne!(sampler.pids.len(), 0);
     assert!(
         sampler.pids.windows(2).all(|pair| pair[0] < pair[1]),
         "the walk keeps one ascending, duplicate-free pid list"

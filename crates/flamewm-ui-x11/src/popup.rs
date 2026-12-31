@@ -170,7 +170,7 @@ mod tests {
         popup.open(&mut host, 1).unwrap();
         popup.open(&mut host, 1).unwrap();
         assert_eq!(host.shown, vec![1]);
-        assert!(host.hidden.is_empty());
+        assert_eq!(host.hidden.len(), 0);
     }
 
     #[test]
@@ -206,7 +206,7 @@ mod tests {
             .close(&mut host)
             .expect("closing a dead popup succeeds");
         assert!(!popup.is_open());
-        assert!(host.hidden.is_empty());
+        assert_eq!(host.hidden.len(), 0);
     }
 
     #[test]

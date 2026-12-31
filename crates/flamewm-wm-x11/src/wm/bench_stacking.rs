@@ -1,4 +1,6 @@
 //! Benchmarks for focus, stacking, alt-tab and workspace paths (`scripts/bench-areas`).
+//!
+#![allow(clippy::items_after_statements, clippy::linkedlist)] // bench scaffolding
 //! Pure in-process.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -908,14 +910,13 @@ struct CopyWithin(Vec<Window>);
 
 impl Touch for CopyWithin {
     fn touch(&mut self, window: Window) {
-        let at = match self.0.iter().position(|&w| w == window) {
-            Some(at) => at,
-            None => {
-                if self.0.len() < 64 {
-                    self.0.push(0);
-                }
-                self.0.len() - 1
+        let at = if let Some(at) = self.0.iter().position(|&w| w == window) {
+            at
+        } else {
+            if self.0.len() < 64 {
+                self.0.push(0);
             }
+            self.0.len() - 1
         };
         self.0.copy_within(..at, 1);
         self.0[0] = window;
@@ -952,12 +953,11 @@ struct FixedArray {
 
 impl Touch for FixedArray {
     fn touch(&mut self, window: Window) {
-        let at = match self.slots[..self.len].iter().position(|&w| w == window) {
-            Some(at) => at,
-            None => {
-                self.len = (self.len + 1).min(64);
-                self.len - 1
-            }
+        let at = if let Some(at) = self.slots[..self.len].iter().position(|&w| w == window) {
+            at
+        } else {
+            self.len = (self.len + 1).min(64);
+            self.len - 1
         };
         self.slots.copy_within(..at, 1);
         self.slots[0] = window;
@@ -998,10 +998,10 @@ impl Touch for Stamps {
     fn touch(&mut self, window: Window) {
         self.clock += 1;
         self.seen.insert(window, self.clock);
-        if self.seen.len() > 64 {
-            if let Some(&old) = self.seen.iter().min_by_key(|e| e.1).map(|e| e.0) {
-                self.seen.remove(&old);
-            }
+        if self.seen.len() > 64
+            && let Some(&old) = self.seen.iter().min_by_key(|e| e.1).map(|e| e.0)
+        {
+            self.seen.remove(&old);
         }
     }
     fn list(&self) -> Vec<Window> {
@@ -1270,7 +1270,7 @@ fn viewport_rows(count: usize, screen: Rect) -> Payloads {
 fn viewport_indexed(count: usize, screen: Rect) -> Payloads {
     let columns = flamewm_api::workspace::workspace_columns(count);
     let mut viewport = vec![0_u32; count * 2];
-    for (index, cell) in viewport.chunks_exact_mut(2).enumerate() {
+    for (index, cell) in viewport.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         cell.copy_from_slice(&origin(index, columns, screen));
     }
     (

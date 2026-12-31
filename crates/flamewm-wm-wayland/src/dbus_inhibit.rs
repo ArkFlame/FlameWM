@@ -1,6 +1,6 @@
 //! Session-bus inhibitions on the Wayland session. Browsers, players and presentation tools call
 //! `org.freedesktop.ScreenSaver` (or `org.freedesktop.PowerManagement`) to keep the screen on, and
-//! XWayland clients reach the same bus. The service is `flamewm-inhibit`, shared with X11. This
+//! `XWayland` clients reach the same bus. The service is `flamewm-inhibit`, shared with X11. This
 //! module runs it on the compositor loop and applies each change at once:
 //! - display-off is held back (`publish_idle_inhibition` feeds `output_power`),
 //! - the auto-lock is not armed while a client holds an inhibition, as on X11, and the release
@@ -75,7 +75,7 @@ fn schedule_redial(
     let retry_handle = handle.clone();
     let scheduled = handle.insert_source(
         Timer::from_duration(delay),
-        move |_, _, _state: &mut State| {
+        move |_, (), _state: &mut State| {
             if service.redial() {
                 if let Err(error) = register(&retry_handle, Rc::clone(&service)) {
                     eprintln!("flamewm: inhibit service not re-registered: {error}");

@@ -304,7 +304,7 @@ mod tests {
         let output = output_bounded(&mut Command::new("cat"), Duration::from_secs(5))
             .expect("cat sees end of input");
         assert!(output.status.success());
-        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(output.stdout.len(), 0);
     }
 
     #[test]

@@ -2309,7 +2309,7 @@ fn add_transient_samplers(
 ///
 /// Only three things read this capture: a decorated window's titlebar (cropped at the bar rect), an
 /// override-redirect menu/tooltip tile (`surface_backdrop`, cropped at its visible rect) and a translucent
-/// native xdg_popup (cropped at its window geometry). A Dock
+/// native `xdg_popup` (cropped at its window geometry). A Dock
 /// is captured into the scene but reads its own `dock_backdrop` capture instead, so listing it here
 /// made its own hover damage invalidate the desktop capture on every commit. A managed window's
 /// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
@@ -2371,10 +2371,10 @@ fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut
             // A native xdg_popup reads the capture only while translucent, the same test its tile uses in
             // `render/mod.rs`. Unlisted, a lone popup left the list empty: the capture was dropped and the
             // popup never blurred, and damage under it was ignored, so its tile could show stale pixels.
-            SceneItem::Popup { surface, origin } => {
-                if !glass_flat() && surface_buffer_has_alpha(&surface) != Some(false) {
-                    push_sampled(native_popup_rect(&surface, origin), this, regions);
-                }
+            SceneItem::Popup { surface, origin }
+                if !glass_flat() && surface_buffer_has_alpha(&surface) != Some(false) =>
+            {
+                push_sampled(native_popup_rect(&surface, origin), this, regions);
             }
             _ => {}
         }
@@ -2756,7 +2756,7 @@ mod capture_selection_tests {
             |_, _| StampDamage::None,
         )
         .expect("an identical stamp keeps the capture");
-        assert_eq!(outcome.ignored, [] as [Rectangle<i32, Physical>; 0]);
+        assert_eq!(outcome.ignored.len(), 0);
     }
 
     #[test]
@@ -2970,7 +2970,7 @@ mod marquee_tests {
             |_, _| StampDamage::None,
         )
         .expect("a frame-callback-only commit changes nothing");
-        assert_eq!(outcome.ignored, [] as [Rectangle<i32, Physical>; 0]);
+        assert_eq!(outcome.ignored.len(), 0);
         assert_eq!(cached[0].1, committed(2));
     }
 

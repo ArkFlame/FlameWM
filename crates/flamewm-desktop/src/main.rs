@@ -965,11 +965,11 @@ fn register_media_widget(
                 widgets::refresh_media(&mut state);
             }
             Err(error) => {
-                flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message)
+                flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message);
             }
         },
         Err(error) => {
-            flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message)
+            flamewm_api::diag_eprintln!("desktop: media widget unavailable: {}", error.message);
         }
     }
 }

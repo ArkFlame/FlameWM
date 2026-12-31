@@ -1,16 +1,18 @@
 //! Bounded single-frame video previews for the explorer thumbnail worker.
 
+use crate::thumbs::THUMB_SIZE;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{THUMB_SIZE, ThumbFormat, thumbnail_from_bytes_at};
+use super::{ThumbFormat, thumbnail_from_bytes_at};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Extracts one early frame through ffmpeg and decorates it as a film strip.
 /// The caller must invoke this on the thumbnail worker, never on the UI thread.
 #[must_use]
+#[allow(dead_code)] // wrapper used by tests
 pub fn render(path: &Path) -> Option<Vec<u8>> {
     render_at(path, THUMB_SIZE)
 }
@@ -74,6 +76,7 @@ fn decorate(mut canvas: Vec<u8>, edge: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thumbs::THUMB_SIZE;
 
     #[test]
     fn sprocket_holes_are_visible_on_both_frame_edges() {

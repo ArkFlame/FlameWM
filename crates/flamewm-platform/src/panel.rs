@@ -93,7 +93,7 @@ impl OutputPanel {
         }
     }
 
-    /// X pixels per logical px for this bar. XWayland runs at the largest output scale, so the shared
+    /// X pixels per logical px for this bar. `XWayland` runs at the largest output scale, so the shared
     /// coordinate scale covers every output. Plain X11 reports 100 (its root is physical), so the output's
     /// own scale is the only source there. Either way a 100% output on a 125% X root gets 125.
     #[must_use]

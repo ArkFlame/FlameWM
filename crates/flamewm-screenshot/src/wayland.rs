@@ -1524,9 +1524,8 @@ impl Dispatch<WlCallback, Arc<AtomicBool>> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_callback::Event::Done { .. } => done.store(true, Ordering::Relaxed),
-            _ => {}
+        if let wl_callback::Event::Done { .. } = event {
+            done.store(true, Ordering::Relaxed);
         }
     }
 }

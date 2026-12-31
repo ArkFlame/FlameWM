@@ -9,7 +9,7 @@ fn parse_resource_cursor_size(text: &str) -> Option<u32> {
                 .flatten()
                 .filter(|size| (8..=256).contains(size))
         })
-        .last()
+        .next_back()
 }
 
 /// Read the compositor-published device-pixel cursor size, not the inherited
@@ -127,6 +127,20 @@ impl X11App {
         }
     }
 }
+
+pub(crate) fn cursor_shape(kind: CursorKind) -> u32 {
+    match kind {
+        CursorKind::Default => XC_LEFT_PTR,
+        CursorKind::Pointer => XC_HAND2,
+        CursorKind::Text => XC_XTERM,
+        CursorKind::Move => XC_FLEUR,
+        CursorKind::Grabbing => XC_FLEUR,
+        CursorKind::ResizeHorizontal => XC_SB_H_DOUBLE_ARROW,
+        CursorKind::ResizeVertical => XC_SB_V_DOUBLE_ARROW,
+        CursorKind::ResizeNorthWestSouthEast => XC_BOTTOM_RIGHT_CORNER,
+        CursorKind::ResizeNorthEastSouthWest => XC_BOTTOM_LEFT_CORNER,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::parse_resource_cursor_size;
@@ -142,19 +156,5 @@ mod tests {
             Some(24)
         );
         assert_eq!(parse_resource_cursor_size("Xcursor.size: 7\n"), None);
-    }
-}
-
-pub(crate) fn cursor_shape(kind: CursorKind) -> u32 {
-    match kind {
-        CursorKind::Default => XC_LEFT_PTR,
-        CursorKind::Pointer => XC_HAND2,
-        CursorKind::Text => XC_XTERM,
-        CursorKind::Move => XC_FLEUR,
-        CursorKind::Grabbing => XC_FLEUR,
-        CursorKind::ResizeHorizontal => XC_SB_H_DOUBLE_ARROW,
-        CursorKind::ResizeVertical => XC_SB_V_DOUBLE_ARROW,
-        CursorKind::ResizeNorthWestSouthEast => XC_BOTTOM_RIGHT_CORNER,
-        CursorKind::ResizeNorthEastSouthWest => XC_BOTTOM_LEFT_CORNER,
     }
 }

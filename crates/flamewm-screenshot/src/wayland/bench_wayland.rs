@@ -48,7 +48,7 @@ fn the_word_swap_matches_the_per_byte_reference() {
                 } else {
                     index
                 };
-                for px in src[from * row..(from + 1) * row].chunks_exact(4) {
+                for px in src[from * row..(from + 1) * row].as_chunks::<4>().0 {
                     expected.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
                 }
             }

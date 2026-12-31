@@ -99,7 +99,7 @@ fn volume_gone(path: &Path) -> io::Error {
     )
 }
 
-/// Test seam: makes the batch flush fail, so the warning for a write the disk did not confirm can be exercised.
+// Test seam: makes the batch flush fail, so the warning for a write the disk did not confirm can be exercised.
 #[cfg(test)]
 thread_local! {
     static FLUSH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

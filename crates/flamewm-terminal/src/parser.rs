@@ -815,15 +815,7 @@ mod tests {
         bytes.push(b'm');
         parser.advance(&bytes, &mut recorder);
         assert!(parser.params.iter().all(|g| g.len() <= MAX_CSI_SUBPARAMS));
-        assert_eq!(
-            recorder.csi,
-            [] as [(
-                std::option::Option<u8>,
-                std::vec::Vec<std::vec::Vec<u16>>,
-                std::vec::Vec<u8>,
-                u8
-            ); 0]
-        );
+        assert_eq!(recorder.csi.len(), 0);
     }
 
     #[test]
@@ -847,15 +839,7 @@ mod tests {
             over_cap.extend_from_slice(b"0;");
         }
         over_cap.extend_from_slice(b"0m");
-        assert_eq!(
-            parse(&over_cap).csi,
-            [] as [(
-                std::option::Option<u8>,
-                std::vec::Vec<std::vec::Vec<u16>>,
-                std::vec::Vec<u8>,
-                u8
-            ); 0]
-        );
+        assert_eq!(parse(&over_cap).csi.len(), 0);
     }
 
     #[test]
@@ -867,22 +851,14 @@ mod tests {
         parser.advance(&bytes, &mut recorder);
         assert!(parser.intermediates.len() <= MAX_INTERMEDIATES);
         parser.advance(b"q", &mut recorder);
-        assert_eq!(
-            recorder.csi,
-            [] as [(
-                std::option::Option<u8>,
-                std::vec::Vec<std::vec::Vec<u16>>,
-                std::vec::Vec<u8>,
-                u8
-            ); 0]
-        );
+        assert_eq!(recorder.csi.len(), 0);
 
         // Escape-level flood is bounded and dropped the same way.
         let mut esc = b"\x1b".to_vec();
         esc.extend(std::iter::repeat_n(b'!', 1_000_000));
         esc.push(b'7');
         let esc_recorder = parse(&esc);
-        assert_eq!(esc_recorder.esc, [] as [(std::vec::Vec<u8>, u8); 0]);
+        assert_eq!(esc_recorder.esc.len(), 0);
 
         // Up to the cap still dispatches.
         let ok = parse(b"\x1b[ !q");

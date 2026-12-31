@@ -770,9 +770,11 @@ impl<C: Connection> Wm<'_, C> {
     /// shared policy's ratio against the logical titlebar, the same ratio that scales the radius.
     fn shadow_shape(&self) -> ShadowShape {
         let titlebar = self.titlebar_height();
-        let logical = flamewm_skin::recipes::window_chrome::WINDOW_CHROME
-            .metrics
-            .titlebar as u32;
+        let logical = u32::from(
+            flamewm_skin::recipes::window_chrome::WINDOW_CHROME
+                .metrics
+                .titlebar,
+        );
         ShadowShape {
             radius: u32::from(crate::frame::geometry_shape::scaled_corner_radius(
                 true,

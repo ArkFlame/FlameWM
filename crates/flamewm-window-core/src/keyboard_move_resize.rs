@@ -145,6 +145,7 @@ fn clamp_axis(pos: i32, len: i32, lo: i32, span: i32) -> i32 {
 /// reaches past that edge is never shrunk by a grow key: the growth cap is never below `len`.
 /// Shrinking stops at `min`, and a window already below `min` keeps its size on shrink.
 /// A zero `delta` leaves the extent exactly as it is.
+#[allow(clippy::comparison_chain)] // three plain cases read better than a match
 fn resize_axis(len: i32, delta: i32, start: i32, lo: i32, span: i32, min: i32) -> i32 {
     if delta > 0 {
         let cap = (lo + span - start).max(len);

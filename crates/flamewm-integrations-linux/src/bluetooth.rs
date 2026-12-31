@@ -1166,25 +1166,22 @@ impl BluetoothDeviceControl {
             return false;
         }
         link.retry_at = None;
-        match BusPump::connect(BusKind::System) {
-            Ok(pump) => {
-                link.pump = Some(pump);
-                link.failures = 0;
-                drop(link);
-                if let Err(error) = self.subscribe() {
-                    eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
-                    // A bus that accepts the connection but refuses the subscription is dropped and
-                    // backed off like any lost bus; otherwise it would stay connected and mute.
-                    self.lose_bus();
-                    return false;
-                }
-                true
+        if let Ok(pump) = BusPump::connect(BusKind::System) {
+            link.pump = Some(pump);
+            link.failures = 0;
+            drop(link);
+            if let Err(error) = self.subscribe() {
+                eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
+                // A bus that accepts the connection but refuses the subscription is dropped and
+                // backed off like any lost bus; otherwise it would stay connected and mute.
+                self.lose_bus();
+                return false;
             }
-            Err(_) => {
-                link.failures = link.failures.saturating_add(1);
-                link.retry_at = Some(now + retry_delay(link.failures));
-                false
-            }
+            true
+        } else {
+            link.failures = link.failures.saturating_add(1);
+            link.retry_at = Some(now + retry_delay(link.failures));
+            false
         }
     }
 
@@ -1641,7 +1638,7 @@ mod tests {
         assert!(pending.take(4).is_some());
 
         pending.clear();
-        assert!(pending.0.is_empty());
+        assert_eq!(pending.0.len(), 0);
     }
 
     #[test]
@@ -1896,7 +1893,11 @@ mod tests {
         let mut state = BluetoothState::new(ADAPTER.to_owned());
         let sent = Instant::now();
         state.pending = Some((9, sent));
-        state.expire_pending(sent + PENDING_TIMEOUT - Duration::from_millis(1));
+        state.expire_pending(
+            (sent + PENDING_TIMEOUT)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
         assert_eq!(state.pending, Some((9, sent)));
         assert!(!state.objects_stale);
         state.expire_pending(sent + PENDING_TIMEOUT);
@@ -2335,7 +2336,11 @@ mod tests {
             control.next_objects_deadline(),
             Some(sent + PENDING_TIMEOUT)
         );
-        control.expire_objects(sent + PENDING_TIMEOUT - Duration::from_millis(1));
+        control.expire_objects(
+            (sent + PENDING_TIMEOUT)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
         assert!(control.state.borrow().pending.is_some(), "not overdue yet");
         assert!(!control.state.borrow().objects_stale);
         control.expire_objects(sent + PENDING_TIMEOUT);

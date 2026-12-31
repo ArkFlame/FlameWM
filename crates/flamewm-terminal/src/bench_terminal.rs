@@ -1,5 +1,10 @@
 //! Benchmarks of the terminal hot paths: output parsing, repaint, keystroke encoding, width lookup, search, link
 //! detection and command suggestion. Variants live here; `current` calls production code.
+#![allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::single_match,
+    clippy::single_match_else
+)] // bench scaffolding
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -1018,9 +1023,10 @@ fn more_links(area: &str, row: &[char]) {
         out
     });
     let mut memo: HashMap<Vec<char>, Vec<Link>> = HashMap::new();
-    check_links(area, "memo_by_row", row, || match memo.get(row) {
-        Some(found) => found.clone(),
-        None => {
+    check_links(area, "memo_by_row", row, || {
+        if let Some(found) = memo.get(row) {
+            found.clone()
+        } else {
             let found = links_in(row);
             memo.insert(row.to_vec(), found.clone());
             found

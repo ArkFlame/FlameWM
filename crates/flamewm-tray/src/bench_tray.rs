@@ -1,4 +1,12 @@
 //! Tray benchmarks: menu reduction on open, icon fingerprint and cache on updates, registry reads.
+//!
+#![allow(
+    clippy::collapsible_if,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::map_clone,
+    clippy::nonminimal_bool,
+    clippy::match_wildcard_for_single_variants
+)] // bench scaffolding
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -500,14 +508,14 @@ fn bench_tray_label_variants() {
             black_box(&label)
                 .chars()
                 .fold((String::new(), false), |(mut out, pending), ch| {
-                    if ch != '_' {
-                        out.push(ch);
-                        (out, false)
-                    } else {
+                    if ch == '_' {
                         if pending {
                             out.push('_');
                         }
                         (out, !pending)
+                    } else {
+                        out.push(ch);
+                        (out, false)
                     }
                 })
                 .0

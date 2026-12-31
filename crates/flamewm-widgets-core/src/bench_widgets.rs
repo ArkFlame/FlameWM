@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity)] // bench scaffolding
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hint::black_box;
 

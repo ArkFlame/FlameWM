@@ -1,4 +1,6 @@
 //! Benchmarks for the per-frame animation timeline (`scripts/bench-areas`).
+//!
+#![allow(clippy::type_complexity)] // bench scaffolding
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hint::black_box;

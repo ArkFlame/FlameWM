@@ -8,8 +8,8 @@
 //! focused client sending a null selection) does, which drops the cached targets. A target larger than
 //! its cap, idle for `READ_IDLE_TIMEOUT`, or still arriving after its max lifetime is not kept.
 //!
-//! X11 owners (XWayland) are read the same way, through the XWM's transfer, from `XwmHandler::new_selection`.
-//! An X11 owner that exits is an XFixes "owner gone" event that smithay reports as `cleared_selection`,
+//! X11 owners (`XWayland`) are read the same way, through the XWM's transfer, from `XwmHandler::new_selection`.
+//! An X11 owner that exits is an `XFixes` "owner gone" event that smithay reports as `cleared_selection`,
 //! which cannot tell an exit from an explicit release: kept text survives both, and the X side claims
 //! the selection again so X clients can still paste it. Only a compositor-owned Wayland selection is
 //! treated as the X mirror, so that NONE never clears a newer Wayland copy, including the echo of our own
@@ -1099,8 +1099,8 @@ mod tests {
             vec![IMAGE_PNG]
         );
         assert_eq!(
-            wanted_targets(SelectionTarget::Clipboard, &mimes(&["text/html"])),
-            [] as [&str; 0]
+            wanted_targets(SelectionTarget::Clipboard, &mimes(&["text/html"])).len(),
+            0
         );
         assert_eq!(
             wanted_targets(SelectionTarget::Primary, &all),
@@ -1149,12 +1149,12 @@ mod tests {
     fn a_locked_session_reads_no_client_selection() {
         let plain = mimes(&["text/plain"]);
         assert_eq!(
-            targets_to_read(SelectionTarget::Clipboard, &plain, true),
-            [] as [&str; 0]
+            targets_to_read(SelectionTarget::Clipboard, &plain, true).len(),
+            0
         );
         assert_eq!(
-            targets_to_read(SelectionTarget::Primary, &plain, true),
-            [] as [&str; 0]
+            targets_to_read(SelectionTarget::Primary, &plain, true).len(),
+            0
         );
         assert_eq!(
             targets_to_read(SelectionTarget::Clipboard, &plain, false),
@@ -1170,8 +1170,8 @@ mod tests {
     fn a_secret_is_never_read_even_unlocked() {
         let secret = mimes(&["text/plain", PASSWORD_HINT]);
         assert_eq!(
-            targets_to_read(SelectionTarget::Clipboard, &secret, false),
-            [] as [&str; 0]
+            targets_to_read(SelectionTarget::Clipboard, &secret, false).len(),
+            0
         );
     }
 
@@ -1254,7 +1254,7 @@ mod tests {
             !slot.complete(generation, Vec::new()),
             "every target unreadable"
         );
-        assert_eq!(slot.offers(), [] as [std::string::String; 0]);
+        assert_eq!(slot.offers().len(), 0);
     }
 
     #[test]
@@ -1686,7 +1686,7 @@ mod tests {
             Kept::new(IMAGE_PNG, b"not png".to_vec()),
             Kept::new("text/plain", vec![b'x'; MAX_ITEM_BYTES + 1]),
         ]));
-        assert!(history.summaries().is_empty());
+        assert_eq!(history.summaries().len(), 0);
         assert_eq!(history.bytes, 0);
     }
 

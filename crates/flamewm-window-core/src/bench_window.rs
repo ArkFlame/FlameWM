@@ -102,12 +102,10 @@ fn bench_window_rules() {
                 (
                     "for_loop",
                     Box::new(move || {
-                        for rule in rules {
-                            if pattern_matches(&rule.app_id, black_box(app)) {
-                                return Some(rule);
-                            }
-                        }
-                        None
+                        rules
+                            .iter()
+                            .find(|&rule| pattern_matches(&rule.app_id, black_box(app)))
+                            .map(|v| v as _)
                     }),
                 ),
                 (
@@ -115,8 +113,7 @@ fn bench_window_rules() {
                     Box::new(move || {
                         rules
                             .iter()
-                            .filter(|r| pattern_matches(&r.app_id, black_box(app)))
-                            .next()
+                            .find(|r| pattern_matches(&r.app_id, black_box(app)))
                     }),
                 ),
                 (
@@ -286,9 +283,8 @@ fn parse_variants(text: &str) -> Variants<'_, GeometryMemory> {
                     if line.starts_with('#') {
                         return None;
                     }
-                    let mut halves = line.splitn(2, '=');
-                    let id = halves.next()?;
-                    let value = halves.next()?;
+                    let (id, value) = line.split_once('=')?;
+
                     Some((
                         id.strip_suffix(' ').unwrap_or(id),
                         parse_numbers_array(value)?,

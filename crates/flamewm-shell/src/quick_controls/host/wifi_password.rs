@@ -7,7 +7,7 @@ const DIALOG_HEIGHT: i32 = 210;
 const HIDDEN_DIALOG_HEIGHT: i32 = DIALOG_HEIGHT + 48;
 /// Longest hidden-network name in bytes, the 802.11 SSID limit.
 const MAX_HIDDEN_SSID_BYTES: usize = 32;
-/// Identity of the hidden-network dialog. NetworkManager secret requests start at 1, so 0 is free.
+/// Identity of the hidden-network dialog. `NetworkManager` secret requests start at 1, so 0 is free.
 const HIDDEN_JOIN_REQUEST: u64 = 0;
 
 /// Tab stops of the dialog. A secret prompt has the password field, Cancel and OK; the
@@ -56,7 +56,7 @@ pub(crate) fn password_stop_index(hidden: bool, stop: PasswordStop) -> usize {
         .unwrap_or(0)
 }
 
-/// True while the hidden-network dialog owns the surface. A pending NetworkManager secret request
+/// True while the hidden-network dialog owns the surface. A pending `NetworkManager` secret request
 /// takes precedence: its prompt is the one the user must answer first.
 pub(crate) fn hidden_join_active(snapshot: &QuickControlSnapshot) -> bool {
     snapshot.network_hidden_join && snapshot.system.network.pending_secret.is_none()
@@ -331,7 +331,7 @@ fn show_password_dialog(
 
 /// Reconcile the native surface with the current request. A submitted or cancelled
 /// request is hidden immediately; a later request gets a fresh, empty field. A request that
-/// cannot be shown is cancelled at once: NetworkManager waits for an answer, and a silent
+/// cannot be shown is cancelled at once: `NetworkManager` waits for an answer, and a silent
 /// return would leave its agent request open forever.
 pub(crate) fn sync_password_dialog(
     runtime: &mut SurfaceRuntime,
@@ -443,6 +443,6 @@ mod tests {
         assert!(!push_hidden_ssid(&mut snapshot, "é"));
         assert_eq!(snapshot.network_hidden_ssid.len(), 32);
         close_hidden_join(&mut snapshot);
-        assert!(snapshot.network_hidden_ssid.is_empty());
+        assert_eq!(snapshot.network_hidden_ssid, "");
     }
 }

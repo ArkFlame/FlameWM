@@ -1,4 +1,6 @@
 //! Launcher calculator, evaluated on every keystroke.
+//!
+#![allow(clippy::useless_format)] // bench scaffolding
 
 use std::hint::black_box;
 

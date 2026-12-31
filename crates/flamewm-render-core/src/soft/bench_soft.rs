@@ -1,4 +1,6 @@
 //! Benchmarks for the rounded fills and the blur kernels. Run with `scripts/bench-areas`.
+//!
+#![allow(clippy::chunks_exact_to_as_chunks)] // bench scaffolding
 
 use super::*;
 use std::hint::black_box;

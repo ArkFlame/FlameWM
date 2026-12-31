@@ -1,4 +1,10 @@
 //! Parsing a large remote listing: the per-row cost of `ls` output.
+//!
+#![allow(
+    clippy::unused_enumerate_index,
+    clippy::ignored_unit_patterns,
+    clippy::map_flatten
+)] // bench scaffolding
 
 use std::hint::black_box;
 

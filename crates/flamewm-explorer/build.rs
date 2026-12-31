@@ -92,10 +92,6 @@ fn expand_row_slots(html: &str) -> String {
     for slot in 0..crate_row_slots() {
         let marker = format!("id=\"row-{slot}\"");
         let start = expanded.find(&marker).expect("row slot");
-        let cell = expanded[start..]
-            .find("<span class=\"cell-name\">")
-            .map(|offset| start + offset)
-            .expect("row name cell");
         let holder = format!("id=\"grid-icon-{slot}\">");
         let icons: String = ["folder", "pdf", "source", "file"]
             .iter()

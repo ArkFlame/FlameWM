@@ -128,7 +128,7 @@ fn begin_then_cancel_dismisses_prompt_once() {
 fn cookies_lists_only_unanswered_requests_in_order() {
     let mut sessions = AgentSessions::default();
     let mut prompt = MockPrompt::default();
-    assert_eq!(sessions.cookies(), [] as [std::string::String; 0]);
+    assert_eq!(sessions.cookies().len(), 0);
     let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("e2")));
     let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("e1")));
     assert_eq!(sessions.cookies(), vec!["e1".to_owned(), "e2".to_owned()]);

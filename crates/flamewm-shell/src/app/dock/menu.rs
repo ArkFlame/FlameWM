@@ -81,7 +81,7 @@ impl ShellLoop {
                 .find(|o| {
                     flamewm_shell::runtime::logical_rect_to_native(o.geometry).contains(dock_centre)
                 })
-                .and_then(|output| {
+                .map(|output| {
                     let geometry = flamewm_shell::runtime::logical_rect_to_native(output.geometry);
                     output_bounds = Some(geometry);
                     let output_rect = (geometry.x, geometry.y, geometry.width, geometry.height);
@@ -104,7 +104,7 @@ impl ShellLoop {
                         }
                         _ => 0,
                     };
-                    Some(dock::place(frame, output_rect, scale, inset))
+                    dock::place(frame, output_rect, scale, inset)
                 });
             if fresh != Some(*rect) {
                 return;

@@ -403,7 +403,7 @@ fn project_pager_layout(
     // One row: each column keeps its top cell and its bottom cell moves `columns` to the right,
     // which preserves the row-major workspace order without renumbering cell ids.
     let (rows_shown, column_top) = if single_row {
-        (1.0, (PAGER_CELL_HEIGHT + PAGER_CELL_GAP) / 2.0)
+        (1.0, f32::midpoint(PAGER_CELL_HEIGHT, PAGER_CELL_GAP))
     } else {
         (2.0, 0.0)
     };

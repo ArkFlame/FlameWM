@@ -6,9 +6,9 @@ pub(super) enum SecretAgentCall {
         profile: String,
         setting_name: String,
         secret_key: String,
-        /// NetworkManager allows asking the user (ALLOW_INTERACTION, REQUEST_NEW or USER_REQUESTED).
+        /// `NetworkManager` allows asking the user (`ALLOW_INTERACTION`, `REQUEST_NEW` or `USER_REQUESTED`).
         may_interact: bool,
-        /// NetworkManager rejected the secret it held and asks again (REQUEST_NEW).
+        /// `NetworkManager` rejected the secret it held and asks again (`REQUEST_NEW`).
         request_new: bool,
         reply: Option<Message>,
     },
@@ -643,7 +643,7 @@ impl NetworkManagerProvider {
     }
 
     /// Joins a hidden network through `AddAndActivateConnection` with the root path as the access
-    /// point: NetworkManager probes for the SSID, so no scanned access point is needed.
+    /// point: `NetworkManager` probes for the SSID, so no scanned access point is needed.
     pub(super) fn queue_add_and_activate_hidden(
         &mut self,
         ssid: Vec<u8>,
@@ -1241,7 +1241,7 @@ fn wifi_can_join(wifi: &WifiDevice) -> bool {
     wifi.state >= DEVICE_STATE_DISCONNECTED
 }
 
-/// Settings for a network that does not broadcast its SSID. `hidden = true` tells NetworkManager to
+/// Settings for a network that does not broadcast its SSID. `hidden = true` tells `NetworkManager` to
 /// probe for it. A secret adds the WPA-PSK security section, as the secured join does.
 pub(super) fn hidden_wifi_settings(
     ssid: &[u8],
@@ -1324,7 +1324,7 @@ pub(super) fn user_canceled_reply(reply: Message) -> FlameResult<Message> {
     )
 }
 
-/// Answers a background request that NetworkManager may not prompt for.
+/// Answers a background request that `NetworkManager` may not prompt for.
 pub(super) fn no_secrets_reply(reply: Message) -> FlameResult<Message> {
     secret_error_reply(
         reply,

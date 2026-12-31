@@ -1,4 +1,6 @@
 //! In-process benchmarks of catalog search, window identity, entry parsing, launch and MIME paths.
+//!
+#![allow(clippy::type_complexity)] // bench scaffolding
 
 mod harness {
     include!(concat!(
@@ -256,21 +258,14 @@ fn bench_desktop_parse() {
                 "parse_result_map",
                 Box::new(|| {
                     parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
-                        .map(|_| true)
-                        .unwrap_or(false)
+                        .is_ok_and(|_| true)
                 }),
             ),
             (
                 "parse_result_matches",
                 Box::new(|| {
-                    matches!(
-                        parse_parsed_desktop_entry(
-                            path,
-                            DesktopAppId::new("program.desktop"),
-                            &text
-                        ),
-                        Ok(_)
-                    )
+                    parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
+                        .is_ok()
                 }),
             ),
             (
@@ -294,14 +289,8 @@ fn bench_desktop_parse() {
             (
                 "parse_result_bool",
                 Box::new(|| {
-                    bool::from(
-                        parse_parsed_desktop_entry(
-                            path,
-                            DesktopAppId::new("program.desktop"),
-                            &text,
-                        )
-                        .is_ok(),
-                    )
+                    parse_parsed_desktop_entry(path, DesktopAppId::new("program.desktop"), &text)
+                        .is_ok()
                 }),
             ),
         ];
@@ -396,7 +385,7 @@ fn bench_launch_prepare() {
         for (name, run) in launch_variants {
             assert_eq!(run(), expected, "{name}");
             bench("launch_prepare", name, scale, || {
-                black_box(run());
+                let _ = black_box(run());
             });
         }
     }
@@ -488,7 +477,7 @@ fn bench_mime_key() {
             black_box(
                 Path::new(black_box(&name))
                     .extension()
-                    .map(|extension| extension.to_ascii_lowercase()),
+                    .map(std::ffi::OsStr::to_ascii_lowercase),
             );
         });
         let expected = crate::opener::mime_cache_key(OsStr::new(&name));
@@ -554,7 +543,7 @@ fn key_wanted(key: &str, candidates: &[String]) -> bool {
 }
 
 /// The `[Desktop Entry]` pairs in file order, under the production line rules.
-fn entry_pairs<'a>(text: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn entry_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut in_entry = false;
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)

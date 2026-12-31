@@ -1,4 +1,6 @@
 //! Panel benchmarks: task list on window events, workspace pager, dock and clock ticks.
+//!
+#![allow(clippy::type_complexity)] // bench scaffolding
 
 use std::collections::HashMap;
 use std::hint::black_box;

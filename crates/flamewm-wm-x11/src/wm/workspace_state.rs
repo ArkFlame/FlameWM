@@ -116,6 +116,6 @@ mod stale_overlay_tests {
 
     #[test]
     fn visible_owners_keep_their_overlays() {
-        assert!(stale_overlay_clients([1, 2].into_iter(), |_| true).is_empty());
+        assert_eq!(stale_overlay_clients([1, 2].into_iter(), |_| true).len(), 0);
     }
 }

@@ -209,7 +209,9 @@ mod tests {
             WINDOW,
             DragEdge::Left,
             (31, 400),
-            drift_at + dwell() - Duration::from_millis(1),
+            (drift_at + dwell())
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
         );
         assert!(!ready);
         let (_, ready) = drag_edge_ready_at(

@@ -912,7 +912,10 @@ mod tests {
         let base = Instant::now();
         let mut stale = StaleAnswers::default();
         stale.record(1, base);
-        let just_before = base + STALE_ANSWER_TTL - Duration::from_millis(1);
+        let just_before = base
+            + STALE_ANSWER_TTL
+                .checked_sub(Duration::from_millis(1))
+                .unwrap();
         let at_ttl = base + STALE_ANSWER_TTL;
         assert!(
             stale.consume(1, just_before),

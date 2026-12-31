@@ -616,7 +616,7 @@ fn bench_history_graph_variants() {
                 history_offsets(width, height, values, |at| mask[at / 4] = true);
             }
             let mut pixels = vec![0_u8; len];
-            for (pixel, on) in pixels.chunks_exact_mut(4).zip(mask) {
+            for (pixel, on) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
                 if on {
                     pixel.copy_from_slice(&rgba);
                 }
@@ -635,8 +635,7 @@ fn bench_history_graph_variants() {
             pixels
         });
         variant!("history-graph", "resize-buffer", scale, expected, {
-            let mut pixels = Vec::new();
-            pixels.resize(len, 0_u8);
+            let mut pixels = vec![0; len];
             for (values, _) in black_box(&series) {
                 history_offsets(width, height, values, |at| {
                     pixels[at..at + 4].copy_from_slice(&rgba);

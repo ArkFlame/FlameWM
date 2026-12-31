@@ -1,4 +1,6 @@
 //! In-process benchmarks of settings snapshots and shortcut preparation.
+//!
+#![allow(clippy::single_element_loop, clippy::manual_assert_eq)] // bench scaffolding
 
 mod harness {
     include!(concat!(

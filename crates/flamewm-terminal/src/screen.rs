@@ -741,6 +741,7 @@ impl Screen {
             }
             let mut cells: Line = Vec::new();
             let mut targets = [usize::MAX; 2];
+            #[allow(clippy::needless_range_loop)]
             for row_index in first..=last {
                 let row = &sources[row_index];
                 let mut take = row.len();

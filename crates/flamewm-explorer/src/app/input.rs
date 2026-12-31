@@ -1552,7 +1552,7 @@ impl ExplorerApp {
             "n" if ctrl && shift => self.action_menu("newfolder"),
             // Dolphin parity: Ctrl+D duplicates the selection. With nothing selected the key does nothing, so the status line stays as it was.
             "d" if ctrl && !shift && !self.selected_files().is_empty() => {
-                self.action_menu("duplicate")
+                self.action_menu("duplicate");
             }
             "f6" => self.begin_path_edit(),
             "f3" | "f" if name == "f3" || ctrl => {

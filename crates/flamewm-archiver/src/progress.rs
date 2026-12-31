@@ -298,7 +298,7 @@ mod tests {
             2,
             "a step inside the window is held back"
         );
-        rep.last_emit = Some(Instant::now() - MIN_INTERVAL - Duration::from_millis(1));
+        rep.last_emit = Instant::now().checked_sub(MIN_INTERVAL + Duration::from_millis(1));
         rep.flush_if_due();
         assert_eq!(seen.borrow().last().copied(), Some(2 * MIN_BYTE_STEP));
     }

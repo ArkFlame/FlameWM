@@ -1,4 +1,6 @@
 //! Capture post-processing: X11 reply conversion and region crop.
+//!
+#![allow(clippy::chunks_exact_to_as_chunks)] // bench scaffolding
 
 use std::hint::black_box;
 use std::time::Instant;

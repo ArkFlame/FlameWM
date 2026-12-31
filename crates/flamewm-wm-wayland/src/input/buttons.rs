@@ -369,7 +369,9 @@ impl State {
             }
             // A client-driven grab kept the client's focus empty (see `begin_pointer_grab`): hover goes
             // back to whatever is under the cursor now, so that window gets its enter.
-            let ended_client_grab = self.grab.is_some_and(|grab| grab.client_owned());
+            let ended_client_grab = self
+                .grab
+                .is_some_and(super::super::state::Grab::client_owned);
             self.grab = None;
             if ended_client_grab {
                 self.resolve_pointer_hover();

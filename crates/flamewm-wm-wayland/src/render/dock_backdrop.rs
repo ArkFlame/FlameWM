@@ -294,7 +294,7 @@ pub(super) fn needs_capture(wanted: &BackdropKey, cached: Option<&BackdropKey>) 
 }
 
 /// A window that moves (same size, new position) transforms, so it drops its blur while it moves, as
-/// KWin does for a transformed window. A stale capture is never stretched or held under a moving
+/// `KWin` does for a transformed window. A stale capture is never stretched or held under a moving
 /// window. Only a window site moves this way, never a Dock.
 fn moving_transform(cached: &BackdropKey, wanted: &BackdropKey) -> bool {
     cached.site == wanted.site

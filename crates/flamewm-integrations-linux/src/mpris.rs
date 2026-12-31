@@ -452,7 +452,7 @@ impl MprisProvider {
     /// Frees Properties slots whose replies never came. The slot's serials are forgotten too, so a
     /// late reply cannot fill a newer slot with stale data. A player still owned is re-requested
     /// at once: the expired slot used to be dropped, and a reply that arrived after expiry was then
-    /// ignored with nothing asking again, leaving the player hidden until its next PropertiesChanged.
+    /// ignored with nothing asking again, leaving the player hidden until its next `PropertiesChanged`.
     fn expire_pending_players(&mut self, now: Instant) {
         let expired: Vec<String> = self
             .pending_players

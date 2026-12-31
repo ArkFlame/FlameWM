@@ -232,7 +232,7 @@ mod tests {
         gamma.set_ramp("DP-1", Some(ramp(4)));
         gamma.set_ramp("DP-1", Some(ramp(4)));
         assert_eq!(gamma.take_changed(), vec!["DP-1".to_owned()]);
-        assert!(gamma.take_changed().is_empty());
+        assert_eq!(gamma.take_changed().len(), 0);
         assert_eq!(gamma.ramp("DP-1"), Some(&ramp(4)));
     }
 
@@ -253,7 +253,7 @@ mod tests {
         let _ = gamma.take_changed();
         gamma.forget_ramp("DP-1");
         assert_eq!(gamma.ramp("DP-1"), None);
-        assert!(gamma.take_changed().is_empty());
+        assert_eq!(gamma.take_changed().len(), 0);
     }
 
     #[test]

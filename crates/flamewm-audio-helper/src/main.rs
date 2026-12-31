@@ -399,7 +399,7 @@ fn run_settings_watch(mut inotify: Inotify, dir: &Path, name: &OsStr, requests: 
     }
 }
 
-/// First pause after a failed PulseAudio connect; doubles per failure up to the cap.
+/// First pause after a failed `PulseAudio` connect; doubles per failure up to the cap.
 const PULSE_CONNECT_RETRY_FIRST: Duration = Duration::from_millis(250);
 const PULSE_CONNECT_RETRY_CAP: Duration = Duration::from_secs(5);
 

@@ -35,6 +35,7 @@ pub const BUTTON_GAP: i32 = 0;
 /// Logical resize band on the left, top and bottom at 100 %: Breeze `Normal`
 /// (`flamewm_window_core::resize_chrome::resize_chrome(100).band_logical()`). Live hit tests read
 /// the band of their output's scale through [`Grips`]; this is the 100 % reference.
+#[cfg(test)]
 pub const RESIZE_GRIP: i32 = 4;
 /// Client pixels a right or bottom handle may take. Scrollbars occupy the last client pixels, so
 /// these handles reach only this far inside the client and the rest of their reach lies outside.
@@ -47,6 +48,7 @@ pub const RESIZE_OUTSIDE: i32 = 0;
 /// Live corners use [`Grips::corner`] for the output scale. A corner is the side band meeting the
 /// top or bottom band; it never spans the titlebar buttons, and [`Model::hit`] tests the buttons
 /// before any corner.
+#[cfg(test)]
 pub const CORNER_GRIP: i32 = 20;
 pub const MIN_CLIENT_W: i32 = 120;
 pub const MIN_CLIENT_H: i32 = 80;

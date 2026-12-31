@@ -1116,7 +1116,7 @@ mod swallow_tests {
         let mut swallowed = Vec::new();
         record_swallowed(&mut swallowed, 30);
         assert!(take_swallowed(&mut swallowed, 30));
-        assert_eq!(swallowed, [] as [u32; 0]);
+        assert_eq!(swallowed.len(), 0);
         assert!(!take_swallowed(&mut swallowed, 30));
     }
 
@@ -1147,7 +1147,7 @@ mod swallow_tests {
         record_swallowed(&mut swallowed, 30);
         record_swallowed(&mut swallowed, 46);
         forget_swallowed(&mut swallowed);
-        assert_eq!(swallowed, [] as [u32; 0]);
+        assert_eq!(swallowed.len(), 0);
         assert!(!take_swallowed(&mut swallowed, 30));
     }
 }

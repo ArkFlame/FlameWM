@@ -453,7 +453,9 @@ fn words_swap_bytes(rgba: &[u8]) -> Vec<u32> {
 }
 
 fn words_chunks_exact(rgba: &[u8]) -> Vec<u32> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| word([p[0], p[1], p[2], p[3]]))
         .collect()
 }

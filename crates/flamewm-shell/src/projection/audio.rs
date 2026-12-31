@@ -487,6 +487,7 @@ const AUDIO_APP_ICON_PX: u32 = 20;
 
 /// Paints the resolved desktop-entry icon for each visible playback stream. Endpoint rows keep
 /// the static output/input glyphs projected by [`project_audio_full`].
+#[allow(clippy::too_many_arguments)]
 pub fn project_audio_icons(
     document: &mut impl UiDocumentAccess,
     audio: &flamewm_api::system::AudioSnapshot,

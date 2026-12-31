@@ -902,7 +902,7 @@ fn reset_compose(compose: &mut Option<Compose>) {
     }
 }
 
-/// Whether a keysym is a modifier (Shift, AltGr, Caps Lock and the rest). The list is shared with the
+/// Whether a keysym is a modifier (Shift, `AltGr`, Caps Lock and the rest). The list is shared with the
 /// Wayland path, so both backends keep a sequence open across the same keys.
 #[must_use]
 fn is_modifier_keysym(keysym: c_ulong) -> bool {

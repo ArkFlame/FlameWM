@@ -1467,7 +1467,7 @@ mod tests {
             Some(&panel_a),
             None,
         );
-        assert!(off.is_empty());
+        assert_eq!(off.len(), 0);
         // Flag on: the listing has no output filter, so the window appears on panel A.
         let mut on = flamewm_shell_core::task_visual_states_on_output_and_workspace(
             &panels,

@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_statements)] // test and bench scaffolding
 use super::*;
 
 #[test]

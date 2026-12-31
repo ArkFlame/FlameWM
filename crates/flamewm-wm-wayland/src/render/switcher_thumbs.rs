@@ -131,9 +131,9 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
     let refreshes_waiting = service.promote_switcher_refreshes(std::time::Instant::now());
     if collect_in_flight(renderer, |id, thumb, tooltip| {
         if tooltip {
-            service.emit_window_preview(id, thumb)
+            service.emit_window_preview(id, thumb);
         } else {
-            service.store_switcher_thumb(id, thumb)
+            service.store_switcher_thumb(id, thumb);
         }
     }) {
         // The fence has not signalled: look again on the next frame.
@@ -204,7 +204,7 @@ fn capture_window(
     };
     let scale = f64::from(width) / f64::from(src_w);
     // Native toplevels first, then XWayland windows, whose buffers are in client-scale pixels.
-    let mut draw_scale = scale;
+    let draw_scale = scale;
     let elements = if let Some((_, top)) = state.toplevels.iter().find(|(known, _)| *known == id) {
         surface_elements(renderer, top.wl_surface(), 0, 0, scale)
     } else if let Some(surface) = state
@@ -325,6 +325,19 @@ fn fit_in(src_w: u32, src_h: u32, (max_w, max_h): (u32, u32)) -> Option<(u32, u3
     }
 }
 
+impl State {
+    /// One tooltip picture on the next frame. A locked session asks for nothing.
+    pub(crate) fn request_window_preview(&mut self, id: WindowId) {
+        if !previews_allowed(self.session_locked) {
+            return;
+        }
+        if let Some(service) = &self.control {
+            service.want_window_preview(id);
+            self.request_redraw();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,18 +403,5 @@ mod tests {
         assert_eq!(take_sized(&mut slots, (0, 1)), None, "oldest evicted");
         assert_eq!(take_sized(&mut slots, (1, 1)), Some(1));
         assert_eq!(take_sized(&mut slots, (100, 1)), Some(100));
-    }
-}
-
-impl State {
-    /// One tooltip picture on the next frame. A locked session asks for nothing.
-    pub(crate) fn request_window_preview(&mut self, id: WindowId) {
-        if !previews_allowed(self.session_locked) {
-            return;
-        }
-        if let Some(service) = &self.control {
-            service.want_window_preview(id);
-            self.request_redraw();
-        }
     }
 }

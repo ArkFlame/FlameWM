@@ -1,4 +1,6 @@
 //! Micro-benchmarks for the pure parts of the workspace switch: the next-focus MRU walk and the
+//!
+#![allow(clippy::items_after_statements, clippy::type_complexity)] // bench scaffolding
 //! map/unmap visibility pass. Pure in-process.
 use super::manage::{FocusCandidate, pick_focus_candidate};
 use super::stack_layer::{LayerMove, StackLayer, layer_moves};
@@ -189,7 +191,7 @@ fn bench_switch_plan_variants() {
                 "struct_of_arrays",
                 Box::new(|target: u32, out: &mut Vec<(Window, bool)>| {
                     for i in 0..frames.len() {
-                        let wanted = sticky[i] | (spaces[i] == target);
+                        let wanted = sticky[i] || (spaces[i] == target);
                         if wanted != mapped[i] {
                             out.push((frames[i], wanted));
                         }
@@ -320,7 +322,7 @@ fn focus_state(window: Window) -> FocusCandidate {
             WindowKind::Normal
         },
         minimized: window % 5 == 0,
-        visible: window % WORKSPACES == 0,
+        visible: window.is_multiple_of(WORKSPACES),
     }
 }
 
@@ -703,9 +705,8 @@ fn restack_filter_map(stack: &[(Window, Option<StackLayer>)]) -> Vec<LayerMove> 
     let anchor = stack[at].0;
     let mut out: Vec<LayerMove> = stack[at..]
         .iter()
-        .filter_map(|&(frame, layer)| {
-            (layer == Some(StackLayer::Below)).then(|| restack_under(frame, anchor))
-        })
+        .filter(|&&(_frame, layer)| layer == Some(StackLayer::Below))
+        .map(|&(frame, _layer)| restack_under(frame, anchor))
         .collect();
     out.extend(stack[at..].iter().filter_map(|&(frame, layer)| {
         (layer == Some(StackLayer::Above)).then_some(LayerMove::Top { frame })
@@ -777,14 +778,7 @@ fn bench_next_focus_variants() {
         let mut variants: Vec<(&str, Box<dyn Fn(&[Window]) -> Option<Window> + '_>)> = Vec::new();
         variants.push((
             "for_loop",
-            Box::new(|order: &[Window]| {
-                for &w in order {
-                    if shown(&clients, w) {
-                        return Some(w);
-                    }
-                }
-                None
-            }),
+            Box::new(|order: &[Window]| order.iter().find(|&&w| shown(&clients, w)).copied()),
         ));
         variants.push((
             "position",

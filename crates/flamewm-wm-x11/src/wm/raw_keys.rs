@@ -1004,7 +1004,7 @@ mod sticky_tests {
     #[test]
     fn chords_are_refused_only_while_locked() {
         use flamewm_api::shortcuts::ACTION_WINDOW_CLOSE;
-        use flamewm_platform::shortcuts::ACTION_VOLUME_UP;
+
         assert!(!chords_admitted(ACTION_WINDOW_CLOSE, || true));
         assert!(chords_admitted(ACTION_WINDOW_CLOSE, || false));
     }

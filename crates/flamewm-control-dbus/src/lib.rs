@@ -1044,7 +1044,7 @@ mod backpressure_tests {
         let mut cache = PublishedState::default();
         cache.hold(windows_at(1));
         cache.record(windows_at(2));
-        assert!(cache.held.is_empty());
+        assert_eq!(cache.held.len(), 0);
     }
 
     #[test]
@@ -1055,7 +1055,7 @@ mod backpressure_tests {
         cache.hold(windows_at(2));
         assert!(cache.is_repeat(&windows_at(1)));
         cache.supersede_held(&windows_at(1));
-        assert!(cache.held.is_empty());
+        assert_eq!(cache.held.len(), 0);
     }
 
     #[test]
@@ -3089,7 +3089,11 @@ mod redial_backoff_tests {
             assert!(backoff.ready(start + expected).is_ok());
             assert!(
                 backoff
-                    .ready(start + expected - Duration::from_millis(1))
+                    .ready(
+                        (start + expected)
+                            .checked_sub(Duration::from_millis(1))
+                            .unwrap()
+                    )
                     .is_err()
             );
             expected = (expected * 2).min(REDIAL_BACKOFF_MAX);

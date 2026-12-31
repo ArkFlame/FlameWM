@@ -13,7 +13,7 @@ pub enum Key {
     Backspace,
     /// Clears the typed password while input is accepted. During an attempt it does nothing until
     /// the attempt is [`Status::StillChecking`]; then it cancels the attempt, and no failure is
-    /// counted. The lock drops that attempt's late verdict. FlameGreet drops a late wrong-password
+    /// counted. The lock drops that attempt's late verdict. `FlameGreet` drops a late wrong-password
     /// refusal but still exits 0 on a late success, because greetd has already started that session.
     Escape,
     Enter,

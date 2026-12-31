@@ -39,7 +39,7 @@ pub fn render(
     scale: f32,
 ) -> Result<Vec<u8>, String> {
     let mut frame = vec![0u8; width as usize * height as usize * 4];
-    for pixel in frame.chunks_exact_mut(4) {
+    for pixel in frame.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&BACKGROUND);
     }
     for key in keys {

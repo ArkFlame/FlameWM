@@ -382,7 +382,7 @@ mod tests {
         let placement = place(output, Some((panel, PanelEdge::Bottom)), 100).unwrap();
         // The work area is 244 px tall: a second full card (148 + 8 + 148 + 16) cannot fit.
         assert_eq!(placement.toast_stack(&[148, 148]), vec![placement.toast]);
-        assert!(placement.toast_stack(&[]).is_empty());
+        assert_eq!(placement.toast_stack(&[]).len(), 0);
     }
 
     #[test]

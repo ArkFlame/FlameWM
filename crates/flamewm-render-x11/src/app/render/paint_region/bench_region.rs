@@ -1,5 +1,6 @@
 //! Benchmarks for the region painter's pure work: command culling, strip merging, op planning and
 //! the clipping of a repaint to one output's surface.
+#![allow(clippy::needless_range_loop)] // bench scaffolding
 
 use std::hint::black_box;
 
@@ -811,7 +812,7 @@ fn clip_variants(strips: &[PixelRegion], count: usize) {
             let (x, y) = (x0.max(0), y0.max(0));
             let width = x1.min(far(s.0)) - x;
             let height = y1.min(far(s.1)) - y;
-            (width.min(height) > 0).then(|| (x as i16, y as i16, width as u16, height as u16))
+            (width.min(height) > 0).then_some((x as i16, y as i16, width as u16, height as u16))
         }),
         ("saturating_i32", |r, s| {
             let limit = |v: u32| i32::try_from(far(v)).unwrap_or(i32::MAX);

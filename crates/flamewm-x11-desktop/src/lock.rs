@@ -6,8 +6,7 @@ use flamewm_session_core::diagnostics::{BlastRadius, FailureCode, FailureRecord}
 use flamewm_session_core::{LOCK_REFUSED_DETAIL, LOCK_REFUSED_SUMMARY, lock_exit_refused};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, Window,
-    WindowClass,
+    ConfigureWindowAux, CreateWindowAux, EventMask, InputFocus, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -1302,10 +1301,7 @@ mod lock_start_tests {
             delays,
             vec![LOCK_STATE_CLEAR_DELAY, LOCK_STATE_CLEAR_DELAY * 2]
         );
-        assert_eq!(
-            records,
-            [] as [flamewm_api::failure_record::FailureRecord; 0]
-        );
+        assert_eq!(records.len(), 0);
     }
 
     #[test]

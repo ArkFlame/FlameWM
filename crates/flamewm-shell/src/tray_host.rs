@@ -1099,7 +1099,7 @@ mod tests {
     fn dbusmenu_level_keeps_every_row_a_real_app_sends() {
         // Steam's menu is 11 rows (games, separator, Store, Library, Community, separator, Exit):
         // the last row must still have a markup slot and a row action.
-        assert!(TRAY_MENU_ROWS >= 11);
+        const { assert!(TRAY_MENU_ROWS >= 11) };
         assert_eq!(menu_row_index("tray.menu.10"), Some(10));
         let last = TRAY_MENU_ROWS - 1;
         assert_eq!(menu_row_index(&format!("tray.menu.{last}")), Some(last));

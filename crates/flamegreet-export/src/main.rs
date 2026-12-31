@@ -1,4 +1,4 @@
-//! Root helper for FlameGreet. Usage:
+//! Root helper for `FlameGreet`. Usage:
 //!   flamegreet-export export <home>/.local/state/flamewm/greeter-export/request.toml
 //!   flamegreet-export clear
 //! Results and refusals go to stderr, which the journal captures. Settings values are not logged.

@@ -78,6 +78,7 @@ fn parse_column(value: &str) -> Option<Column> {
 }
 
 /// `FLAMEWM_CONFIG_DIR`, else `$XDG_CONFIG_HOME/flamewm`, else `~/.config/flamewm`.
+#[must_use]
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FLAMEWM_CONFIG_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);

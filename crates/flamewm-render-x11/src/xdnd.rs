@@ -720,7 +720,7 @@ impl DropTarget {
         let text = String::from_utf8_lossy(&bytes).replace('\0', "");
         let accepted = !text.is_empty();
         let (x, y) = session.position;
-        let events = accepted.then(|| DropEvent::Text { x, y, text });
+        let events = accepted.then_some(DropEvent::Text { x, y, text });
         (
             events.into_iter().collect(),
             vec![Reply::Finished {

@@ -60,7 +60,7 @@ pub(crate) fn run(
     if let Some(LoopWakeSource(source)) = wake {
         event_loop
             .handle()
-            .insert_source(source, |(), _, _: &mut Client| {})
+            .insert_source(source, |(), (), _: &mut Client| {})
             .map_err(|error| WindowError::Protocol(error.error.to_string()))?;
     }
     // A glyph's fallback face that arrives after a frame drew without it pings this loop. The ping
@@ -72,7 +72,7 @@ pub(crate) fn run(
         flamewm_render_core::glyphs::add_fallback_wake(move || fallback_ping.ping());
     event_loop
         .handle()
-        .insert_source(fallback_source, |(), _, client: &mut Client| {
+        .insert_source(fallback_source, |(), (), client: &mut Client| {
             client.mark_all_dirty();
         })
         .map_err(|error| WindowError::Protocol(error.error.to_string()))?;

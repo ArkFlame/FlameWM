@@ -600,14 +600,13 @@ impl State {
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
         );
-        match armed {
-            Ok(token) => self.resize_paint_timer.set(Some((token, deadline))),
-            Err(_) => {
-                // Without a timer, fall back to the unpaced paint rather than lose the last frame.
-                self.redraw_dirty.set(true);
-                self.request_winit_frame();
-                self.ping_drm();
-            }
+        if let Ok(token) = armed {
+            self.resize_paint_timer.set(Some((token, deadline)));
+        } else {
+            // Without a timer, fall back to the unpaced paint rather than lose the last frame.
+            self.redraw_dirty.set(true);
+            self.request_winit_frame();
+            self.ping_drm();
         }
     }
 

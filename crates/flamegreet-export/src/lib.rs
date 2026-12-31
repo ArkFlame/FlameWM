@@ -1,4 +1,4 @@
-//! FlameGreet export: copies a user's allowlisted lock settings and lock/wallpaper images into the
+//! `FlameGreet` export: copies a user's allowlisted lock settings and lock/wallpaper images into the
 //! export directory the greeter reads. This runs as root, so every input is treated as hostile.
 //! Spec: FlameDM/security/SETTINGS-EXPORT.md (D03).
 
@@ -28,7 +28,7 @@ const IMAGE_KEYS: [(&str, &str); 2] = [
     ("lockBackgroundCustom", LOCK_IMAGE),
     ("wallpaper", WALLPAPER_IMAGE),
 ];
-/// Where FlameWM writes the request, relative to the user's home directory.
+/// Where `FlameWM` writes the request, relative to the user's home directory.
 const REQUEST_REL: [&str; 5] = [
     ".local",
     "state",
@@ -395,7 +395,7 @@ mod tests {
         assert!(f.export.join("lock-background.png").is_file());
         assert!(!f.export.join("wallpaper.png").exists());
         assert!(report.dropped_keys.iter().any(|k| k == "weatherLocation"));
-        assert!(report.refused_images.is_empty());
+        assert_eq!(report.refused_images.len(), 0);
     }
 
     #[test]

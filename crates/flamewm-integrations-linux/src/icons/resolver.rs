@@ -26,10 +26,10 @@ fn application_icon_names(name: &str) -> Vec<String> {
     if let Some(alias) = application_icon_alias(name) {
         names.push(alias.to_owned());
     }
-    if let Some(id) = lowered.strip_prefix("steam_app_") {
-        if !id.is_empty() {
-            names.push(format!("steam_icon_{id}"));
-        }
+    if let Some(id) = lowered.strip_prefix("steam_app_")
+        && !id.is_empty()
+    {
+        names.push(format!("steam_icon_{id}"));
     }
     names
 }

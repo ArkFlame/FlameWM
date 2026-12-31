@@ -76,6 +76,7 @@ impl DiskThumbCache {
     }
 
     /// Looks up a valid shared thumbnail. Filesystem work belongs on a worker thread.
+    #[must_use]
     pub fn load(&self, key: &ThumbKey) -> Option<Option<Vec<u8>>> {
         let uri = file_uri(&key.path)?;
         let name = format!("{}.png", md5_hex(uri.as_bytes()));
@@ -192,13 +193,13 @@ fn png_text_metadata(bytes: &[u8]) -> Option<HashMap<String, String>> {
         let kind = bytes.get(at + 4..at + 8)?;
         let end = at.checked_add(12)?.checked_add(length)?;
         let payload = bytes.get(at + 8..at + 8 + length)?;
-        if kind == b"tEXt" {
-            if let Some(split) = payload.iter().position(|byte| *byte == 0) {
-                result.insert(
-                    String::from_utf8(payload[..split].to_vec()).ok()?,
-                    String::from_utf8(payload[split + 1..].to_vec()).ok()?,
-                );
-            }
+        if kind == b"tEXt"
+            && let Some(split) = payload.iter().position(|byte| *byte == 0)
+        {
+            result.insert(
+                String::from_utf8(payload[..split].to_vec()).ok()?,
+                String::from_utf8(payload[split + 1..].to_vec()).ok()?,
+            );
         }
         if kind == b"IEND" {
             break;
@@ -309,11 +310,11 @@ fn md5_hex(input: &[u8]) -> String {
         data.push(0);
     }
     data.extend_from_slice(&bits.to_le_bytes());
-    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for block in data.chunks_exact(64) {
+    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in data.as_chunks::<64>().0 {
         let mut words = [0u32; 16];
-        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+        for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
@@ -703,6 +704,7 @@ pub fn fit_canvas_at(source: &RgbaImage, edge: u32) -> Vec<u8> {
 }
 
 /// Centres `image` in a transparent `THUMB_SIZE` square; `image` must already fit.
+#[allow(dead_code)] // wrapper used by tests
 fn centre_on_canvas(image: &RgbaImage) -> Vec<u8> {
     centre_on_canvas_at(image, THUMB_SIZE)
 }
@@ -738,10 +740,9 @@ pub fn thumbnail_from_bytes(bytes: &[u8], format: ThumbFormat) -> Option<Vec<u8>
     thumbnail_from_bytes_at(bytes, THUMB_SIZE, format)
 }
 
+#[must_use]
 pub fn thumbnail_from_bytes_at(bytes: &[u8], edge: u32, format: ThumbFormat) -> Option<Vec<u8>> {
-    let Some((width, height)) = probe_dimensions(bytes, format) else {
-        return None;
-    };
+    let (width, height) = probe_dimensions(bytes, format)?;
     match decode_canvas(bytes, format, width, height, edge, &mut || true) {
         ThumbRender::Ready(canvas) => Some(canvas),
         _ => None,
@@ -749,6 +750,7 @@ pub fn thumbnail_from_bytes_at(bytes: &[u8], edge: u32, format: ThumbFormat) -> 
 }
 
 /// Decodes bytes that are already fully read; `wanted` is checked before the decode so a source that
+#[allow(dead_code)] // wrapper used by tests
 /// scrolled away is not decoded.
 fn thumbnail_from_bytes_while(
     bytes: &[u8],
@@ -882,7 +884,7 @@ fn read_rest(file: &mut impl Read, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
-
+#[allow(dead_code)] // wrapper used by tests
 /// Decodes one opened source into a thumbnail canvas, centred on a `THUMB_SIZE` square.
 fn thumbnail_from_file(
     file: Take<fs::File>,

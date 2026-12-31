@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::damage_plan::paint_plan::strips_for_paint;
+use crate::app::damage_plan::paint_plan::strips_for_paint_cost;
 use flamewm_render_core::Color;
 
 const VIEW: (u32, u32) = (200, 100);

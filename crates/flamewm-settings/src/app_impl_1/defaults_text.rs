@@ -1,4 +1,3 @@
-use super::*;
 use crate::default_apps_page::{EffectiveHandler, MimeSelector};
 
 /// Opens the XDG application facade for one Default Applications action.

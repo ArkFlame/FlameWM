@@ -174,6 +174,7 @@ impl ShellRuntime {
         self.task_states_on(output).get(slot)?.window
     }
 
+    #[must_use]
     pub fn task_tooltip_for_slot_on_output(
         &self,
         slot: usize,

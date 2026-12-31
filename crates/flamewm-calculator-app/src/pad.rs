@@ -11,7 +11,7 @@ pub struct Pad {
     /// and never shows while the expression is still being typed.
     error: Option<CalcError>,
     /// Set by a successful `=` and cleared by any edit. While it is set, a digit, dot or name
-    /// starts a new expression, as in KCalc; an operator carries on from the result.
+    /// starts a new expression, as in `KCalc`; an operator carries on from the result.
     showing_result: bool,
 }
 
@@ -48,14 +48,12 @@ impl Pad {
         if std::mem::take(&mut self.showing_result) && starts_new_expression(first) {
             self.expression.clear();
         }
-        let mut length = self.expression.chars().count();
-        for character in typed.chars() {
+        for (length, character) in (self.expression.chars().count()..).zip(typed.chars()) {
             if length >= MAX_INPUT_CHARS {
                 break;
             }
             self.expression.push(character);
             self.error = None;
-            length += 1;
         }
     }
 

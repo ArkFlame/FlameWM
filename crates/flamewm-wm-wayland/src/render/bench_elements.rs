@@ -198,7 +198,7 @@ fn build_edge_occluders(w: &[Window], screen: Screen, out: &mut Vec<Element>, _:
             || (filled
                 && edges[..len]
                     .iter()
-                    .any(|e| (x >= e[0]) & (y >= e[1]) & (right <= e[2]) & (bottom <= e[3])))
+                    .any(|e| (x >= e[0]) && (y >= e[1]) && (right <= e[2]) && (bottom <= e[3])))
         {
             continue;
         }

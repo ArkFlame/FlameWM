@@ -236,6 +236,6 @@ mod tests {
         let mut keys = vec![Key::Enter];
         push_key(&mut keys, Key::Char('x'));
         wipe_keys(&mut keys);
-        assert!(keys.is_empty());
+        assert_eq!(keys.len(), 0);
     }
 }

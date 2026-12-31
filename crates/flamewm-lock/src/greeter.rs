@@ -1,4 +1,4 @@
-//! Greeter model for FlameGreet, the lock UI in `LockMode::Greeter`.
+//! Greeter model for `FlameGreet`, the lock UI in `LockMode::Greeter`.
 //!
 //! Pure data: the user list (passwd plus the root-owned snapshot directory), the session list
 //! (from `flamewm-dm-sessions`), and the selection state. No PAM, no greetd I/O, no `$HOME`.
@@ -69,6 +69,7 @@ pub struct GreeterModel {
 
 impl GreeterModel {
     /// Selects the last user and session when they still exist, else the first of each.
+    #[must_use]
     pub fn new(users: Vec<UserEntry>, sessions: Vec<Session>, last: &LastChoice) -> Self {
         let selected_user = users
             .iter()
@@ -86,10 +87,12 @@ impl GreeterModel {
         }
     }
 
+    #[must_use]
     pub fn user(&self) -> Option<&UserEntry> {
         self.users.get(self.selected_user)
     }
 
+    #[must_use]
     pub fn session(&self) -> Option<&Session> {
         self.sessions.get(self.selected_session)
     }
@@ -118,6 +121,7 @@ impl GreeterModel {
 }
 
 /// Wraps `index + delta` into `0..len`; an empty list stays at 0.
+#[must_use]
 pub fn cycle(index: usize, len: usize, delta: isize) -> usize {
     if len == 0 {
         return 0;
@@ -127,6 +131,7 @@ pub fn cycle(index: usize, len: usize, delta: isize) -> usize {
 }
 
 /// Login names: lowercase POSIX-style, so a name is always a safe path component.
+#[must_use]
 pub fn valid_login(name: &str) -> bool {
     let mut chars = name.chars();
     let first_ok = matches!(chars.next(), Some('a'..='z' | '_'));
@@ -135,6 +140,7 @@ pub fn valid_login(name: &str) -> bool {
 
 /// Parses passwd text into greeter users. Keeps UID >= `min_uid`, drops hidden names, invalid
 /// names, and accounts whose shell cannot log in. Sorted by login name.
+#[must_use]
 pub fn parse_passwd(text: &str, min_uid: u32, hide: &[String]) -> Vec<UserEntry> {
     let mut users: Vec<UserEntry> = text
         .lines()
@@ -191,6 +197,7 @@ pub fn load_users(
 }
 
 /// Parses `last.toml`: only the two `key = "value"` lines the greeter writes are read.
+#[must_use]
 pub fn parse_last(text: &str) -> LastChoice {
     let mut last = LastChoice::default();
     for line in text.lines() {
@@ -211,6 +218,7 @@ pub fn parse_last(text: &str) -> LastChoice {
 }
 
 /// Reads `last.toml`; a missing or oversized file means no previous choice.
+#[must_use]
 pub fn load_last(path: &Path) -> LastChoice {
     read_capped(path)
         .map(|text| parse_last(&text))
@@ -236,6 +244,7 @@ fn trusted_meta(meta: &Metadata) -> bool {
 }
 
 /// A regular, trusted file. A symlink is never followed, so it is never trusted.
+#[must_use]
 pub fn trusted_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && trusted_meta(&meta))
 }
@@ -269,6 +278,7 @@ impl Default for GreeterConfig {
 }
 
 /// Parses `min_uid = N` and `hide = ["a", "b"]`. A bad value keeps the default.
+#[must_use]
 pub fn parse_config(text: &str) -> GreeterConfig {
     let mut config = GreeterConfig::default();
     for line in text.lines() {
@@ -297,6 +307,7 @@ pub fn parse_config(text: &str) -> GreeterConfig {
     config
 }
 
+#[must_use]
 pub fn load_config() -> GreeterConfig {
     read_trusted(Path::new(CONFIG_PATH))
         .map(|text| parse_config(&text))
@@ -304,7 +315,7 @@ pub fn load_config() -> GreeterConfig {
 }
 
 /// Look settings the greeter shows, from the export directory only. `None` means the neutral
-/// default (or the FlameDM config default); the greeter never reads a home directory.
+/// default (or the `FlameDM` config default); the greeter never reads a home directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GreeterSettings {
     pub background_mode: Option<String>,
@@ -356,6 +367,7 @@ fn is_font_family(value: &str) -> bool {
 
 /// Parses the root-written allowlist. Only the keys in SETTINGS-EXPORT.md are read, and each
 /// value must pass its check; anything else is dropped (default deny).
+#[must_use]
 pub fn parse_export(text: &str) -> GreeterSettings {
     let mut settings = GreeterSettings::default();
     for line in text.lines() {
@@ -391,6 +403,7 @@ pub fn parse_export(text: &str) -> GreeterSettings {
 }
 
 /// Loads the export. A missing or untrusted directory gives the defaults, never an error.
+#[must_use]
 pub fn load_settings() -> GreeterSettings {
     let dir = Path::new(EXPORT_DIR);
     if !trusted_dir(dir) {
@@ -408,9 +421,10 @@ pub fn load_settings() -> GreeterSettings {
     settings
 }
 
-/// The lock look FlameGreet paints. The export's validated values go through the lock's own reader
+/// The lock look `FlameGreet` paints. The export's validated values go through the lock's own reader
 /// (`LockSettings::from_lookup`), so both screens read the same keys with the same defaults. The
 /// greeter has no user name line (the selector shows it), so `show_username` is off.
+#[must_use]
 pub fn lock_settings(export: &GreeterSettings) -> LockSettings {
     let font_offset = export.font_size_offset.to_string();
     let mut settings = LockSettings::from_lookup(|key| match key {
@@ -429,6 +443,7 @@ pub fn lock_settings(export: &GreeterSettings) -> LockSettings {
 }
 
 /// Builds the greeter model from the system files. Missing inputs give empty lists.
+#[must_use]
 pub fn load_model() -> GreeterModel {
     let config = load_config();
     let users = load_users(

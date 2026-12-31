@@ -1232,10 +1232,7 @@ mod tests {
         let mut comment_app = application("Zebra");
         comment_app.comment = "Xylophone for fast organizing zones".to_owned();
         let applications = vec![comment_app];
-        assert_eq!(
-            search_start_applications(&applications, "xyz"),
-            [] as [&flamewm_api::applications::DesktopApplication; 0]
-        );
+        assert_eq!(search_start_applications(&applications, "xyz").len(), 0);
         assert_eq!(search_start_applications(&applications, "zbr").len(), 1);
     }
 
@@ -1644,10 +1641,7 @@ mod tests {
             start_names(&applications, "code  VISUAL"),
             ["Visual Studio Code"]
         );
-        assert_eq!(
-            start_names(&applications, "visual zzz"),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(start_names(&applications, "visual zzz").len(), 0);
         assert_eq!(
             start_names(&applications, "visual"),
             ["Visual Studio", "Visual Studio Code"]
@@ -1663,10 +1657,7 @@ mod tests {
         let applications = vec![kate, writer];
         assert_eq!(start_names(&applications, "kate text"), ["Kate"]);
         assert_eq!(start_names(&applications, "writer documents"), ["Writer"]);
-        assert_eq!(
-            start_names(&applications, "kate documents"),
-            [] as [std::string::String; 0]
-        );
+        assert_eq!(start_names(&applications, "kate documents").len(), 0);
     }
 
     #[test]

@@ -65,12 +65,11 @@ pub fn rename_all_or_none(renames: &[Rename]) -> Result<(), BatchFailure> {
 ///
 /// Returns a user-facing message when the pattern is empty, nothing is selected, a name is not a
 /// valid file name, a target collides with an existing name, or the counter overflows `u64`.
-#[must_use]
-pub fn plan(
+pub fn plan<S: ::std::hash::BuildHasher>(
     sources: &[&str],
     pattern: &str,
     start: u64,
-    existing: &HashSet<&str>,
+    existing: &HashSet<&str, S>,
 ) -> Result<Vec<String>, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {

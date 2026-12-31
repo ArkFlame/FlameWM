@@ -470,25 +470,6 @@ pub(crate) fn picker_grey(step: usize) -> String {
     format!("#{value:02X}{value:02X}{value:02X}")
 }
 
-/// Next value in `values`, wrapping at both ends. An unknown current value
-/// starts from the first entry.
-pub(crate) fn cycle_value(values: &[i64], current: i64, direction: i8) -> i64 {
-    let len = values.len();
-    if len == 0 {
-        return current;
-    }
-    let index = values
-        .iter()
-        .position(|value| *value == current)
-        .unwrap_or(0);
-    let next = if direction < 0 {
-        (index + len - 1) % len
-    } else {
-        (index + 1) % len
-    };
-    values[next]
-}
-
 pub(crate) fn cycle_text<'a>(values: &'a [&'a str], current: &str) -> &'a str {
     if values.is_empty() {
         return "";

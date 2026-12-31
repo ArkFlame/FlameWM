@@ -86,9 +86,9 @@ fn escape_clears_search_and_ends_search_editing() {
     app.key_inner(&key_press("escape", None));
 
     assert!(app.edit.is_none());
-    assert!(app.model.tab().search.is_empty());
+    assert_eq!(app.model.tab().search, "");
     assert!(app.model.tab().search_rows().is_none());
-    assert!(app.search_text.is_empty());
+    assert_eq!(app.search_text, "");
 }
 
 fn key_press(key: &str, text: Option<&str>) -> UiKeyEvent {

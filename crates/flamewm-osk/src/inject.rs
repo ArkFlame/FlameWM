@@ -2,7 +2,7 @@
 //!
 //! The compositor applies each key through its own seat keyboard. Focus, modifiers and shortcuts
 //! therefore behave as they do for a physical keyboard, and the focused window receives the key,
-//! whether it is a Wayland client or an XWayland one. Keys are evdev codes (`KEY_A` = 30). The
+//! whether it is a Wayland client or an `XWayland` one. Keys are evdev codes (`KEY_A` = 30). The
 //! compositor keeps its own keymap and modifier state, so this module sends only key transitions.
 
 use std::fs::File;

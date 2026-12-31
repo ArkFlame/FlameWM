@@ -1,5 +1,5 @@
 //! Decoding and re-encoding never happen in this process. The image bytes go to a child started
-//! through `systemd-run` with DynamicUser, no network, a memory cap, and a runtime cap. Its PNG
+//! through `systemd-run` with `DynamicUser`, no network, a memory cap, and a runtime cap. Its PNG
 //! output comes back over a pipe and is checked by `pixels::check_output` before anything is written.
 
 use std::io::{self, Read, Write};
@@ -14,7 +14,7 @@ pub trait Reencoder {
     fn to_png(&self, source: &[u8], max_w: u32, max_h: u32) -> Result<Vec<u8>, ExportError>;
 }
 
-/// Runs `decoder` (argv: max_w, max_h; stdin: source; stdout: PNG) inside a transient unit.
+/// Runs `decoder` (argv: `max_w`, `max_h`; stdin: source; stdout: PNG) inside a transient unit.
 pub struct SandboxedReencoder {
     pub decoder: PathBuf,
 }

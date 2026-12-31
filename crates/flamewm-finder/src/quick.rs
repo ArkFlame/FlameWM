@@ -967,11 +967,11 @@ mod tests {
         assert_eq!(rank_apps(&apps, "editor text", &frecency, 0), vec![0]);
         assert_eq!(rank_apps(&apps, "text editor", &frecency, 0), vec![0]);
         assert_eq!(rank_apps(&apps, "browser", &frecency, 0), vec![2, 1]);
-        assert!(rank_apps(&apps, "editor browser", &frecency, 0).is_empty());
+        assert_eq!(rank_apps(&apps, "editor browser", &frecency, 0).len(), 0);
         // Field matches are substrings only: "xq" is spread over the comment, not contiguous in it.
         let mut noisy = app("noise.desktop", "Notes");
         noisy.comment = "xylophone quartz".into();
-        assert!(rank_apps(&[noisy], "xq", &frecency, 0).is_empty());
+        assert_eq!(rank_apps(&[noisy], "xq", &frecency, 0).len(), 0);
     }
 
     #[test]

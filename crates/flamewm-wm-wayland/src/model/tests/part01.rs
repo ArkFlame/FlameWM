@@ -166,7 +166,7 @@ fn switcher_scope_is_empty_on_a_workspace_without_windows() {
     let mut model = model_with(&[1]);
     model.add(9, Rect::new(0, 0, 200, 200), 1);
     assert!(model.switch_workspace(2));
-    assert!(model.switcher_order_in_scope(false).is_empty());
+    assert_eq!(model.switcher_order_in_scope(false).len(), 0);
     assert_eq!(model.switcher_order_in_scope(true), vec![9, 1]);
     assert!(model.switch_workspace(1));
     assert_eq!(model.switcher_order_in_scope(false), vec![9]);

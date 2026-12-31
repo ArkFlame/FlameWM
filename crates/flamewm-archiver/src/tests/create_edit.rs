@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{Scratch, make_tree};
 use crate::create::spool_read_source;
@@ -421,7 +421,7 @@ fn add_folder_containing_the_archive_skips_it_and_its_partial() {
 
     add(
         &archive,
-        &[folder.clone()],
+        std::slice::from_ref(&folder),
         false,
         &CancelToken::new(),
         &mut |_| {},
@@ -488,7 +488,7 @@ fn add_refuses_a_clash_unless_replace_is_set() {
     assert_eq!(
         names
             .iter()
-            .filter(|p| **p == PathBuf::from("notes.txt"))
+            .filter(|p| p.as_path() == Path::new("notes.txt"))
             .count(),
         1
     );

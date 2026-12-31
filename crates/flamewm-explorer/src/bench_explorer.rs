@@ -498,16 +498,16 @@ fn bench_selection() {
         for (name, run) in [
             (
                 "repeat_update",
-                Box::new(|| select()) as Box<dyn Fn() -> BTreeSet<PathBuf> + '_>,
+                Box::new(&select) as Box<dyn Fn() -> BTreeSet<PathBuf> + '_>,
             ),
-            ("fresh_tab", Box::new(|| select())),
-            ("replayed_update", Box::new(|| select())),
-            ("begin_update_release", Box::new(|| select())),
-            ("selection_collect", Box::new(|| select())),
-            ("ordered_output", Box::new(|| select())),
-            ("path_snapshot", Box::new(|| select())),
-            ("band_sequence", Box::new(|| select())),
-            ("band_replay", Box::new(|| select())),
+            ("fresh_tab", Box::new(&select)),
+            ("replayed_update", Box::new(&select)),
+            ("begin_update_release", Box::new(&select)),
+            ("selection_collect", Box::new(&select)),
+            ("ordered_output", Box::new(&select)),
+            ("path_snapshot", Box::new(&select)),
+            ("band_sequence", Box::new(&select)),
+            ("band_replay", Box::new(select)),
         ] {
             assert_eq!(run(), expected, "rubber_band_update/{name}");
             harness::bench("rubber_band_update", name, n, || {
@@ -598,7 +598,7 @@ fn bench_scroll_projection() {
             ),
             (
                 "copy_refs",
-                Box::new(|| entries.iter().skip(n / 2).take(40).map(|e| e).collect()),
+                Box::new(|| entries.iter().skip(n / 2).take(40).collect()),
             ),
             (
                 "find_indices",
@@ -792,13 +792,7 @@ fn bench_type_detection() {
             ),
             (
                 "enumerate",
-                Box::new(|| {
-                    entries
-                        .iter()
-                        .enumerate()
-                        .map(|(_, e)| view::file_icon(e))
-                        .collect()
-                }),
+                Box::new(|| entries.iter().map(|e| view::file_icon(e)).collect()),
             ),
             (
                 "copied",
@@ -815,12 +809,7 @@ fn bench_type_detection() {
             ),
             (
                 "filter_map",
-                Box::new(|| {
-                    entries
-                        .iter()
-                        .filter_map(|e| Some(view::file_icon(e)))
-                        .collect()
-                }),
+                Box::new(|| entries.iter().map(view::file_icon).collect()),
             ),
         ] {
             assert_eq!(run(), icons, "row_icon_family/{name}");
@@ -891,8 +880,7 @@ fn bench_type_detection() {
                 Box::new(|| {
                     entries
                         .iter()
-                        .enumerate()
-                        .map(|(_, e)| crate::thumbs::thumb_format(&e.path))
+                        .map(|e| crate::thumbs::thumb_format(&e.path))
                         .collect()
                 }),
             ),
@@ -1523,7 +1511,7 @@ fn bench_sort_areas() {
 
 type RankKey = (u8, usize, String);
 
-fn rank_names<'a>(mut rows: Vec<(RankKey, &'a str)>) -> Vec<&'a str> {
+fn rank_names(mut rows: Vec<(RankKey, &str)>) -> Vec<&str> {
     rows.sort_unstable();
     rows.into_iter().map(|row| row.1).collect()
 }
@@ -2256,7 +2244,7 @@ fn bench_refresh_unchanged() {
         let mut tab = new_tab();
         tab.set_entries(sorted.clone());
         tab.sort_entries(by_name());
-        assert!(tab.entries == *sorted);
+        assert_eq!(tab.entries, *sorted);
         // Each variant receives its own copy of the new listing, as `apply_refresh` does.
         let changed = move |differs: &dyn Fn(Vec<Entry>) -> bool| differs(sorted.clone());
         race(

@@ -211,14 +211,14 @@ mod calendar_tests {
         project_calendar(&mut document, &state, today).expect("projection succeeds");
         assert_eq!(document.visible.get("calendar-week-gutter"), Some(&false));
         assert_eq!(document.visible.get("calendar-wk-1"), Some(&false));
-        assert!(document.backgrounds.get("calendar-weeks").is_none());
+        assert!(!document.backgrounds.contains_key("calendar-weeks"));
 
         state.apply("calendar.weeks.toggle", today);
         project_calendar(&mut document, &state, today).expect("projection succeeds");
         let shown = document;
         assert_eq!(shown.visible.get("calendar-week-gutter"), Some(&true));
         assert_eq!(shown.visible.get("calendar-wk-6"), Some(&true));
-        assert!(shown.backgrounds.get("calendar-weeks").is_some());
+        assert!(shown.backgrounds.contains_key("calendar-weeks"));
         // September 2026 grid: row 1 opens Mon Aug 31 (ISO week 36), row 2 opens Mon Sep 7 (37).
         assert_eq!(
             shown.texts.get("calendar-wk-1").map(String::as_str),

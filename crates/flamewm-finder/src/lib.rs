@@ -558,7 +558,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 None
             }
         };
-        let mut fresh = match session.as_mut() {
+        let fresh = match session.as_mut() {
             Some(session) => index::walk_watched(
                 &roots,
                 index::MAX_ENTRIES,

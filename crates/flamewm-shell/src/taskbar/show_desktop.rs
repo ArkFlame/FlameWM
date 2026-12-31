@@ -127,6 +127,6 @@ mod tests {
                 ControlRequest::RestoreWindow(WindowRef::new(3, 1)),
             ]
         );
-        assert_eq!(saved, [] as [flamewm_api::WindowRef; 0]);
+        assert_eq!(saved.len(), 0);
     }
 }

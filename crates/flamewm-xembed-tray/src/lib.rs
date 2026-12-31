@@ -2,7 +2,7 @@
 //!
 //! The design follows KDE's `xembed-sni-proxy`: the proxy owns `_NET_SYSTEM_TRAY_S0`, receives
 //! `SYSTEM_TRAY_REQUEST_DOCK` client messages, captures each docked window offscreen, and republishes
-//! it as a StatusNotifierItem. Clicks from the tray come back as synthetic X button events.
+//! it as a `StatusNotifierItem`. Clicks from the tray come back as synthetic X button events.
 //!
 //! The pure parts (dock-request decoding, the pixel conversion into the `IconPixmap` wire layout, the
 //! mapping from a tray click to an X button, and the wire bytes of the forwarded click) live here.
@@ -26,7 +26,7 @@ pub const BUTTON_PRESS_EVENT: u8 = 4;
 /// X core event code of `ButtonRelease`.
 pub const BUTTON_RELEASE_EVENT: u8 = 5;
 
-/// Largest icon edge the proxy publishes. Matches the StatusNotifierItem host's pixmap bound of
+/// Largest icon edge the proxy publishes. Matches the `StatusNotifierItem` host's pixmap bound of
 /// 256 x 256 x 4 bytes in `flamewm-tray`. [`sni_pixels_from_zpixmap`] rejects a larger capture,
 /// so the caller decides whether to scale it or skip that frame.
 pub const MAX_ICON_EDGE: u32 = 256;
@@ -48,7 +48,7 @@ pub fn dock_request_window(data: [u32; 5]) -> Option<u32> {
     (data[1] == SYSTEM_TRAY_REQUEST_DOCK && data[2] != 0).then_some(data[2])
 }
 
-/// Converts one captured icon into the StatusNotifierItem `IconPixmap` layout: `ARGB32`, network
+/// Converts one captured icon into the `StatusNotifierItem` `IconPixmap` layout: `ARGB32`, network
 /// byte order, row-major, `width * height * 4` bytes.
 ///
 /// `bgra` is the X `ZPixmap` read-back at 32 bits per pixel on a little-endian server, so each
@@ -67,7 +67,7 @@ pub fn sni_pixels_from_zpixmap(bgra: &[u8], width: u32, height: u32, depth: u8) 
     }
     let has_alpha = depth == 32;
     let mut out = Vec::with_capacity(pixels * 4);
-    for pixel in bgra.chunks_exact(4) {
+    for pixel in bgra.as_chunks::<4>().0 {
         let (blue, green, red, x) = (pixel[0], pixel[1], pixel[2], pixel[3]);
         if has_alpha {
             out.push(x);
@@ -97,11 +97,11 @@ fn unpremultiply(channel: u8, alpha: u8) -> u8 {
 /// A click the tray host forwards to a docked icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayClick {
-    /// StatusNotifierItem `Activate`: the primary (left) button.
+    /// `StatusNotifierItem` `Activate`: the primary (left) button.
     Activate,
-    /// StatusNotifierItem `SecondaryActivate`: the middle button.
+    /// `StatusNotifierItem` `SecondaryActivate`: the middle button.
     SecondaryActivate,
-    /// StatusNotifierItem `ContextMenu`: the secondary (right) button, which the icon's own
+    /// `StatusNotifierItem` `ContextMenu`: the secondary (right) button, which the icon's own
     /// application answers with its menu.
     ContextMenu,
 }

@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(percent_items[0], MessageItem::UInt32(42));
         let terminate =
             job_call("/JobViewServer/1", JOB_VIEW_V2_INTERFACE, "terminate", None).expect("call");
-        assert_eq!(terminate.get_items(), [] as [MessageItem; 0]);
+        assert_eq!(terminate.get_items().len(), 0);
         assert_eq!(
             terminate.interface().map(|v| v.to_string()).as_deref(),
             Some(JOB_VIEW_V2_INTERFACE)

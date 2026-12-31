@@ -382,93 +382,6 @@ fn focus_after_close(
     })
 }
 
-#[cfg(test)]
-mod focus_handoff_tests {
-    use super::*;
-
-    const ROOT_FOCUS: (Window, std::os::raw::c_int) = (0x10, REVERT_TO_POINTER_ROOT);
-
-    fn frame(
-        surface: u64,
-        window: Window,
-        previous: (Window, std::os::raw::c_int),
-    ) -> FocusHandoff {
-        FocusHandoff {
-            surface: SurfaceId(surface),
-            window,
-            previous,
-        }
-    }
-
-    #[test]
-    fn closing_the_outer_card_first_leaves_the_inner_card_restoring_the_root_focus() {
-        // A took focus from the root window, then B took it from A.
-        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
-        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
-        assert_eq!(removed.window, 0xA);
-        // B's restore target is the root focus, never the closed A.
-        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
-        // Focus was on B, so it stays put.
-        assert_eq!(focus_after_close(removed, 0xB, &frames), None);
-    }
-
-    #[test]
-    fn closing_the_inner_card_first_hands_focus_to_the_outer_card_then_to_the_root() {
-        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
-        let removed = remove_frame(&mut frames, SurfaceId(2)).expect("B holds a frame");
-        assert_eq!(
-            focus_after_close(removed, 0xB, &frames),
-            Some((0xA, REVERT_TO_POINTER_ROOT))
-        );
-        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
-        assert_eq!(focus_after_close(removed, 0xA, &frames), Some(ROOT_FOCUS));
-        assert!(frames.is_empty());
-    }
-
-    #[test]
-    fn focus_clicked_back_onto_a_card_moves_to_the_open_card_above_when_that_card_closes() {
-        // A was clicked back to focus while B stayed open above it; A closes first.
-        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
-        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
-        assert_eq!(
-            focus_after_close(removed, 0xA, &frames),
-            Some((0xB, REVERT_TO_POINTER_ROOT))
-        );
-        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
-    }
-
-    #[test]
-    fn a_frame_removed_from_the_middle_is_replaced_as_restore_target_by_its_own_previous() {
-        // A took focus from the root, B from A, C from B. Close B, then A.
-        let mut frames = vec![
-            frame(1, 0xA, ROOT_FOCUS),
-            frame(2, 0xB, (0xA, 1)),
-            frame(3, 0xC, (0xB, 1)),
-        ];
-        assert!(remove_frame(&mut frames, SurfaceId(2)).is_some());
-        assert_eq!(
-            frames,
-            vec![frame(1, 0xA, ROOT_FOCUS), frame(3, 0xC, (0xA, 1))]
-        );
-        assert!(remove_frame(&mut frames, SurfaceId(1)).is_some());
-        assert_eq!(frames, vec![frame(3, 0xC, ROOT_FOCUS)]);
-    }
-
-    #[test]
-    fn a_closing_card_that_is_not_focused_leaves_the_focus_alone() {
-        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
-        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
-        assert_eq!(focus_after_close(removed, 0xC, &frames), None);
-    }
-
-    #[test]
-    fn removing_an_unknown_surface_changes_nothing() {
-        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
-        assert!(remove_frame(&mut frames, SurfaceId(9)).is_none());
-        assert_eq!(frames, vec![frame(1, 0xA, ROOT_FOCUS)]);
-    }
-}
-
 /// Outside presses during a slide-out are ignored: the popup is already closing and must not
 /// dismiss again while its grab is still held.
 pub(super) fn slide_out_swallows_press(active: Option<SlideKind>) -> bool {
@@ -614,5 +527,92 @@ impl SurfaceController {
     /// Root presses observed since the last call, in arrival order.
     pub fn take_raw_press_observations(&mut self) -> Vec<RawPressObservation> {
         std::mem::take(&mut self.raw_press_observations)
+    }
+}
+
+#[cfg(test)]
+mod focus_handoff_tests {
+    use super::*;
+
+    const ROOT_FOCUS: (Window, std::os::raw::c_int) = (0x10, REVERT_TO_POINTER_ROOT);
+
+    fn frame(
+        surface: u64,
+        window: Window,
+        previous: (Window, std::os::raw::c_int),
+    ) -> FocusHandoff {
+        FocusHandoff {
+            surface: SurfaceId(surface),
+            window,
+            previous,
+        }
+    }
+
+    #[test]
+    fn closing_the_outer_card_first_leaves_the_inner_card_restoring_the_root_focus() {
+        // A took focus from the root window, then B took it from A.
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(removed.window, 0xA);
+        // B's restore target is the root focus, never the closed A.
+        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
+        // Focus was on B, so it stays put.
+        assert_eq!(focus_after_close(removed, 0xB, &frames), None);
+    }
+
+    #[test]
+    fn closing_the_inner_card_first_hands_focus_to_the_outer_card_then_to_the_root() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(2)).expect("B holds a frame");
+        assert_eq!(
+            focus_after_close(removed, 0xB, &frames),
+            Some((0xA, REVERT_TO_POINTER_ROOT))
+        );
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(focus_after_close(removed, 0xA, &frames), Some(ROOT_FOCUS));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn focus_clicked_back_onto_a_card_moves_to_the_open_card_above_when_that_card_closes() {
+        // A was clicked back to focus while B stayed open above it; A closes first.
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(
+            focus_after_close(removed, 0xA, &frames),
+            Some((0xB, REVERT_TO_POINTER_ROOT))
+        );
+        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
+    }
+
+    #[test]
+    fn a_frame_removed_from_the_middle_is_replaced_as_restore_target_by_its_own_previous() {
+        // A took focus from the root, B from A, C from B. Close B, then A.
+        let mut frames = vec![
+            frame(1, 0xA, ROOT_FOCUS),
+            frame(2, 0xB, (0xA, 1)),
+            frame(3, 0xC, (0xB, 1)),
+        ];
+        assert!(remove_frame(&mut frames, SurfaceId(2)).is_some());
+        assert_eq!(
+            frames,
+            vec![frame(1, 0xA, ROOT_FOCUS), frame(3, 0xC, (0xA, 1))]
+        );
+        assert!(remove_frame(&mut frames, SurfaceId(1)).is_some());
+        assert_eq!(frames, vec![frame(3, 0xC, ROOT_FOCUS)]);
+    }
+
+    #[test]
+    fn a_closing_card_that_is_not_focused_leaves_the_focus_alone() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(focus_after_close(removed, 0xC, &frames), None);
+    }
+
+    #[test]
+    fn removing_an_unknown_surface_changes_nothing() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
+        assert!(remove_frame(&mut frames, SurfaceId(9)).is_none());
+        assert_eq!(frames, vec![frame(1, 0xA, ROOT_FOCUS)]);
     }
 }

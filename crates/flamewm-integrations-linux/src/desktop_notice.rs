@@ -62,7 +62,7 @@ fn send(source: &str, summary: &str, body: &str) {
 }
 
 /// `Notify` with no actions and one `urgency` hint. Arguments follow the freedesktop order:
-/// app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout.
+/// `app_name`, `replaces_id`, `app_icon`, summary, body, actions, hints, `expire_timeout`.
 fn notify_call(summary: &str, body: &str) -> Result<Message, String> {
     NotifyRequest {
         app_name: APP_NAME,
@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(args.get::<&str>(), Some("udisks said no"));
         assert!(args.next());
         let actions = args.get::<Vec<String>>().expect("as action array");
-        assert!(actions.is_empty());
+        assert_eq!(actions.len(), 0);
         assert!(args.next());
         let MessageItem::Dict(hints) = args.get::<MessageItem>().expect("a{sv} hints") else {
             panic!("hints must be a dict");

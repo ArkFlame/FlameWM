@@ -1,4 +1,4 @@
-//! Logical <-> device pixel conversions for the XWayland desktop.
+//! Logical <-> device pixel conversions for the `XWayland` desktop.
 //!
 //! The desktop document lays out in device pixels. Monitor geometry from the display service is in
 //! logical units, while pointer actions from the desktop surface are device pixels and menu

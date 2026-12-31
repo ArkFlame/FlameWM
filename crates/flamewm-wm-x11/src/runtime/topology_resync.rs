@@ -1,12 +1,12 @@
 //! Bounded retry for a failed `RandR` topology refresh.
 //!
 //! The refresh clears its "owed" flag before it queries the server. Without a retry, one failed
-//! snapshot leaves the panels on the old layout until the next RandR event. The retry budget is
+//! snapshot leaves the panels on the old layout until the next `RandR` event. The retry budget is
 //! finite so a server that keeps failing cannot keep the loop awake.
 
 use std::time::Duration;
 
-/// Refresh attempts after the first failure before the change waits for the next RandR event.
+/// Refresh attempts after the first failure before the change waits for the next `RandR` event.
 pub(super) const RETRY_LIMIT: u8 = 3;
 
 /// Delay before each retry, so a busy server has time to answer.

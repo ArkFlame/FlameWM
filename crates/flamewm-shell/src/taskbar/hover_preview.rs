@@ -92,7 +92,7 @@ mod tests {
     }
 }
 
-/// hover_text10: tooltip and card text for a hovered task button, production
+/// `hover_text10`: tooltip and card text for a hovered task button, production
 /// [`task_tooltip`] followed by [`card_text`].
 #[cfg(test)]
 mod bench_hover {
@@ -143,15 +143,14 @@ mod bench_hover {
     }
 
     fn cut_nth(text: &str, max: usize) -> String {
-        match text.char_indices().nth(max) {
-            None => text.to_owned(),
-            Some(_) => {
-                let end = text
-                    .char_indices()
-                    .nth(max - 1)
-                    .map_or(text.len(), |(at, _)| at);
-                ellipsized(&text[..end])
-            }
+        if text.char_indices().nth(max).is_none() {
+            text.to_owned()
+        } else {
+            let end = text
+                .char_indices()
+                .nth(max - 1)
+                .map_or(text.len(), |(at, _)| at);
+            ellipsized(&text[..end])
         }
     }
 

@@ -40,7 +40,7 @@ fn title_colours(pixels: &[u8], w: usize, h: usize) -> usize {
 /// Premultiplied ARGB composited over [`BACKGROUND`] as RGB.
 fn over_background(pixels: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         let inv = 255 - u32::from(px[3]);
         for (index, channel) in [px[2], px[1], px[0]].into_iter().enumerate() {
             let bg = u32::from(BACKGROUND[index]);

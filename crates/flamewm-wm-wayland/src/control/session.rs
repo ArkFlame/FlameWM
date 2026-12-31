@@ -77,7 +77,7 @@ fn is_private_session_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|meta| {
         meta.file_type().is_dir()
             && meta.uid() == rustix::process::geteuid().as_raw()
-            && meta.permissions().mode() & 0o077 == 0
+            && meta.permissions().mode().trailing_zeros() >= 6
     })
 }
 

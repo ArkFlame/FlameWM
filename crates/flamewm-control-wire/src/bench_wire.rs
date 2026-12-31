@@ -166,10 +166,13 @@ fn launch_variants<'a>(
             "current",
             Box::new(move || decode_call(black_box(launch)).ok()),
         ),
-        ("slice_to_vec", launch_with(launch, |s| s.to_vec())),
+        (
+            "slice_to_vec",
+            launch_with(launch, <[std::string::String]>::to_vec),
+        ),
         (
             "iter_cloned",
-            launch_with(launch, |s| s.iter().cloned().collect()),
+            launch_with(launch, <[std::string::String]>::to_vec),
         ),
         (
             "push_loop",
@@ -248,7 +251,7 @@ fn bench_control_decode() {
             launch_variants(&launch, &uris),
         );
         bench("control_decode_launch", "array_copy_only", scale, || {
-            black_box(black_box(&uris).to_vec());
+            black_box(black_box(&uris).clone());
         });
     }
 }
@@ -305,7 +308,7 @@ fn bench_control_encode_applications() {
             Arc::new(applications.iter().map(application_wire_value).collect());
         let cached = &encoded;
         let variants: Variants<'_, Vec<WireValue>> = vec![
-            ("current", each_app(apps, |a| application_wire_value(a))),
+            ("current", each_app(apps, application_wire_value)),
             (
                 "cached_deep_clone",
                 Box::new(move || black_box(cached.as_ref()).clone()),

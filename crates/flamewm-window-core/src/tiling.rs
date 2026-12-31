@@ -752,8 +752,8 @@ mod tests {
             assert_no_overlap(&tiles);
             assert_fills_area(&tiles, area);
         }
-        assert!(workspace_tiles(area, 0).is_empty());
-        assert!(workspace_tiles(Rect::new(0, 0, 0, 10), 3).is_empty());
+        assert_eq!(workspace_tiles(area, 0).len(), 0);
+        assert_eq!(workspace_tiles(Rect::new(0, 0, 0, 10), 3).len(), 0);
     }
 
     #[test]

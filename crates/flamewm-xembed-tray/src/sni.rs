@@ -1,4 +1,4 @@
-//! Pure parts of the StatusNotifierItem export for one docked icon: the object path, the bus name
+//! Pure parts of the `StatusNotifierItem` export for one docked icon: the object path, the bus name
 //! that identifies the item, and the mapping from a host's click method to a tray click. No D-Bus
 //! connection lives here; the export loop that serves the item calls these functions.
 
@@ -18,7 +18,7 @@ pub fn item_bus_name(pid: u32, window: u32) -> String {
     format!("{ITEM_BUS_PREFIX}{pid}-{window}")
 }
 
-/// Maps a StatusNotifierItem click method, as a host calls it on the item, to the tray click that
+/// Maps a `StatusNotifierItem` click method, as a host calls it on the item, to the tray click that
 /// is forwarded to the docked window. Returns `None` for any other method.
 #[must_use]
 pub fn click_for_method(method: &str) -> Option<TrayClick> {

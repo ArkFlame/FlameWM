@@ -1,4 +1,6 @@
 //! Name checks run per row when a menu opens and per entry when an archive is listed or extracted.
+//!
+#![allow(clippy::type_complexity, clippy::semicolon_if_nothing_returned)] // bench scaffolding
 
 use std::hint::black_box;
 use std::path::{Component, Path, PathBuf};

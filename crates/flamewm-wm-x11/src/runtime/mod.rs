@@ -515,16 +515,16 @@ fn run_session(
             // Brightness keys over an external output step that output (DDC or gamma gain) here, before
             // the gamma upload below, so the new level lands this turn. The panel keeps the backlight
             // path in `flush_wm_changes`.
-            if !changes.media_brightness_keys.is_empty() {
-                if let Some(connector) = wm.pointer_output_connector().filter(|connector| {
+            if !changes.media_brightness_keys.is_empty()
+                && let Some(connector) = wm.pointer_output_connector().filter(|connector| {
                     !flamewm_api::output_brightness::is_panel_connector(connector)
-                }) {
-                    for key in changes.media_brightness_keys.iter() {
-                        let up = key == flamewm_platform::system::MediaBrightnessKey::Up;
-                        crate::output_brightness::step(&connector, up);
-                    }
-                    changes.media_brightness_keys = Default::default();
+                })
+            {
+                for key in changes.media_brightness_keys.iter() {
+                    let up = key == flamewm_platform::system::MediaBrightnessKey::Up;
+                    crate::output_brightness::step(&connector, up);
                 }
+                changes.media_brightness_keys = Default::default();
             }
             idle_lock_for_hook
                 .borrow_mut()
@@ -870,20 +870,17 @@ fn run_session(
                         // The change stays owed for a bounded number of retries, each one timed by the
                         // owned wake, so the loop does not spin on a server that keeps failing.
                         let attempts = topology_resync_attempts_for_hook.get();
-                        match topology_resync::after_failure(attempts) {
-                            Some(next) => {
-                                topology_resync_attempts_for_hook.set(next);
-                                topology_resync_owed_for_hook.set(true);
-                                topology_resync_wake_for_hook
-                                    .set(Some(Instant::now() + topology_resync::RETRY_DELAY));
-                            }
-                            None => {
-                                topology_resync_attempts_for_hook.set(0);
-                                eprintln!(
-                                    "flamewm: display topology refresh dropped after {} retries; the next RandR event retries",
-                                    topology_resync::RETRY_LIMIT
-                                );
-                            }
+                        if let Some(next) = topology_resync::after_failure(attempts) {
+                            topology_resync_attempts_for_hook.set(next);
+                            topology_resync_owed_for_hook.set(true);
+                            topology_resync_wake_for_hook
+                                .set(Some(Instant::now() + topology_resync::RETRY_DELAY));
+                        } else {
+                            topology_resync_attempts_for_hook.set(0);
+                            eprintln!(
+                                "flamewm: display topology refresh dropped after {} retries; the next RandR event retries",
+                                topology_resync::RETRY_LIMIT
+                            );
                         }
                     }
                 }

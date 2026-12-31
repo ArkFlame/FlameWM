@@ -117,10 +117,10 @@ pub fn parse_desktop_entry(text: &str, id: &str, kind: SessionKind) -> Option<Se
     if entry_type.as_deref().is_some_and(|t| t != "Application") {
         return None;
     }
-    if let Some(bin) = try_exec.as_deref() {
-        if !program_exists(bin) {
-            return None;
-        }
+    if let Some(bin) = try_exec.as_deref()
+        && !program_exists(bin)
+    {
+        return None;
     }
     let exec = parse_exec(&exec?)?;
     Some(Session {

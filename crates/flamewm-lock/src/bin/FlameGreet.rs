@@ -1,4 +1,4 @@
-//! FlameGreet, the login screen. greetd starts it with no arguments and `GREETD_SOCK` in the
+//! `FlameGreet`, the login screen. greetd starts it with no arguments and `GREETD_SOCK` in the
 //! environment. It exits 0 only after greetd accepts the session start. Any other exit is a failure:
 //! greetd prints "greeter exited without creating a session" and its main returns, so the daemon
 //! ends. greetd.service has `Restart=always` with a start limit, so systemd restarts greetd.
@@ -676,12 +676,20 @@ mod tests {
     fn the_login_phases_change_at_their_thresholds() {
         assert_eq!(login_phase(Duration::ZERO), LoginPhase::Waiting);
         assert_eq!(
-            login_phase(AUTH_STILL_CHECKING - Duration::from_millis(1)),
+            login_phase(
+                AUTH_STILL_CHECKING
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
             LoginPhase::Waiting
         );
         assert_eq!(login_phase(AUTH_STILL_CHECKING), LoginPhase::Checking);
         assert_eq!(
-            login_phase(LOGIN_DEADLINE - Duration::from_millis(1)),
+            login_phase(
+                LOGIN_DEADLINE
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
             LoginPhase::Checking
         );
         assert_eq!(login_phase(LOGIN_DEADLINE), LoginPhase::GaveUp);

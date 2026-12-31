@@ -800,15 +800,17 @@ mod tests {
 
     #[test]
     fn stale_workspace_activation_retries_only_with_refetched_revision_and_existing_target() {
-        let mut snapshot = crate::runtime::ShellSnapshot::default();
-        snapshot.workspaces = Some(flamewm_api::workspace::WorkspaceSnapshot {
-            revision: 9,
-            count: 4,
-            active_index: 0,
-            last_index: None,
-            names: Vec::new(),
-            occupancy: Vec::new(),
-        });
+        let snapshot = crate::runtime::ShellSnapshot {
+            workspaces: Some(flamewm_api::workspace::WorkspaceSnapshot {
+                revision: 9,
+                count: 4,
+                active_index: 0,
+                last_index: None,
+                names: Vec::new(),
+                occupancy: Vec::new(),
+            }),
+            ..Default::default()
+        };
         assert_eq!(
             workspace_retry_after_refresh(Some(2), &snapshot),
             Some((2, 9))

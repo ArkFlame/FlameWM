@@ -1,3 +1,10 @@
+#![allow(
+    clippy::zero_sized_map_values,
+    clippy::needless_pass_by_value,
+    clippy::ptr_arg,
+    clippy::manual_assert_eq,
+    clippy::chunks_exact_to_as_chunks
+)] // bench scaffolding
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hint::black_box;

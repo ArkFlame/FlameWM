@@ -854,7 +854,7 @@ mod tests {
         Scale::new(factor).expect("test scale is positive")
     }
 
-    /// The densest output sets the XWayland scale, in any hotplug order, so no screen is upscaled.
+    /// The densest output sets the `XWayland` scale, in any hotplug order, so no screen is upscaled.
     #[test]
     fn xwayland_client_scale_is_the_largest_output_scale() {
         for (scales, want) in [

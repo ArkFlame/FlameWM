@@ -534,7 +534,7 @@ fn file_chooser_options(
     )
 }
 
-/// `org.freedesktop.portal.Request.Close` on the request object the portal returned for OpenFile.
+/// `org.freedesktop.portal.Request.Close` on the request object the portal returned for `OpenFile`.
 fn request_close_message(request_path: &str) -> FlameResult<Message> {
     method_call(PORTAL_SERVICE, request_path, REQUEST_INTERFACE, "Close")
 }

@@ -203,7 +203,7 @@ pub fn window_scale_for_scale(scale: f64) -> u32 {
 }
 
 /// Xcursor size for a device scale: `nominal x scale`, rounded to the nearest pixel. The compositor's
-/// own cursor (`cursor::device_cursor_size`) rounds too, and the XWayland child environment uses that
+/// own cursor (`cursor::device_cursor_size`) rounds too, and the `XWayland` child environment uses that
 /// value, so `Xcursor.size`, `Gtk/CursorThemeSize` and `XCURSOR_SIZE` agree (30 x 1.25 is 38 everywhere;
 /// truncation gave 37 here and 38 in the environment). The scale is clamped to `1..=5`. A non-finite
 /// scale keeps the nominal size.

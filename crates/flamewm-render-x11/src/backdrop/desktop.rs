@@ -760,7 +760,7 @@ mod composed_source_tests {
             loads.set(loads.get() + 1);
             Some(natural(64, 48))
         };
-        let first = composed_slot(&mut slot, key(10), now, &load).map(|i| i.pixels.as_ptr());
+        let first = composed_slot(&mut slot, key(10), now, load).map(|i| i.pixels.as_ptr());
         let again = composed_slot(&mut slot, key(10), now, load).map(|i| i.pixels.as_ptr());
         assert_eq!(loads.get(), 1);
         assert_eq!(first, again);
@@ -775,7 +775,7 @@ mod composed_source_tests {
             loads.set(loads.get() + 1);
             Some(natural(64, 48))
         };
-        assert!(composed_slot(&mut slot, key(10), now, &load).is_some());
+        assert!(composed_slot(&mut slot, key(10), now, load).is_some());
         assert!(composed_slot(&mut slot, key(11), now, load).is_some());
         assert_eq!(loads.get(), 2);
         assert_eq!(slot.as_ref().map(|held| held.key.file.0), Some(11));

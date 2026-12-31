@@ -114,6 +114,6 @@ mod tests {
 
     #[test]
     fn empty_input_gives_no_groups() {
-        assert!(group_by_app(&[]).is_empty());
+        assert_eq!(group_by_app(&[]).len(), 0);
     }
 }

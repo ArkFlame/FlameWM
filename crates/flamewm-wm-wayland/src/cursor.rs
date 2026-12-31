@@ -206,6 +206,7 @@ pub fn choose_cursor_path(
 /// Opt-in (`FLAMEWM_PREFER_HW_CURSOR=1|true|on|yes`). Default off, so the path is unchanged.
 /// Not wired yet: no production caller reads it. Test-only so the parser's doc link stays valid.
 #[cfg(test)]
+#[cfg_attr(test, allow(dead_code))]
 pub const PREFER_HW_CURSOR_ENV: &str = "FLAMEWM_PREFER_HW_CURSOR";
 
 /// Parses [`PREFER_HW_CURSOR_ENV`]. Anything other than an affirmative word keeps the default.
@@ -660,7 +661,7 @@ fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
     ))
 }
 
-/// Scales a frame drawn at its theme size `nominal` to `device` pixels, the way KWin does. The nearest
+/// Scales a frame drawn at its theme size `nominal` to `device` pixels, the way `KWin` does. The nearest
 /// theme size is often not the device size: Breeze ships 36 and 42 but a 30 nominal at 1.25 asks for
 /// 38, so an unscaled 36 px image would show 28.8 logical px instead of 30. Bilinear sampling on
 /// premultiplied pixels keeps alpha correct; the hotspot scales with the image. Exact sizes pass through.

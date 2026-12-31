@@ -47,7 +47,8 @@ mod tests {
     #[test]
     fn send_is_held_until_the_interval_passes() {
         let last = Instant::now();
-        let just_before = last + SNAPSHOT_MIN_INTERVAL - Duration::from_millis(1);
+        let just_before =
+            last + (SNAPSHOT_MIN_INTERVAL.checked_sub(Duration::from_millis(1))).unwrap();
         assert!(!is_due(Some(last), last));
         assert!(!is_due(Some(last), just_before));
         assert!(is_due(Some(last), last + SNAPSHOT_MIN_INTERVAL));

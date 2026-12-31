@@ -1,4 +1,4 @@
-//! The freedesktop `org.freedesktop.Notifications.Notify` call, built in one place for every FlameWM
+//! The freedesktop `org.freedesktop.Notifications.Notify` call, built in one place for every `FlameWM`
 //! client that posts a notice on the session bus. Each caller keeps its own wording, actions, hints
 //! and lifetime; this module only assembles the eight arguments in the specified order.
 

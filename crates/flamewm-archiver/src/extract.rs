@@ -775,7 +775,7 @@ mod write_file_tests {
         let dir = Scratch::new("write-file-short");
         let result = write_entry(dir.path(), "f.txt", b"abc", 10, SpaceBudget::new(u64::MAX));
         assert!(result.is_err());
-        assert!(names_in(dir.path()).is_empty());
+        assert_eq!(names_in(dir.path()).len(), 0);
     }
 
     #[test]
@@ -787,7 +787,7 @@ mod write_file_tests {
             Err(ArchiveError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::StorageFull),
             other => panic!("expected StorageFull, got {other:?}"),
         }
-        assert!(names_in(dir.path()).is_empty());
+        assert_eq!(names_in(dir.path()).len(), 0);
     }
 
     #[test]
@@ -799,7 +799,7 @@ mod write_file_tests {
             written: 8,
         };
         assert!(write_entry(dir.path(), "f.txt", b"abc", 3, spent).is_err());
-        assert!(names_in(dir.path()).is_empty());
+        assert_eq!(names_in(dir.path()).len(), 0);
 
         let spent = SpaceBudget {
             available: SPACE_RESERVE + 10,
@@ -870,6 +870,6 @@ mod write_file_tests {
         let err = safe_path::open_dir_beneath(handle.as_fd(), Path::new("link/x"), true)
             .expect_err("symlink component");
         assert!(matches!(err, ArchiveError::UnsafePath(_)), "got {err:?}");
-        assert!(names_in(outside.path()).is_empty());
+        assert_eq!(names_in(outside.path()).len(), 0);
     }
 }

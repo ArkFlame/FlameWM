@@ -213,14 +213,8 @@ mod tests {
                 ..FRAME
             },
         );
-        assert_eq!(
-            ring_damage(style, &before, &after),
-            [] as [(i32, i32, i32, i32); 0]
-        );
-        assert_eq!(
-            ring_damage(style, &after, &after),
-            [] as [(i32, i32, i32, i32); 0]
-        );
+        assert_eq!(ring_damage(style, &before, &after).len(), 0);
+        assert_eq!(ring_damage(style, &after, &after).len(), 0);
     }
 
     #[test]
@@ -237,7 +231,7 @@ mod tests {
         let old = ring_outline(style, Some(SMALL));
         let new = ring_outline(style, Some(moved));
         assert_eq!(damage, stroke_damage(&old, &new), "one stroke_damage path");
-        assert_ne!(damage, [] as [(i32, i32, i32, i32); 0]);
+        assert_ne!(damage.len(), 0);
         for y in -5..40 {
             for x in -5..50 {
                 assert_eq!(

@@ -423,7 +423,7 @@ pub fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<
     )
 }
 
-/// True for udisks2's AlreadyMounted error, by its D-Bus error name or its message.
+/// True for udisks2's `AlreadyMounted` error, by its D-Bus error name or its message.
 fn already_mounted(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("alreadymounted") || lower.contains("already mounted")
@@ -563,7 +563,7 @@ impl Retries {
         if failure.count > 1 && failure.message == error {
             return false;
         }
-        failure.message = error.to_owned();
+        error.clone_into(&mut failure.message);
         true
     }
 
@@ -858,10 +858,11 @@ mod tests {
             "writing a new session replaces the stale session entries"
         );
         suppress_at(&path, "boot:two", "def", false).expect("clear second session");
-        assert!(
+        assert_eq!(
             read_suppressed(&suppression_path(&path), "boot:two")
                 .expect("read")
-                .is_empty()
+                .len(),
+            0
         );
         let _ = fs::remove_dir_all(path.parent().expect("state dir"));
     }
@@ -895,9 +896,9 @@ mod tests {
             parse_suppressed(text, "boot:session"),
             vec!["abc".to_owned(), "def".to_owned()]
         );
-        assert!(parse_suppressed(text, "boot:other").is_empty());
-        assert!(parse_suppressed("abc\n", "boot:session").is_empty());
-        assert!(parse_suppressed("", "boot:session").is_empty());
+        assert_eq!(parse_suppressed(text, "boot:other").len(), 0);
+        assert_eq!(parse_suppressed("abc\n", "boot:session").len(), 0);
+        assert_eq!(parse_suppressed("", "boot:session").len(), 0);
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! Native protocol message framing.
+//!
+#![allow(clippy::type_complexity, clippy::chunks_exact_to_as_chunks)] // bench scaffolding
 
 use std::hint::black_box;
 use std::io::Write as _;

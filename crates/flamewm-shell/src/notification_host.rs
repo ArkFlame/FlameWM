@@ -1628,6 +1628,7 @@ impl NotificationHost {
         // A request still inside its window is either woken by the icon worker's fd
         // (`icon_event_wake`) or polled on the schedule `next_wake` arms.
         let now = Instant::now();
+        #[allow(clippy::needless_range_loop)] // the slot also indexes sibling arrays
         for slot in 0..TOAST_STACK_LIMIT {
             if let Some(requested_at) = self.icon_wait[slot] {
                 if icon_wait_expired(requested_at, now) {
@@ -1961,7 +1962,7 @@ mod toast_stack_tests {
             .map(|view| view.id)
             .collect();
         assert_eq!(kept, vec![4, 2]);
-        assert!(game_mode_views(vec![view(6, Urgency::Low)]).is_empty());
+        assert_eq!(game_mode_views(vec![view(6, Urgency::Low)]).len(), 0);
     }
 }
 
@@ -2042,12 +2043,12 @@ mod icon_wait_tests {
         // The window ends exactly at the interval, and a backwards clock never counts as due.
         assert!(!icon_spawn_due(
             Some(retry_at),
-            retry_at - Duration::from_millis(1)
+            retry_at.checked_sub(Duration::from_millis(1)).unwrap()
         ));
         assert!(icon_spawn_due(Some(retry_at), retry_at));
         assert!(!icon_spawn_due(
             Some(retry_at),
-            start - Duration::from_secs(1)
+            start.checked_sub(Duration::from_secs(1)).unwrap()
         ));
     }
 }
