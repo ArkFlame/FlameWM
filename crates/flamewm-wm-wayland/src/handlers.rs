@@ -1480,10 +1480,10 @@ impl XdgShellHandler for State {
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
-            // A popup grab rooted on the window being hidden would keep keyboard focus on a popup
+            // A popup grab rooted on a window being hidden would keep keyboard focus on a popup
             // nobody can see until an outside click.
             self.dismiss_popup_grab_rooted_at(surface.wl_surface());
-            self.minimize_window(id);
+            self.client_minimize_window(id);
         }
     }
 

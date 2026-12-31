@@ -1,8 +1,12 @@
 ## Unreleased
 
+## 0.2.112
+
+- Fixed: a fullscreen game no longer minimizes when another window is activated; it stays behind it.
+
 ## 0.2.111
 
-- Fixed: the Start menu and Meta+Space box no longer refit and repaint on every keystroke.
+- Fixed: the Start menu and Meta+Space box resize only when the number of result rows changes.
 - Fixed: popups draw their new size before showing it, so searching no longer flashes an empty panel over the taskbar.
 - Fixed: clicking a window after switching workspace gives it the keyboard again.
 - Fixed: the taskbar no longer takes clicks under a fullscreen window.

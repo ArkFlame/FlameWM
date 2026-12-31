@@ -291,3 +291,17 @@ fn empty_render_without_dirty_arms_no_timer() {
     assert!(!arm_retry(true, false, true));
     assert!(!arm_retry(true, true, false));
 }
+
+/// Both client-initiated minimise paths go through the fullscreen guard; a game that minimises
+/// itself on focus loss must stay behind the new window.
+#[test]
+fn client_minimise_requests_keep_background_fullscreen_windows() {
+    for source in [
+        include_str!("../handlers.rs"),
+        include_str!("../xwayland.rs"),
+    ] {
+        let body = &source[source.find("fn minimize_request(").expect("handler")..];
+        let body = &body[..body.find("\n    }").expect("end")];
+        assert!(body.contains("client_minimize_window(id)"));
+    }
+}

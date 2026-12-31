@@ -386,6 +386,20 @@ impl State {
         true
     }
 
+    /// A minimise the client asked for itself (xdg `set_minimized`, ICCCM `WM_CHANGE_STATE`).
+    /// Games (SDL, Wine) send it when they lose focus; a screen-covering window that no longer
+    /// has focus stays where it is, behind the window that took over.
+    pub(crate) fn client_minimize_window(&mut self, id: WindowId) {
+        let covers_in_background = self.focused != Some(id)
+            && self
+                .model
+                .get(id)
+                .is_some_and(|window| window.mode == Mode::Fullscreen || window.borderless_cover());
+        if !covers_in_background {
+            self.minimize_window(id);
+        }
+    }
+
     /// Hide a window immediately, regardless of an outstanding client configure.
     /// All minimize entry points share the same focus and repaint transition.
     pub(crate) fn minimize_window(&mut self, id: WindowId) {

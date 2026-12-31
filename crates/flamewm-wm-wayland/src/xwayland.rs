@@ -3781,7 +3781,7 @@ impl XwmHandler for State {
         // ICCCM `WM_CHANGE_STATE(IconicState)` (XIconifyWindow): the same entry point as the xdg
         // request. The EWMH/ICCCM publication follows the model in `sync_x11_minimized`.
         if let Some(id) = self.x11_id(&window) {
-            self.minimize_window(id);
+            self.client_minimize_window(id);
         }
     }
 
