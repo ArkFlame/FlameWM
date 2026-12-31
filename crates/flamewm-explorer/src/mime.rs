@@ -1,7 +1,7 @@
 //! Native Open With choices. XDG owns associations; `FlameWM` owns the chooser UI.
 //! Discovery and `xdg-mime` calls run on a dedicated worker, never the UI thread.
 use std::collections::{HashMap, HashSet};
-#[allow(unused_imports)] // unused only in the library test target
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
