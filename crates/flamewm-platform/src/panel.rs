@@ -5,7 +5,7 @@ use flamewm_api::{OutputId, PanelEdge, Point, Rect};
 use crate::scale::{effective_scale, scale_value};
 
 pub const DEFAULT_PANEL_LOGICAL_SIZE: u16 = 44;
-pub const MIN_PANEL_LOGICAL_SIZE: u16 = 34;
+pub const MIN_PANEL_LOGICAL_SIZE: u16 = 30;
 pub const MAX_PANEL_LOGICAL_SIZE: u16 = 72;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

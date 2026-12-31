@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.107
+
+- Fixed: folder thumbnails show a folder with its pictures, and video thumbnails have visible film strips.
+- Fixed: the taskbar size slider can go down to 30 px (it stopped at 34).
+- Known: the shade at the bottom of titlebars, listed as fixed in 0.2.106, is still there.
+
 ## 0.2.106
 
 - Added: Explorer Thumbnails view with a View Mode menu (Details or Thumbnails, also Ctrl+wheel) and a search button that expands to the field.
