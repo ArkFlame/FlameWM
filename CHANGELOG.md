@@ -1,5 +1,16 @@
 ## Unreleased
 
+## 0.2.106
+
+- Added: Explorer Thumbnails view with a View Mode menu (Details or Thumbnails, also Ctrl+wheel) and a search button that expands to the field.
+- Added: the taskbar tooltip shows a picture of the window.
+- Added: optional taskbar entries with icon and title (off by default), and a taskbar size slider.
+- Fixed: apps and menus keep their colours over the blur, matching the taskbar.
+- Fixed: blur is ready right after a desktop switch.
+- Fixed: missing app icons, the titlebar bottom shade, the desktop menu checkbox and the hover tooltip at 125% scale.
+- Fixed: Alt+Tab previews show the whole window, including XWayland apps.
+- Removed: rename by double click.
+
 - Added: the outputs dim to 30% of their brightness after `idleDimMinutes` (default 5, 0 is off) without input, on Wayland and X11. Input restores them. The dimmed level is never saved, and a brightness change ends the dim.
 - Changed: the X11 and Wayland session entrypoints share one chain helper (`scripts/flamewm-session-chain.sh`, installed beside `flamewm-session-concurrency.sh`). Owned-process cleanup uses one TERM grace for both backends: `FLAMEWM_SESSION_CLEANUP_GRACE_S`, default 2 s (Wayland previously defaulted to 1 s, X11 was fixed at 2 s; values are clamped to 0-10 s). A missing chain helper is reported once and login still starts without owned-process cleanup or the crash-loop guard.
 
