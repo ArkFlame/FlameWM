@@ -51,6 +51,14 @@ pub const FAILURE_CAPACITY: usize = 4096;
 pub const HIDDEN_CACHE_GRACE: Duration = Duration::from_secs(30);
 /// Alpha at or above this value counts as a visible pixel; anything less is an invisible thumbnail.
 pub const MIN_VISIBLE_ALPHA: u8 = 8;
+/// Cache file name. Folder and video previews are composed here, so their names carry the
+/// composition version and an older drawing is regenerated instead of reused.
+fn cache_name(path: &Path, uri: &str) -> String {
+    let composed = path.is_dir() || thumb_format(path).is_some_and(|format| !format.is_image());
+    let version = if composed { "#flamewm-preview-2" } else { "" };
+    format!("{}.png", md5_hex(format!("{uri}{version}").as_bytes()))
+}
+
 /// Shared freedesktop thumbnail cache rooted in the user's cache directory.
 #[derive(Clone, Debug)]
 pub struct DiskThumbCache {
@@ -79,7 +87,7 @@ impl DiskThumbCache {
     #[must_use]
     pub fn load(&self, key: &ThumbKey) -> Option<Option<Vec<u8>>> {
         let uri = file_uri(&key.path)?;
-        let name = format!("{}.png", md5_hex(uri.as_bytes()));
+        let name = cache_name(&key.path, &uri);
         let failed = self.root.join("fail/flamewm").join(&name);
         if let Ok(bytes) = fs::read(failed)
             && png_text_metadata(&bytes).is_some_and(|metadata| {
@@ -120,7 +128,7 @@ impl DiskThumbCache {
         if fs::create_dir_all(&directory).is_err() {
             return;
         }
-        let name = format!("{}.png", md5_hex(uri.as_bytes()));
+        let name = cache_name(&key.path, &uri);
         let destination = directory.join(name);
         let opposite = self
             .root

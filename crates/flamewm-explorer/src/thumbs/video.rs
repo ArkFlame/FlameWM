@@ -62,15 +62,43 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
 }
 
 fn decorate(mut canvas: Vec<u8>, edge: u32) -> Vec<u8> {
-    // Paint dark sprocket holes on both edges, preserving the extracted frame.
+    // Film strips down both sides of the frame itself, not of the letterboxed canvas.
     let edge = edge as usize;
-    for y in [edge / 9, edge / 4, edge / 2, edge * 3 / 4] {
-        for x in [0usize, edge - 1] {
-            let at = (y * edge + x) * 4;
-            canvas[at..at + 4].copy_from_slice(&[12, 12, 12, 255]);
+    let Some((left, top, right, bottom)) = opaque_bounds(&canvas, edge) else {
+        return canvas;
+    };
+    let band = (edge / 9).max(3).min((right - left) / 3);
+    let hole = (band / 2).max(1);
+    let pitch = hole * 2;
+    for y in top..bottom {
+        let in_hole = (y - top + hole / 2) % pitch < hole;
+        for dx in 0..band {
+            let inside = dx >= (band - hole) / 2 && dx < (band - hole) / 2 + hole;
+            let color: [u8; 4] = if in_hole && inside {
+                [225, 225, 225, 255]
+            } else {
+                [14, 14, 14, 255]
+            };
+            for x in [left + dx, right - 1 - dx] {
+                let at = (y * edge + x) * 4;
+                canvas[at..at + 4].copy_from_slice(&color);
+            }
         }
     }
     canvas
+}
+
+/// `(left, top, right, bottom)` of the visible pixels, right and bottom exclusive.
+fn opaque_bounds(canvas: &[u8], edge: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    for (at, pixel) in canvas.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] != 0 {
+            let (x, y) = (at % edge, at / edge);
+            let b = bounds.get_or_insert((x, y, x + 1, y + 1));
+            *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+        }
+    }
+    bounds
 }
 
 #[cfg(test)]
@@ -79,14 +107,16 @@ mod tests {
     use crate::thumbs::THUMB_SIZE;
 
     #[test]
-    fn sprocket_holes_are_visible_on_both_frame_edges() {
+    fn film_strips_hug_the_frame_and_leave_the_letterbox_clear() {
         let edge = THUMB_SIZE as usize;
-        let canvas = decorate(vec![200; edge * edge * 4], THUMB_SIZE);
-        for y in [2usize, 4, 9, 13] {
-            for x in [0usize, edge - 1] {
-                let at = (y * edge + x) * 4;
-                assert_eq!(&canvas[at..at + 4], &[12, 12, 12, 255]);
-            }
-        }
+        let mut frame = vec![0; edge * edge * 4];
+        let top = edge / 4;
+        frame[top * edge * 4..(edge - top) * edge * 4].fill(200);
+        let canvas = decorate(frame, THUMB_SIZE);
+        let pixel = |x: usize, y: usize| &canvas[(y * edge + x) * 4..(y * edge + x) * 4 + 4];
+        assert_eq!(pixel(0, edge / 2)[3], 255);
+        assert_eq!(pixel(0, edge / 2), pixel(edge - 1, edge / 2));
+        assert_eq!(pixel(0, 0)[3], 0);
+        assert_eq!(pixel(edge / 2, edge / 2), [200; 4]);
     }
 }

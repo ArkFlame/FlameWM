@@ -34,8 +34,23 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
     }
     candidates.sort_by_key(std::fs::DirEntry::file_name);
     let edge = edge as usize;
+    let inner = edge * 5 / 8;
     let mut canvas = vec![0; edge * edge * 4];
-    for (index, entry) in candidates.iter().enumerate() {
+    // Folder body with a tab, so a folder never reads as a plain stack of pictures.
+    fill(
+        &mut canvas,
+        edge,
+        [edge / 16, edge / 8, edge / 2, edge / 4],
+        TAB,
+    );
+    fill(
+        &mut canvas,
+        edge,
+        [edge / 16, edge / 5, edge * 15 / 16, edge * 7 / 8],
+        BODY,
+    );
+    let mut drawn = false;
+    for (index, entry) in candidates.iter().enumerate().rev() {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -44,30 +59,40 @@ pub fn render_at(path: &Path, edge: u32) -> Option<Vec<u8>> {
             modified: metadata.modified().ok().or(Some(SystemTime::UNIX_EPOCH)),
             size: metadata.len(),
         };
-        let Some(pixels) = render_thumbnail_at(&key, edge as u32, &mut || true).ready_pixels()
+        let Some(pixels) = render_thumbnail_at(&key, inner as u32, &mut || true).ready_pixels()
         else {
             continue;
         };
-        let margin = edge / 6;
-        let (left, top) = match index {
-            0 => (margin / 2, margin),
-            1 => (margin, margin / 3),
-            _ => (margin * 2, margin * 2 / 3),
-        };
-        for y in 0..edge.saturating_sub(top) {
-            for x in 0..edge.saturating_sub(left) {
-                let src = (y * edge + x) * 4;
+        // The first child lands on top, centred; later ones peek out above and beside it.
+        let step = index * (edge / 16).max(1);
+        let (left, top) = (
+            (edge - inner) / 2 + step,
+            (edge * 9 / 32).saturating_sub(step),
+        );
+        for y in 0..inner.min(edge - top) {
+            for x in 0..inner.min(edge - left) {
+                let src = (y * inner + x) * 4;
                 let dst = ((top + y) * edge + left + x) * 4;
-                if src + 4 <= pixels.len() && dst + 4 <= canvas.len() {
+                if pixels.get(src + 3).is_some_and(|alpha| *alpha != 0) {
                     canvas[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    drawn = true;
                 }
             }
         }
     }
-    canvas
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|pixel| pixel[3] != 0)
-        .then_some(canvas)
+    drawn.then_some(canvas)
+}
+
+const TAB: [u8; 4] = [150, 34, 40, 255];
+const BODY: [u8; 4] = [196, 48, 54, 255];
+
+fn fill(canvas: &mut [u8], edge: usize, [left, top, right, bottom]: [usize; 4], color: [u8; 4]) {
+    for y in top..bottom {
+        for pixel in canvas[(y * edge + left) * 4..(y * edge + right) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *pixel = color;
+        }
+    }
 }
