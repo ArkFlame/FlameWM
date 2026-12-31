@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.110
+
+- Fixed: the scroll wheel works while the mouse is moving in Chromium-based browsers, qmmp and other X11 apps.
+
 ## 0.2.109
 
 - Terminal: text no longer overlaps or runs ahead of the cursor at 125% scale. Cells are now a whole number of screen pixels.

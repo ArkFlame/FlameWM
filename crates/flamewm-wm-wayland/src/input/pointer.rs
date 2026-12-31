@@ -1059,8 +1059,12 @@ impl State {
         if redundant_motion(same_surface, same_location, !origin_moved) {
             return;
         }
-        // This motion's frame closes any relative batch sent into it, so none is left open.
-        RELATIVE_FRAME_OPEN.with(|open| open.set(false));
+        // `Xwayland` posts a position that comes with relative counts on its relative-pointer device, and
+        // one without them on a second device, while wheel steps always use the first. Chromium drops the
+        // step that follows a device switch, so every position carries counts: the batch already in this
+        // frame, or a zero one.
+        let joined = RELATIVE_FRAME_OPEN.with(|open| open.replace(false)) && same_surface;
+        let partner = if joined { None } else { focus.clone() };
         pointer.motion(
             self,
             focus,
@@ -1070,6 +1074,14 @@ impl State {
                 time,
             },
         );
+        if partner.is_some() {
+            let still = RelativeMotionEvent {
+                delta: Point::default(),
+                delta_unaccel: Point::default(),
+                utime: u64::from(time) * 1000,
+            };
+            pointer.relative_motion(self, partner, &still);
+        }
         pointer.frame(self);
     }
 
@@ -3028,6 +3040,17 @@ mod relative_order_tests {
         assert!(flush_gate < at(&handle, "InputEvent::Keyboard {"));
         let flush = body_of(drm, "pub(super) fn flush_pending_motion(");
         assert!(flush.contains("state.flush_relative_motion()"));
+    }
+
+    #[test]
+    fn every_sent_position_carries_relative_counts() {
+        // Without them Xwayland posts the position on another X device than the wheel, and Chromium
+        // drops the next scroll step.
+        let pointer = include_str!("pointer.rs");
+        let deliver = body_of(pointer, "fn deliver_pointer_focus(");
+        let sent = at(&deliver, "pointer.motion(");
+        let counts = at(&deliver, "pointer.relative_motion(");
+        assert!(sent < counts && counts < at(&deliver, "pointer.frame("));
     }
 
     #[test]
