@@ -11,6 +11,9 @@
 #
 # Usage: scripts/equalizer-audio-check.sh [helper-binary [shell-test-binary]]
 set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 
 if [[ ${1:-} == --inner ]]; then
     W=$2

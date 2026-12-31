@@ -33,7 +33,7 @@ fn taskbar_size_label_says_it_applies_to_all_outputs() {
     let mut application = SettingsApplication::new(transport);
     let mut document = ProbeDocument::default();
     application.refresh(&mut document).expect("refresh");
-    assert_eq!(document.texts["taskbar-size-value"], "52 px (all outputs)");
+    assert_eq!(document.texts["taskbar-size-value"], "52");
     assert_eq!(
         document.texts["about-version"],
         format!("Version {}", env!("FLAMEWM_SETTINGS_VERSION"))

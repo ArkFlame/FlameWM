@@ -496,6 +496,81 @@ fn application_never_uses_packaged_semantic_first() {
 }
 
 #[test]
+fn prism_legacy_desktop_icon_name_resolves_current_theme_icon_id() {
+    let dir = test_dir("prism-legacy-icon");
+    write_theme(&dir, "hicolor", HICOLOR_16_INDEX);
+    write_ppm(
+        &dir.join("icons/hicolor/16x16/apps/org.prismlauncher.PrismLauncher.ppm"),
+        [30, 120, 210],
+    );
+    let mut resolver = IconResolver::new(
+        dir.clone(),
+        vec!["hicolor".to_owned()],
+        vec![dir.clone()],
+        0,
+    );
+    let raster = resolver
+        .prepare_application("IO.MRARM.MCPELAUNCHER", IconSize::new(16, 16))
+        .expect("Prism Launcher icon alias");
+    assert!(
+        raster
+            .source
+            .ends_with("org.prismlauncher.PrismLauncher.ppm")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn steam_game_app_id_resolves_steam_icon_name() {
+    let dir = test_dir("steam-game-icon");
+    write_theme(&dir, "hicolor", HICOLOR_16_INDEX);
+    write_ppm(
+        &dir.join("icons/hicolor/16x16/apps/steam_icon_394360.ppm"),
+        [30, 120, 210],
+    );
+    let mut resolver = IconResolver::new(
+        dir.clone(),
+        vec!["hicolor".to_owned()],
+        vec![dir.clone()],
+        0,
+    );
+    let raster = resolver
+        .prepare_application("steam_app_394360", IconSize::new(16, 16))
+        .expect("Steam game icon alias");
+    assert!(raster.source.ends_with("steam_icon_394360.ppm"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ico_application_icons_are_rasterized() {
+    let dir = test_dir("ico-app-icon");
+    let path = dir.join("application.ico");
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0];
+    let mut dib = Vec::new();
+    dib.extend_from_slice(&40_u32.to_le_bytes());
+    dib.extend_from_slice(&1_i32.to_le_bytes());
+    dib.extend_from_slice(&2_i32.to_le_bytes());
+    dib.extend_from_slice(&1_u16.to_le_bytes());
+    dib.extend_from_slice(&32_u16.to_le_bytes());
+    dib.extend_from_slice(&0_u32.to_le_bytes());
+    dib.extend_from_slice(&4_u32.to_le_bytes());
+    dib.extend_from_slice(&[0; 16]);
+    dib.extend_from_slice(&[0, 0, 255, 255, 0, 0, 0, 0]);
+    ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22_u32.to_le_bytes());
+    ico.extend_from_slice(&dib);
+    fs::create_dir_all(&dir).expect("icon directory");
+    fs::write(&path, ico).expect("ICO fixture");
+    let mut resolver = IconResolver::new(dir.clone(), Vec::new(), vec![dir.clone()], 0);
+    let raster = resolver
+        .prepare_application(path.to_string_lossy().into_owned(), IconSize::new(16, 16))
+        .expect("ICO icon");
+    assert_eq!((raster.width, raster.height), (16, 16));
+    assert_eq!(raster.origin, IconOrigin::ExplicitPath);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_theme_switch_a_b_a_never_serves_stale_image() {
     let dir = test_dir("c3-switch");
     write_theme(&dir, "ThemeA", HICOLOR_16_INDEX);

@@ -105,6 +105,14 @@ fn image_vector_icon_and_launcher_rows_are_thumbnailable() {
         ThumbKey::of(&entry_of(Path::new("v.svg"))).map(|k| k.path),
         Some(PathBuf::from("v.svg"))
     );
+    assert_eq!(
+        thumb_format(Path::new("clip.MP4")),
+        Some(ThumbFormat::Video)
+    );
+    assert_eq!(
+        thumb_format(Path::new("clip.webm")),
+        Some(ThumbFormat::Video)
+    );
 }
 
 #[test]
@@ -500,11 +508,22 @@ fn missing_and_over_cap_sources_are_misses_without_reading_them() {
 }
 
 #[test]
-fn directories_and_non_images_are_never_queued() {
+fn directories_and_video_files_are_thumbnailable() {
     let mut folder = entry_of(Path::new("/tmp/folder"));
     folder.directory = true;
-    assert!(ThumbKey::of(&folder).is_none());
+    assert!(ThumbKey::of(&folder).is_some());
     assert!(ThumbKey::of(&entry_of(Path::new("/tmp/notes.txt"))).is_none());
+}
+
+#[test]
+fn folder_preview_uses_direct_child_images() {
+    let dir = temp_dir("folder");
+    fs::write(dir.join("cover.png"), PNG_1X1).unwrap();
+    let mut folder = entry_of(&dir);
+    folder.directory = true;
+    let preview = render_thumbnail(&ThumbKey::of(&folder).unwrap());
+    assert!(preview.is_some());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

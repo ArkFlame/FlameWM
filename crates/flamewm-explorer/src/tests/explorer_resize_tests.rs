@@ -11,6 +11,7 @@ fn app() -> ExplorerApp {
 #[test]
 fn a_resized_window_never_counts_a_row_the_template_cannot_paint() {
     let mut app = app();
+    app.view_mode = prefs::ViewMode::Details;
     // Grow the window until the list area fits every compiled row slot at rest.
     let max = flamewm_explorer::scroll::max_window_rows();
     let fit_rows = |n: usize| list_top(false) + ROW_HEIGHT * n as f32 + STATUS_STRIP_HEIGHT;

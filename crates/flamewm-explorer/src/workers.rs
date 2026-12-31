@@ -124,6 +124,7 @@ pub(crate) fn thumb_worker(
     result: Sender<WorkerResult>,
     wake: UnixStream,
 ) {
+    let disk_cache = thumbs::DiskThumbCache::user_cache();
     let mut last_wake: Option<Instant> = None;
     // A result whose wake was skipped because jobs were queued. The wake is still owed: a retain or clear
     // can empty the queue without a decode finishing, and then nothing else would announce the result.
@@ -141,15 +142,37 @@ pub(crate) fn thumb_worker(
             unsent = false;
             continue;
         };
-        let rendered = thumbs::render_thumbnail_while(&key, &mut || queue.wants(&key));
-        queue.release(&key);
+        let edge = if key.size == u64::from(thumbs::GRID_THUMB_SIZE) {
+            thumbs::GRID_THUMB_SIZE
+        } else {
+            thumbs::THUMB_SIZE
+        };
+        let rendered = disk_cache
+            .as_ref()
+            .and_then(|cache| queue.wants(&key).then(|| cache.load(&key)).flatten())
+            .map_or_else(
+                || thumbs::render_thumbnail_at(&key, edge, &mut || queue.wants(&key)),
+                |cached| match cached {
+                    Some(canvas) => thumbs::ThumbRender::Ready(canvas),
+                    None => thumbs::ThumbRender::None,
+                },
+            );
         let pixels = match rendered {
-            thumbs::ThumbRender::Cancelled => continue,
+            thumbs::ThumbRender::Cancelled => {
+                queue.release(&key);
+                continue;
+            }
             thumbs::ThumbRender::Ready(canvas) => Some(canvas),
             thumbs::ThumbRender::None => None,
         };
+        if let Some(cache) = disk_cache.as_ref()
+            && queue.wants(&key)
+        {
+            cache.store(&key, pixels.as_deref());
+        }
+        queue.release(&key);
         if result
-            .send(WorkerResult::Thumbnail { key, pixels })
+            .send(WorkerResult::Thumbnail { key, edge, pixels })
             .is_err()
         {
             // The UI result channel is gone (window closed): no decode can reach anyone, so stop

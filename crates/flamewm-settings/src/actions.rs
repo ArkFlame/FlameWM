@@ -127,7 +127,6 @@ pub(crate) enum SettingsAction {
     DockIconSize(i8),
     TaskbarEdgeCycle,
     TaskbarEdge(PanelEdge),
-    TaskbarSizeCycle,
     FontFamilyStep(i8),
     /// Focuses the Fonts search field so typed text filters the installed-font list.
     FontSearchFocus,
@@ -343,7 +342,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 100] = [
+pub(crate) const TOGGLE_KEYS: [&str; 101] = [
     "adaptivePriorityEnabled",
     "launchFeedback",
     "gameModeQuotasEnabled",
@@ -390,6 +389,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 100] = [
     "taskbarShowStartButton",
     "taskbarShowPinnedApps",
     "taskbarShowWindowTitle",
+    "taskbarShowAppNames",
     "taskbarSingleRowWorkspaces",
     "workspaceOsd",
     "switcherAllWorkspaces",
@@ -1020,7 +1020,6 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.wallpaper.default" => Ok(SettingsAction::WallpaperDefault),
         "settings.wallpaper.clear" => Ok(SettingsAction::WallpaperClear),
         "settings.taskbar.position" => Ok(SettingsAction::TaskbarEdgeCycle),
-        "settings.taskbar.size" => Ok(SettingsAction::TaskbarSizeCycle),
         "settings.font.family" => Ok(SettingsAction::FontFamilyStep(1)),
         "settings.font.family.prev" => Ok(SettingsAction::FontFamilyStep(-1)),
         "settings.font.search.focus" => Ok(SettingsAction::FontSearchFocus),

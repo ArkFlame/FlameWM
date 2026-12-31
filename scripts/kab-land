@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 # kab-land COMMIT...: cherry-pick onto the latest origin/main, rustfmt and push, one caller at a time.
 set -euo pipefail
 repo=$(dirname "$(git -C "$(dirname "$(realpath "$0")")" rev-parse --path-format=absolute --git-common-dir)")

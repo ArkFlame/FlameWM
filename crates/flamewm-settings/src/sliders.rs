@@ -331,8 +331,8 @@ pub(crate) struct IntegerSlider {
 }
 
 /// Mouse & Touchpad sliders: pointer speed `-100..100` in steps of 5, scroll speed `10%..1000%` in
-/// steps of 10. Plasma's own scroll range runs to 2000%; the setting still accepts that.
-pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 3] = [
+/// steps of 10, and taskbar height `30..80` in one-pixel increments.
+pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 4] = [
     IntegerSlider {
         action: "slider.blue-light",
         key: "blueLightTemperatureK",
@@ -359,6 +359,15 @@ pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 3] = [
         maximum: 1000,
         step: 10,
         slug: "pointer-scroll",
+    },
+    IntegerSlider {
+        action: "slider.taskbar-size",
+        key: "taskbarHeight",
+        unit: ValueUnit::Count,
+        minimum: 30,
+        maximum: 80,
+        step: 1,
+        slug: "taskbar-size",
     },
 ];
 

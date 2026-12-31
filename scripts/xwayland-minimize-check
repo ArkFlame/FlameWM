@@ -6,6 +6,8 @@
 # signal their processes. Never opens DISPLAY :0. No sleep: the test blocks on X events.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 for tool in bwrap jq Xvfb cargo; do
   command -v "$tool" >/dev/null || { printf 'FAIL: %s required\n' "$tool" >&2; exit 1; }

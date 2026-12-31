@@ -17,3 +17,5 @@ fi
 FLAME_NICE=(nice -n 10)
 if command -v ionice >/dev/null 2>&1; then FLAME_NICE+=(ionice -c3); fi
 export FLAME_NICE
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire

@@ -31,7 +31,9 @@ fn main() {
     let dest = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let staged = dest.join("explorer");
     fs::create_dir_all(&staged).expect("stage UI");
-    fs::copy(&html, staged.join("explorer.html")).expect("stage HTML");
+    let html_text = fs::read_to_string(&html).expect("read HTML");
+    let html_text = expand_row_slots(&html_text);
+    fs::write(staged.join("explorer.html"), html_text).expect("stage HTML");
     fs::copy(&css, staged.join("explorer.css")).expect("stage CSS");
     fs::create_dir_all(dest.join("base")).expect("stage base dir");
     fs::copy(root.join("ui/base/base.css"), dest.join("base/base.css")).expect("stage base CSS");
@@ -76,6 +78,45 @@ fn main() {
         encode(&compiled.document).expect("encode UI"),
     )
     .expect("write compiled UI");
+}
+
+fn expand_row_slots(html: &str) -> String {
+    let start = html.find("<button id=\"row-0\"").expect("row-0 template");
+    let end = html[start..]
+        .find("</button>")
+        .map(|offset| start + offset + "</button>".len())
+        .expect("row-0 end");
+    let template = &html[start..end];
+    let mut expanded = html.to_owned();
+    let insertion = expanded.find("</body>").expect("body end");
+    let mut rows = String::new();
+    for slot in 30..crate_row_slots() {
+        rows.push_str(&template.replace("-0", &format!("-{slot}")));
+    }
+    expanded.insert_str(insertion, &rows);
+    for slot in 0..crate_row_slots() {
+        let marker = format!("id=\"row-{slot}\"");
+        let start = expanded.find(&marker).expect("row slot");
+        let cell = expanded[start..]
+            .find("<span class=\"cell-name\">")
+            .map(|offset| start + offset)
+            .expect("row name cell");
+        expanded.replace_range(
+            cell..cell + "<span class=\"cell-name\">".len(),
+            &format!("<span id=\"cell-{slot}\" class=\"cell-name\">"),
+        );
+        expanded.insert_str(
+            cell,
+            &format!(
+                "<span id=\"grid-name-{slot}\" class=\"grid-name\" hidden>Name</span><span id=\"grid-name-dim-{slot}\" class=\"grid-name name-dim\" hidden>Name</span>"
+            ),
+        );
+    }
+    expanded
+}
+
+const fn crate_row_slots() -> usize {
+    128
 }
 
 /// The path bar and search field write their text with `set_text`, which needs a single text child

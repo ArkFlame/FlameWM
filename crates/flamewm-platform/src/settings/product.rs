@@ -174,6 +174,7 @@ pub struct ProductSettings {
     pub taskbar_show_start_button: bool,
     pub taskbar_show_pinned_apps: bool,
     pub taskbar_show_window_title: bool,
+    pub taskbar_show_app_names: bool,
     pub taskbar_single_row_workspaces: bool,
     pub taskbar_show_desktop_button: bool,
     /// `showAllProgramsByDefault`: Start opens in the alphabetical All Programs list.
@@ -526,6 +527,7 @@ impl Default for ProductSettings {
             taskbar_show_start_button: true,
             taskbar_show_pinned_apps: true,
             taskbar_show_window_title: false,
+            taskbar_show_app_names: false,
             taskbar_single_row_workspaces: false,
             taskbar_show_desktop_button: true,
             show_all_programs_by_default: false,

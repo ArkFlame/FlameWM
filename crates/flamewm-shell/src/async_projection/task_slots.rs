@@ -480,7 +480,7 @@ impl TaskContent {
                 });
                 let row = TaskRow {
                     tooltip: task_tooltip(window_title, label),
-                    label: label.to_owned(),
+                    label: window_title.unwrap_or(label).to_owned(),
                     icon: task_icon_name(resolved, &state, &snapshot.applications),
                     running: state.running,
                     focused: state.focused,
@@ -581,6 +581,7 @@ struct TaskLayout {
     capacity: usize,
     activities: bool,
     pinned_apps: bool,
+    app_names: bool,
     vertical: bool,
     scale: f32,
     accent: UiColor,
@@ -649,6 +650,7 @@ pub fn project_task_slots_async(
         capacity: crate::projection::task_slot_capacity_for_view(&view),
         activities: view.items.activities,
         pinned_apps: view.items.pinned_apps,
+        app_names: view.items.app_names,
         vertical: crate::projection::taskbar_is_vertical(&view),
         scale: crate::taskbar_scale::factor(),
         accent: crate::projection::task_accent(),
@@ -724,9 +726,19 @@ pub fn project_task_slots_async(
                 view.task_progress,
             )?;
         }
-        let label = current.map_or("", |row| row.label.as_str());
-        if old.is_none() || previous.map_or("", |row| row.label.as_str()) != label {
+        let label = if layout.app_names {
+            current.map_or("", |row| row.label.as_str())
+        } else {
+            ""
+        };
+        let previous_label = if layout.app_names {
+            previous.map_or("", |row| row.label.as_str())
+        } else {
+            ""
+        };
+        if old.is_none() || previous_label != label {
             document.text_ref(&format!("{slot_id}-label"), label)?;
+            document.visible(&format!("{slot_id}-label"), !label.is_empty())?;
         }
         let tooltip = current.map_or("", |row| row.tooltip.as_str());
         if old.is_none() || previous.map_or("", |row| row.tooltip.as_str()) != tooltip {
@@ -801,10 +813,16 @@ pub fn project_task_slots_async(
     if scale_changed
         || old.as_ref().is_none_or(|old| {
             old.layout.vertical != layout.vertical
+                || old.layout.app_names != layout.app_names
                 || old.rendered + usize::from(old.overflow > 0) != extent
         })
     {
-        crate::projection::project_task_slots_extent(document, extent, layout.vertical)?;
+        crate::projection::project_task_slots_extent(
+            document,
+            extent,
+            layout.vertical,
+            layout.app_names,
+        )?;
     }
     if old.as_ref().is_none_or(|old| old.overflow != overflow) {
         crate::projection::project_task_overflow(document, overflow)?;
@@ -1249,7 +1267,7 @@ mod tests {
         assert_eq!(first.visible.get("task-slot-2"), Some(&false));
         assert_eq!(
             first.texts.get("task-slot-1-label").map(String::as_str),
-            Some("first-app")
+            Some("")
         );
         snapshot
             .workspaces
@@ -1261,7 +1279,7 @@ mod tests {
         assert_eq!(second.visible.get("task-slot-2"), Some(&false));
         assert_eq!(
             second.texts.get("task-slot-1-label").map(String::as_str),
-            Some("second-app")
+            Some("")
         );
     }
 
@@ -1308,9 +1326,7 @@ mod tests {
                 .unwrap()
                 .row,
         ));
-        assert_eq!(doc.texts.len(), 2);
-        assert_eq!(doc.texts["task-slot-1-label"], "browser");
-        assert_eq!(doc.texts["task-slot-2-label"], "editor");
+        assert_eq!(doc.texts.len(), 0);
         assert_eq!(doc.images, ["task-slot-1-icon", "task-slot-2-icon"]);
         assert_eq!(doc.visible.len(), 0);
         assert_eq!(doc.fills.len(), 0);

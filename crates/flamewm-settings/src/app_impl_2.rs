@@ -882,13 +882,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
-    pub(crate) fn set_taskbar_size(&mut self, direction: i8) -> Result<(), String> {
-        let height = self.integer_setting("taskbarHeight")?;
-        let sizes = [34_i64, 44, 52, 64, 72];
-        let height = cycle_value(&sizes, height, direction) as u16;
-        self.submit_job(SettingsJob::SetTaskbarHeight(height), JobFollow::None)
-    }
-
     /// Steps `fontFamily` through every installed family (`step` 1 = next, -1 = previous), wrapping.
     pub(crate) fn step_font_family(&mut self, step: i8) -> Result<(), String> {
         let current = self.text_setting("fontFamily")?;

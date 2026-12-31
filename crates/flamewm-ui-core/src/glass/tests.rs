@@ -635,6 +635,7 @@ mod surface_opacity_mapping_tests {
         let snapshot = snapshot(&[
             ("surfaceCustom", SettingValue::Boolean(true)),
             ("surfaceOpacity", SettingValue::Percent(67)),
+            ("surfaceColor", SettingValue::Text("#00ff00".into())),
             ("glassOpacityPercent", SettingValue::Percent(75)),
         ]);
         assert_eq!(
@@ -654,6 +655,35 @@ mod surface_opacity_mapping_tests {
         assert_eq!(
             appearance_from_settings(&snapshot).glass_opacity_percent,
             75
+        );
+    }
+
+    #[test]
+    fn popup_and_dock_material_composite_identically_over_green() {
+        let snapshot = snapshot(&[
+            ("surfaceCustom", SettingValue::Boolean(true)),
+            ("surfaceOpacity", SettingValue::Percent(67)),
+            ("glassOpacityPercent", SettingValue::Percent(75)),
+        ]);
+        let popup = surface_fill(&snapshot);
+        let dock = crate::surface::dock_fill(&snapshot);
+        let composite = |fill: crate::surface::SurfaceFill| {
+            let alpha = u32::from(fill.alpha);
+            let channel = |foreground: u8, background: u8| {
+                (u32::from(foreground) * alpha + u32::from(background) * (255 - alpha) + 127) / 255
+            };
+            [
+                channel(((fill.rgb >> 16) & 0xff) as u8, 0),
+                channel(((fill.rgb >> 8) & 0xff) as u8, 255),
+                channel((fill.rgb & 0xff) as u8, 0),
+            ]
+        };
+        assert_eq!(popup, dock);
+        assert_eq!(composite(popup), composite(dock));
+        let [r, g, b] = composite(popup);
+        assert!(
+            g > r && g > b,
+            "green stays the dominant channel through the tint"
         );
     }
 }

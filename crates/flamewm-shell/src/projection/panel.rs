@@ -794,6 +794,8 @@ pub struct TaskbarItems {
     pub pinned_apps: bool,
     /// `taskbarShowWindowTitle`: the focused window title follows the task slots.
     pub window_title: bool,
+    /// `taskbarShowAppNames`: titles render beside task icons.
+    pub app_names: bool,
     /// `taskbarSingleRowWorkspaces`: the pager draws one row instead of two.
     pub single_row_workspaces: bool,
     /// `taskbarShowDesktopButton`: the show-desktop strip at the bar end.
@@ -831,6 +833,7 @@ impl Default for TaskbarItems {
             start_button: true,
             pinned_apps: true,
             window_title: false,
+            app_names: false,
             single_row_workspaces: false,
             desktop_button: true,
             activities: true,
@@ -998,7 +1001,17 @@ pub(crate) fn project_panel(
                 IconSize::new(icon_px, icon_px),
             )?;
             document.image_rgb8(&icon_id, icon)?;
-            document.text_ref(&label_id, label)?;
+            let title = state
+                .window
+                .and_then(|reference| {
+                    snapshot
+                        .windows
+                        .iter()
+                        .find(|window| window.reference == reference)
+                })
+                .map_or(label, |window| window.title.as_str());
+            document.text_ref(&label_id, if view.items.app_names { title } else { "" })?;
+            document.visible(&label_id, view.items.app_names && !title.is_empty())?;
             document.visible(&line_id, state.running)?;
             document.background_clear(slot_id)?;
             if state.unresponsive {
@@ -1020,7 +1033,12 @@ pub(crate) fn project_panel(
             view.items.activities && states.get(index).is_some(),
         )?;
     }
-    project_task_slots_extent(document, rendered + usize::from(overflow > 0), vertical)?;
+    project_task_slots_extent(
+        document,
+        rendered + usize::from(overflow > 0),
+        vertical,
+        view.items.app_names,
+    )?;
     project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;
 
@@ -1225,10 +1243,27 @@ pub(crate) fn project_task_slots_extent(
     document: &mut impl UiDocumentAccess,
     rendered: usize,
     vertical: bool,
+    app_names: bool,
 ) -> Result<(), String> {
     let factor = taskbar_scale::factor();
-    let run = taskbar_scale::task_slots_width(rendered, TASK_SLOT_WIDTH, factor);
+    let slot_width = if app_names && !vertical {
+        (600.0 / rendered.max(1) as f32).clamp(TASK_SLOT_WIDTH, 150.0)
+    } else {
+        TASK_SLOT_WIDTH
+    };
+    let run = taskbar_scale::task_slots_width(rendered, slot_width, factor);
     let cross = taskbar_scale::node_height(factor);
+    for slot in PanelView::TASK_SLOT_IDS {
+        document.size(
+            slot,
+            if vertical { cross } else { scaled(slot_width) },
+            if vertical {
+                scaled(TASK_SLOT_WIDTH)
+            } else {
+                taskbar_scale::inner_node_height(factor)
+            },
+        )?;
+    }
     if vertical {
         document.size("task-slots", cross, run)
     } else {

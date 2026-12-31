@@ -425,7 +425,12 @@ impl ExplorerApp {
             .enumerate()
             .take(flamewm_explorer::scroll::painted_slots(rows))
         {
-            if let Some(entry) = self.entry_at(flamewm_explorer::row_slot_index(origin, slot)) {
+            let index = if self.view_mode == prefs::ViewMode::Thumbnails {
+                isize::try_from(origin + slot).unwrap_or(isize::MAX)
+            } else {
+                flamewm_explorer::row_slot_index(origin, slot)
+            };
+            if let Some(entry) = self.entry_at(index) {
                 *flag = tab.selected_paths.contains(&entry.path);
             }
         }
@@ -587,13 +592,18 @@ impl ExplorerApp {
                 self.menu_overflow = false;
                 self.context_place = None;
             }
-            // A press outside the address and search fields blurs them like Escape: nothing is committed or navigated.
+            // A nonempty search is applied on blur; an empty one simply collapses to its icon.
             if matches!(
                 self.edit,
                 Some(EditMode::Path | EditMode::Search | EditMode::Select | EditMode::BulkRename)
             ) && !action.starts_with("explorer.address")
                 && !action.starts_with("explorer.search")
             {
+                if matches!(self.edit, Some(EditMode::Search)) && !self.field.text.is_empty() {
+                    let query = self.field.text.clone();
+                    self.edit = None;
+                    self.start_search(query);
+                }
                 self.edit = None;
                 self.bulk_rename = None;
                 self.context_place = None;
@@ -699,11 +709,26 @@ impl ExplorerApp {
         // Wheel notches arrive as the render layer's "scroll" action; text is "dx,dy" with dy<0 for up.
         if action == "scroll" {
             let dy = wheel_dy(e);
+            if e.ctrl_down()
+                && e.inside
+                && dy != 0.0
+                && (SIDEBAR_WIDTH..self.window.0).contains(&e.x)
+            {
+                if dy < 0.0 && self.view_mode == prefs::ViewMode::Details {
+                    self.set_view_mode(prefs::ViewMode::Thumbnails);
+                } else if dy > 0.0 && self.view_mode == prefs::ViewMode::Thumbnails {
+                    self.set_view_mode(prefs::ViewMode::Details);
+                }
+                return;
+            }
             if e.inside && dy != 0.0 && (SIDEBAR_WIDTH..self.window.0).contains(&e.x) {
                 let rows = self.visible_rows();
-                self.model
-                    .tab_mut()
-                    .scroll_by(dy.signum() as isize * WHEEL_ROWS, rows);
+                let step = if self.view_mode == prefs::ViewMode::Thumbnails {
+                    WHEEL_ROWS * self.grid_columns() as isize
+                } else {
+                    WHEEL_ROWS
+                };
+                self.model.tab_mut().scroll_by(dy.signum() as isize * step, rows);
             }
             return;
         }
@@ -875,28 +900,17 @@ impl ExplorerApp {
                     self.last_click = None;
                     self.context = None;
                 } else if e.button == 1 {
-                    // A second press inside the Mouse window opens; a slower one, within one more
-                    // second, starts rename. Both windows follow `pointerDoubleClickMs`.
+                    // A second press inside the configured double-click window opens the item.
                     let window = self.double_click;
                     let double_click = self.model.tab().selected_paths.len() == 1
                         && self
                             .last_click
                             .as_ref()
                             .is_some_and(|(prev, t)| prev == &path && t.elapsed() < window);
-                    let slow_second_click = self.model.tab().selected_paths.len() == 1
-                        && self.model.tab().selected_paths.contains(&path)
-                        && self.last_click.as_ref().is_some_and(|(prev, t)| {
-                            prev == &path
-                                && (window..window + Duration::from_millis(1000))
-                                    .contains(&t.elapsed())
-                        });
                     self.model.tab_mut().select_one(path.clone());
                     if double_click {
                         self.last_click = None;
                         self.open(&path);
-                    } else if slow_second_click {
-                        self.last_click = None;
-                        self.action_menu("rename");
                     } else {
                         self.context = None;
                         self.last_click = Some((path, Instant::now()));
@@ -940,6 +954,10 @@ impl ExplorerApp {
             return;
         }
         if let Some(cmd) = action.strip_prefix("explorer.menu.") {
+            if cmd == "viewmode" {
+                self.view_menu_open = !self.view_menu_open;
+                return;
+            }
             // The row's label is the Shift state the menu last showed; the click's own Shift state must
             // agree before the permanent delete runs. The click's state then becomes the current one.
             let shown_permanent = self.menu_shift.held();
@@ -994,8 +1012,10 @@ impl ExplorerApp {
             "explorer.sort.size" => self.sort_by(Column::Size),
             "explorer.sort.modified" => self.sort_by(Column::Modified),
             "explorer.sort.kind" => self.sort_by(Column::Type),
-            "explorer.view.icons" => self.set_view_mode(prefs::ViewMode::Icons),
-            "explorer.view.compact" => self.set_view_mode(prefs::ViewMode::Compact),
+            "explorer.view.thumbnails" => {
+                self.set_view_mode(prefs::ViewMode::Thumbnails);
+                self.view_menu_open = false;
+            }
             "explorer.view.details" => self.set_view_mode(prefs::ViewMode::Details),
             "explorer.menu" => {
                 // The overflow button toggles: a second click on it closes the menu.
@@ -1278,6 +1298,11 @@ impl ExplorerApp {
                 return;
             }
             if name == "escape" {
+                if matches!(edit, EditMode::Search) {
+                    self.clear_search();
+                    self.model.tab_mut().search.clear();
+                    self.search_text.clear();
+                }
                 self.edit = None;
                 self.rename_target = None;
                 self.bulk_rename = None;
@@ -1435,7 +1460,14 @@ impl ExplorerApp {
                     .map(|row| (path, row))
             });
             if let Some((path, row)) = selected {
-                self.open_entry_context(path, x, top + (row as f32 + 0.5) * ROW_HEIGHT, shift);
+                let y = if self.view_mode == prefs::ViewMode::Thumbnails {
+                    let index = self.origin(self.visible_rows()) + row;
+                    let (_, y) = cell_rect(index, self.grid_columns(), self.origin(self.visible_rows()), top);
+                    y + GRID_CELL_HEIGHT * 0.5
+                } else {
+                    top + (row as f32 + 0.5) * ROW_HEIGHT
+                };
+                self.open_entry_context(path, x, y, shift);
             } else {
                 self.open_background_context(x, top + 8.0);
             }
@@ -1601,6 +1633,10 @@ impl ExplorerApp {
             "z" if ctrl && shift => self.history_last(false),
             "z" if ctrl => self.history_last(true),
             "y" if ctrl => self.history_last(false),
+            "left" if self.view_mode == prefs::ViewMode::Thumbnails => self.step_selection(-1, shift),
+            "right" if self.view_mode == prefs::ViewMode::Thumbnails => self.step_selection(1, shift),
+            "up" if self.view_mode == prefs::ViewMode::Thumbnails => self.step_grid_selection(false, shift),
+            "down" if self.view_mode == prefs::ViewMode::Thumbnails => self.step_grid_selection(true, shift),
             "up" => self.step_selection(-1, shift),
             "down" => self.step_selection(1, shift),
             // PageUp, PageDown, Home and End have no named keysym in the UI key table, so they arrive as Keysym(0x...).
@@ -1693,6 +1729,20 @@ impl ExplorerApp {
             .unwrap_or(0);
         let next = (current as isize + delta).clamp(0, count as isize - 1) as usize;
         self.select_index(next, extend);
+    }
+
+    fn step_grid_selection(&mut self, down: bool, extend: bool) {
+        let tab = self.model.tab();
+        let count = tab.filtered_count();
+        if count == 0 { return; }
+        let current = self.selected().as_ref().and_then(|path| tab.visible_index_of(path)).unwrap_or(0);
+        let columns = self.grid_columns();
+        let target = if down {
+            current.saturating_add(columns).min(count - 1)
+        } else {
+            current.saturating_sub(columns)
+        };
+        self.select_index(target, extend);
     }
 
     /// Select the filtered row at `index` and scroll the window just enough to show it.
@@ -2265,11 +2315,12 @@ impl ExplorerApp {
             }
             // A decode that finished after the grace dropped the cache is not cached: a covered window holds no
             // pixels. Its key leaves the pending set, so the uncover projection requests it again.
-            WorkerResult::Thumbnail { key, pixels } => {
+            WorkerResult::Thumbnail { key, edge, pixels } => {
                 let mut cache = self.thumbs.borrow_mut();
                 if self.hidden.is_dropped() {
                     cache.discard(&key);
                 } else {
+                    let _ = edge;
                     cache.complete(key, pixels);
                 }
             }

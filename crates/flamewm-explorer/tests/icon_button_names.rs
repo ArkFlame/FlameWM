@@ -18,6 +18,7 @@ fn explorer_icon_only_buttons_have_accessible_names() {
         ("nav-up", "Up"),
         ("nav-refresh", "Refresh"),
         ("menu-toggle", "Menu"),
+        ("search-toggle", "Search"),
         ("search-clear", "Clear search"),
     ] {
         let tag = html

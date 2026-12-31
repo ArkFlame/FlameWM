@@ -962,6 +962,7 @@ dependencies = [
  "flamewm-ui-document",
  "flamewm-ui-x11",
  "inotify",
+ "png",
  "rustix 1.1.6",
 ]
 

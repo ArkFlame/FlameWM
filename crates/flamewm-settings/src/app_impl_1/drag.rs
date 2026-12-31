@@ -156,9 +156,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         ))
     }
 
-    /// Drag of a stepped integer slider (`INTEGER_SLIDERS`): the same contract as the animation
-    /// speed. The pill, fill and thumb follow each motion from the preview, the write is coalesced,
-    /// and the release settles once.
+    /// Drag of a stepped integer slider (`INTEGER_SLIDERS`). Values follow each motion; writes are
+    /// coalesced except taskbar size, which previews locally and commits only on release.
     pub(crate) fn handle_integer_slider_drag(
         &mut self,
         slider: &'static IntegerSlider,
@@ -186,7 +185,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if event.phase == UiActionPhase::Motion {
             self.error = None;
             self.drag_preview = Some((slider.key, value));
-            if changed && self.drag_write_due(slider.key) {
+            if slider.key != "taskbarHeight" && changed && self.drag_write_due(slider.key) {
                 self.write_drag_value(slider.key, SettingValue::Integer(value))?;
             }
             return project_slider(
@@ -200,7 +199,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         self.drag_preview = None;
         let sent = self.drag_write.take().is_some();
-        let write = if drag_release_writes(changed, sent) {
+        let write = if slider.key == "taskbarHeight" {
+            self.submit_job(
+                SettingsJob::SetTaskbarHeight(
+                    u16::try_from(value).map_err(|_| "taskbar size out of range")?,
+                ),
+                JobFollow::None,
+            )
+        } else if drag_release_writes(changed, sent) {
             self.release_drag_write(slider.key, value, SettingValue::Integer(value))
         } else {
             Ok(())

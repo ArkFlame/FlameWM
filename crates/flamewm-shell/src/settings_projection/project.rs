@@ -203,10 +203,11 @@ pub(super) fn dock_pill_alpha(snapshot: &SettingsSnapshot) -> Option<u8> {
     {
         return None;
     }
-    // The sampled fill alpha itself, not a percent round-trip: alpha_percent(191) at the
-    // 75% default reads back 75%, and ceiling that to alpha paints 192, one step above
-    // the opacity the backdrop was sampled at.
-    Some(super::glass::surface_glass(snapshot).0.a)
+    let opacity = match snapshot.values.get("dock.surfaceOpacity") {
+        Some(flamewm_api::settings::SettingValue::Percent(value)) => (*value).min(100),
+        _ => 75,
+    };
+    Some(((u16::from(opacity) * 255 + 50) / 100) as u8)
 }
 
 pub(super) fn taskbar_fill(snapshot: &SettingsSnapshot) -> UiColor {

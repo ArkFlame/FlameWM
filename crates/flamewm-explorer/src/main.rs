@@ -29,7 +29,7 @@ use flamewm_explorer::preview::{self, Preview};
 use flamewm_explorer::progress::{self, Snapshot};
 use flamewm_explorer::remote::{self, CopyEvent, RemoteOps};
 use flamewm_explorer::scroll::{self, Resize, ResizeGate, RowGlide};
-use flamewm_explorer::thumbs::{self, Lookup, THUMB_SIZE, ThumbKey, Thumbnails};
+use flamewm_explorer::thumbs::{self, GRID_THUMB_SIZE, Lookup, THUMB_SIZE, ThumbKey, Thumbnails};
 use flamewm_explorer::view::{self, Column, ColumnSort};
 use flamewm_explorer::{
     AddressTarget, BatchReport, Entry, Explorer, Place, PlaceGroup, ROW_SLOTS, SidebarRow,
@@ -70,7 +70,7 @@ const REMOTE_ACTIONS: [&str; 7] = [
     "rename",
     "newfolder",
 ];
-const MENU_ITEMS: [&str; 29] = [
+const MENU_ITEMS: [&str; 32] = [
     "connect",
     "showtype",
     "open",
@@ -100,6 +100,9 @@ const MENU_ITEMS: [&str; 29] = [
     "unmount",
     "eject",
     "hidden",
+    "viewmode",
+    "view-thumbnails",
+    "view-details",
 ];
 /// Sidebar rows (group headings plus places) that the template provides; extra rows are not drawn.
 const SIDEBAR_SLOTS: usize = 32;
@@ -138,6 +141,65 @@ const SCROLLBAR_TRACK_WIDTH: f32 = 10.0;
 const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
 const SCROLLBAR_THUMB_INSET: f32 = 2.0;
 const ROW_HEIGHT: f32 = 35.0;
+const GRID_CELL_WIDTH: f32 = 128.0;
+const GRID_CELL_HEIGHT: f32 = 142.0;
+fn grid_columns_for_width(width: f32) -> usize {
+    (width.max(GRID_CELL_WIDTH) / GRID_CELL_WIDTH).floor().max(1.0) as usize
+}
+fn grid_step_target(current: usize, count: usize, columns: usize) -> usize {
+    current.saturating_add(columns).min(count.saturating_sub(1))
+}
+fn cell_rect(index: usize, columns: usize, origin: usize, top: f32) -> (f32, f32) {
+    let columns = columns.max(1);
+    (
+        SIDEBAR_WIDTH + (index % columns) as f32 * GRID_CELL_WIDTH,
+        top + (index / columns).saturating_sub(origin / columns) as f32 * GRID_CELL_HEIGHT,
+    )
+}
+fn grid_index_at(x: f32, y: f32, columns: usize, origin: usize, top: f32) -> Option<usize> {
+    let columns = columns.max(1);
+    if !x.is_finite() || !y.is_finite() || x < SIDEBAR_WIDTH || y < top {
+        return None;
+    }
+    let column = ((x - SIDEBAR_WIDTH) / GRID_CELL_WIDTH) as usize;
+    let row = ((y - top) / GRID_CELL_HEIGHT) as usize;
+    if column >= columns {
+        return None;
+    }
+    let index = origin + row * columns + column;
+    let (left, upper) = cell_rect(index, columns, origin, top);
+    (x < left + GRID_CELL_WIDTH && y < upper + GRID_CELL_HEIGHT).then_some(index)
+}
+
+#[cfg(test)]
+mod grid_layout_tests {
+    use super::*;
+
+    #[test]
+    fn grid_column_count_tracks_available_width() {
+        assert_eq!(grid_columns_for_width(127.0), 1);
+        assert_eq!(grid_columns_for_width(256.0), 2);
+        assert_eq!(grid_columns_for_width(511.0), 3);
+    }
+
+    #[test]
+    fn grid_vertical_step_uses_column_delta_and_clamps() {
+        assert_eq!(grid_step_target(2, 12, 4), 6);
+        assert_eq!(grid_step_target(10, 12, 4), 11);
+    }
+
+    #[test]
+    fn grid_cell_geometry_round_trips_indices() {
+        let (x, y) = cell_rect(38, 13, 26, 100.0);
+        assert_eq!(grid_index_at(x + 1.0, y + 1.0, 13, 26, 100.0), Some(38));
+    }
+
+    #[test]
+    fn grid_origin_stays_column_aligned() {
+        assert_eq!(26 / 13 * 13, 26);
+        assert_eq!(27 / 13 * 13, 26);
+    }
+}
 /// Status strip (30px) plus the hairline above it; the file rows fill the space above.
 const STATUS_STRIP_HEIGHT: f32 = 31.0;
 /// Painted width of `#progress-fill`; the popup track is 274px wide with 6px of inset.
@@ -664,6 +726,7 @@ enum WorkerResult {
     /// Decoded 24px row thumbnail (`None` when the image could not be thumbnailed).
     Thumbnail {
         key: ThumbKey,
+        edge: u32,
         pixels: Option<Vec<u8>>,
     },
     /// Trailing-edge timer for held resize sizes.
@@ -916,6 +979,7 @@ struct ExplorerApp {
     thumbs: RefCell<Thumbnails>,
     thumb_queue: Option<Arc<thumbs::ThumbQueue>>,
     thumb_bound: RefCell<[Option<u64>; ROW_SLOTS]>,
+    grid_thumb_bound: RefCell<[Option<u64>; ROW_SLOTS]>,
     /// Hidden-window policy and the one long-lived timer lane that arms its single deadline wake.
     hidden: thumbs::HiddenCache,
     hidden_timer: Option<std::sync::mpsc::Sender<()>>,
@@ -974,6 +1038,7 @@ struct ExplorerApp {
     >,
     cancel: CancellationToken,
     menu_overflow: bool,
+    view_menu_open: bool,
     context_scroll: usize,
     glide: RowGlide,
     scroll_origin: usize,

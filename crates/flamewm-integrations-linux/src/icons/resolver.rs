@@ -8,6 +8,32 @@ use super::decode::{
 };
 use super::*;
 
+fn application_icon_alias(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        // Older Prism Launcher desktop entries still ship this icon name;
+        // current icon themes publish it under the desktop application's id.
+        "io.mrarm.mcpelauncher" => Some("org.prismlauncher.PrismLauncher"),
+        _ => None,
+    }
+}
+
+fn application_icon_names(name: &str) -> Vec<String> {
+    let mut names = vec![name.to_owned()];
+    let lowered = name.to_ascii_lowercase();
+    if lowered != name {
+        names.push(lowered.clone());
+    }
+    if let Some(alias) = application_icon_alias(name) {
+        names.push(alias.to_owned());
+    }
+    if let Some(id) = lowered.strip_prefix("steam_app_") {
+        if !id.is_empty() {
+            names.push(format!("steam_icon_{id}"));
+        }
+    }
+    names
+}
+
 impl IconResolver {
     #[must_use]
     pub fn new(
@@ -490,8 +516,17 @@ impl IconResolver {
         request: &IconRequest,
         size: IconSize,
     ) -> Result<Rgba8Raster, IconError> {
-        let candidates = self.theme_candidates(request, size);
-        self.resolve_application_candidates(&candidates, size)
+        let IconRequest::Name(name) = request else {
+            return self.application_miss(None);
+        };
+        for candidate_name in application_icon_names(name) {
+            let candidate_request = IconRequest::Name(candidate_name);
+            let candidates = self.theme_candidates(&candidate_request, size);
+            if let Ok(raster) = self.resolve_application_candidates(&candidates, size) {
+                return Ok(raster);
+            }
+        }
+        self.application_miss(None)
     }
 
     fn resolve_semantic_name(

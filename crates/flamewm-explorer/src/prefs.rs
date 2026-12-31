@@ -12,24 +12,21 @@ use crate::view::{Column, ColumnSort};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
     #[default]
-    Icons,
-    Compact,
+    Thumbnails,
     Details,
 }
 
 impl ViewMode {
     fn key(self) -> &'static str {
         match self {
-            Self::Icons => "icons",
-            Self::Compact => "compact",
+            Self::Thumbnails => "thumbnails",
             Self::Details => "details",
         }
     }
 
     fn parse(value: &str) -> Option<Self> {
         match value {
-            "icons" => Some(Self::Icons),
-            "compact" => Some(Self::Compact),
+            "thumbnails" | "icons" | "compact" => Some(Self::Thumbnails),
             "details" => Some(Self::Details),
             _ => None,
         }
@@ -54,7 +51,7 @@ impl Default for Prefs {
         Self {
             show_hidden: false,
             show_type: false,
-            view_mode: ViewMode::Icons,
+            view_mode: ViewMode::Thumbnails,
             col_modified: 120,
             col_size: 100,
             col_kind: 130,
@@ -345,12 +342,18 @@ mod tests {
         let parsed = parse("col_size = wide\nshow_type = true");
         assert_eq!(parsed.col_size, Prefs::default().col_size);
         assert!(parsed.show_type);
-        assert_eq!(parse("view_mode = invalid").view_mode, ViewMode::Icons);
+        assert_eq!(parse("view_mode = invalid").view_mode, ViewMode::Thumbnails);
+        for legacy in ["icons", "compact"] {
+            assert_eq!(
+                parse(&format!("view_mode = {legacy}")).view_mode,
+                ViewMode::Thumbnails
+            );
+        }
     }
 
     #[test]
     fn view_mode_round_trips_and_merges_between_windows() {
-        for mode in [ViewMode::Icons, ViewMode::Compact, ViewMode::Details] {
+        for mode in [ViewMode::Thumbnails, ViewMode::Details] {
             let prefs = Prefs {
                 view_mode: mode,
                 ..Prefs::default()

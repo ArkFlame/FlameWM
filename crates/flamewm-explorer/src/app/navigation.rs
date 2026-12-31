@@ -178,7 +178,13 @@ impl ExplorerApp {
 
     /// First window row of the visible rows (search results while they show, else the folder).
     pub(crate) fn origin(&self, rows: usize) -> usize {
-        self.model.tab().window_start(rows)
+        let origin = self.model.tab().window_start(rows);
+        if self.view_mode == prefs::ViewMode::Thumbnails {
+            let columns = self.grid_columns();
+            origin.saturating_add(columns - 1) / columns * columns
+        } else {
+            origin
+        }
     }
 
     /// Visible row `index`: a shown search result, else the folder row.
@@ -192,8 +198,19 @@ impl ExplorerApp {
     /// window (`row_slot_index`). A taller window would leave its last rows with no node to paint or hit.
     pub(crate) fn visible_rows(&self) -> usize {
         let bottom = self.window.1 - STATUS_STRIP_HEIGHT;
-        let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / ROW_HEIGHT).floor();
-        fit.clamp(1.0, flamewm_explorer::scroll::max_window_rows() as f32) as usize
+        if self.view_mode == prefs::ViewMode::Thumbnails {
+            let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / GRID_CELL_HEIGHT)
+                .floor()
+                .max(1.0) as usize;
+            (fit * self.grid_columns()).min(ROW_SLOTS)
+        } else {
+            let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / ROW_HEIGHT).floor();
+            fit.clamp(1.0, flamewm_explorer::scroll::max_window_rows() as f32) as usize
+        }
+    }
+
+    pub(crate) fn grid_columns(&self) -> usize {
+        grid_columns_for_width(self.window.0 - SIDEBAR_WIDTH)
     }
 
     /// Sorts by `column` (clicking the active column flips direction) and remembers the choice for the
@@ -524,10 +541,13 @@ impl ExplorerApp {
     /// Entry behind DOM row `explorer.row.<slot>`. Paint places slot k at listing row `origin + k - OVERSCAN_ROWS`
     /// (the overscan band sits above the window), so hit-testing must use the same mapping.
     pub(crate) fn row_entry(&self, slot: usize) -> Option<&Entry> {
-        self.entry_at(flamewm_explorer::row_slot_index(
-            self.origin(self.visible_rows()),
-            slot,
-        ))
+        let origin = self.origin(self.visible_rows());
+        let index = if self.view_mode == prefs::ViewMode::Thumbnails {
+            isize::try_from(origin.checked_add(slot)?).ok()?
+        } else {
+            flamewm_explorer::row_slot_index(origin, slot)
+        };
+        self.entry_at(index)
     }
 
     pub(crate) fn chosen(&self, slot: usize) -> Option<&Entry> {
@@ -548,11 +568,22 @@ impl ExplorerApp {
             return None;
         }
         let top = list_top(self.model.tabs.len() > 1);
-        if y < top || y >= top + ROW_HEIGHT * self.visible_rows() as f32 {
-            return None;
-        }
-        let slot = ((y - top) / ROW_HEIGHT) as usize;
-        self.chosen(slot)
+        let rows = self.visible_rows();
+        let origin = self.origin(rows);
+        let index = if self.view_mode == prefs::ViewMode::Thumbnails {
+            let columns = self.grid_columns();
+            let index = grid_index_at(x, y, columns, origin, top)?;
+            if index >= origin + rows {
+                return None;
+            }
+            index
+        } else {
+            if y < top || y >= top + ROW_HEIGHT * rows as f32 {
+                return None;
+            }
+            origin + ((y - top) / ROW_HEIGHT) as usize
+        };
+        self.entry_at(isize::try_from(index).ok()?)
             .filter(|entry| entry.directory)
             .map(|entry| entry.path.clone())
     }

@@ -10,7 +10,7 @@
 //! failure so the UI keeps the type icon in the slot.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Take};
+use std::io::{Read, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,9 +23,14 @@ use flamewm_image_core::{
 
 use crate::{Entry, appicon};
 
+mod folder;
+mod video;
+
 /// Edge length of a row thumbnail in pixels. Matches the `.row-ico` box in `ui/explorer/explorer.css`
 /// (18 px) so the thumbnail and the type icon occupy the same slot and never shift the name cell.
 pub const THUMB_SIZE: u32 = 18;
+/// Edge length used by the explorer's large thumbnail grid.
+pub const GRID_THUMB_SIZE: u32 = 96;
 /// Larger files are never read for a thumbnail.
 pub const MAX_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
 /// Images above this many pixels are skipped before decoding, bounding the RGBA decode buffer to about 100 MB.
@@ -45,6 +50,327 @@ pub const FAILURE_CAPACITY: usize = 4096;
 pub const HIDDEN_CACHE_GRACE: Duration = Duration::from_secs(30);
 /// Alpha at or above this value counts as a visible pixel; anything less is an invisible thumbnail.
 pub const MIN_VISIBLE_ALPHA: u8 = 8;
+/// Shared freedesktop thumbnail cache rooted in the user's cache directory.
+#[derive(Clone, Debug)]
+pub struct DiskThumbCache {
+    root: PathBuf,
+}
+
+impl DiskThumbCache {
+    /// Uses `$XDG_CACHE_HOME/thumbnails` or `$HOME/.cache/thumbnails`.
+    #[must_use]
+    pub fn user_cache() -> Option<Self> {
+        let root = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".cache"))
+            })?
+            .join("thumbnails");
+        Some(Self { root })
+    }
+
+    /// Looks up a valid shared thumbnail. Filesystem work belongs on a worker thread.
+    pub fn load(&self, key: &ThumbKey) -> Option<Option<Vec<u8>>> {
+        let uri = file_uri(&key.path)?;
+        let name = format!("{}.png", md5_hex(uri.as_bytes()));
+        let failed = self.root.join("fail/flamewm").join(&name);
+        if let Ok(bytes) = fs::read(failed)
+            && png_text_metadata(&bytes).is_some_and(|metadata| {
+                metadata.get("Thumb::URI") == Some(&uri)
+                    && metadata.get("Thumb::MTime") == mtime_seconds(key).as_ref()
+            })
+        {
+            return Some(None);
+        }
+        let path = self.root.join("normal").join(name);
+        let bytes = fs::read(path).ok()?;
+        let metadata = png_text_metadata(&bytes)?;
+        if metadata.get("Thumb::URI")? != &uri
+            || metadata.get("Thumb::MTime")? != &mtime_seconds(key)?
+        {
+            return None;
+        }
+        let image = flamewm_image_core::png::decode(&bytes).ok()?;
+        if image.width != THUMB_SIZE || image.height != THUMB_SIZE {
+            return None;
+        }
+        Some(visible_canvas(&image.pixels).then_some(image.pixels))
+    }
+
+    /// Atomically writes a successful thumbnail or a freedesktop failure marker.
+    pub fn store(&self, key: &ThumbKey, pixels: Option<&[u8]>) {
+        let Some(uri) = file_uri(&key.path) else {
+            return;
+        };
+        let Some(mtime) = mtime_seconds(key) else {
+            return;
+        };
+        let directory = self.root.join(if pixels.is_some() {
+            "normal"
+        } else {
+            "fail/flamewm"
+        });
+        if fs::create_dir_all(&directory).is_err() {
+            return;
+        }
+        let name = format!("{}.png", md5_hex(uri.as_bytes()));
+        let destination = directory.join(name);
+        let opposite = self
+            .root
+            .join(if pixels.is_some() {
+                "fail/flamewm"
+            } else {
+                "normal"
+            })
+            .join(destination.file_name().unwrap_or_default());
+        let Some(bytes) = encode_disk_thumbnail(&uri, &mtime, pixels) else {
+            return;
+        };
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary = directory.join(format!(
+            ".{}.{}.{}.tmp",
+            std::process::id(),
+            nonce,
+            md5_hex(key.path.to_string_lossy().as_bytes())
+        ));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &destination)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        } else {
+            let _ = fs::remove_file(opposite);
+        }
+    }
+}
+
+fn mtime_seconds(key: &ThumbKey) -> Option<String> {
+    key.modified?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_secs().to_string())
+}
+
+fn file_uri(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let bytes = path.to_str()?.as_bytes();
+    let mut uri = String::from("file://");
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(byte) {
+            uri.push(char::from(*byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    Some(uri)
+}
+
+fn png_text_metadata(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut result = HashMap::new();
+    let mut at = 8usize;
+    while at.checked_add(12)? <= bytes.len() {
+        let length = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        let end = at.checked_add(12)?.checked_add(length)?;
+        let payload = bytes.get(at + 8..at + 8 + length)?;
+        if kind == b"tEXt" {
+            if let Some(split) = payload.iter().position(|byte| *byte == 0) {
+                result.insert(
+                    String::from_utf8(payload[..split].to_vec()).ok()?,
+                    String::from_utf8(payload[split + 1..].to_vec()).ok()?,
+                );
+            }
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        at = end;
+    }
+    Some(result)
+}
+
+fn encode_disk_thumbnail(uri: &str, mtime: &str, pixels: Option<&[u8]>) -> Option<Vec<u8>> {
+    let (width, height, data) = pixels.map_or((1, 1, &[0, 0, 0, 0][..]), |data| {
+        (THUMB_SIZE, THUMB_SIZE, data)
+    });
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .add_text_chunk("Thumb::URI".into(), uri.into())
+            .ok()?;
+        encoder
+            .add_text_chunk("Thumb::MTime".into(), mtime.into())
+            .ok()?;
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(data).ok()?;
+    }
+    Some(bytes)
+}
+
+/// RFC 1321 MD5 for freedesktop filenames; this is an identifier, not a security primitive.
+fn md5_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let mut data = input.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bits.to_le_bytes());
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for block in data.chunks_exact(64) {
+        let mut words = [0u32; 16];
+        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let next = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(words[g])
+                .rotate_left(S[i])
+                .wrapping_add(b);
+            (a, b, c, d) = (d, next, b, c);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    state
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod disk_cache_tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc_1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn freedesktop_metadata_round_trips_and_checks_uri_and_mtime() {
+        let bytes = encode_disk_thumbnail(
+            "file:///tmp/a%20b.png",
+            "42",
+            Some(&[255; (THUMB_SIZE * THUMB_SIZE * 4) as usize]),
+        )
+        .expect("encode PNG");
+        let metadata = png_text_metadata(&bytes).expect("PNG metadata");
+        assert_eq!(
+            metadata.get("Thumb::URI").map(String::as_str),
+            Some("file:///tmp/a%20b.png")
+        );
+        assert_eq!(metadata.get("Thumb::MTime").map(String::as_str), Some("42"));
+    }
+}
 /// Front bytes probed before the rest of a source is read. Every container this pipeline accepts
 /// advertises its canvas near the front, so an oversized source is refused without reading it whole.
 const HEADER_BYTES: usize = 64 * 1024;
@@ -62,13 +388,18 @@ pub enum ThumbFormat {
     Ico,
     /// `.desktop` launcher: the app icon named by its own `Icon=` metadata.
     Desktop,
+    /// Video frame extracted by the thumbnail worker.
+    Video,
 }
 
 impl ThumbFormat {
     /// Formats whose bytes are an image the pipeline can decode directly.
     #[must_use]
     pub fn is_image(self) -> bool {
-        !matches!(self, Self::Desktop)
+        matches!(
+            self,
+            Self::Raster(_) | Self::Svg | Self::SvgIcon | Self::Ico
+        )
     }
 }
 
@@ -83,10 +414,10 @@ impl ThumbKey {
     /// Key for a row entry, or `None` when the entry is not a thumbnailable file.
     #[must_use]
     pub fn of(entry: &Entry) -> Option<Self> {
-        (!entry.directory && thumb_format(&entry.path).is_some()).then(|| Self {
+        (entry.directory || thumb_format(&entry.path).is_some()).then(|| Self {
             path: entry.path.clone(),
             modified: entry.modified,
-            size: entry.size,
+            size: if entry.directory { 0 } else { entry.size },
         })
     }
 }
@@ -106,6 +437,12 @@ pub fn thumb_format(path: &Path) -> Option<ThumbFormat> {
     }
     if ext.eq_ignore_ascii_case("desktop") {
         return Some(ThumbFormat::Desktop);
+    }
+    if ["mp4", "m4v", "mkv", "mov", "webm", "avi", "mpeg", "mpg"]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+    {
+        return Some(ThumbFormat::Video);
     }
     let raster = if ext.eq_ignore_ascii_case("png") {
         ImageSourceFormat::Png
@@ -319,7 +656,7 @@ pub fn probe_dimensions(bytes: &[u8], format: ThumbFormat) -> Option<(u32, u32)>
         ThumbFormat::Raster(format) => header_dimensions(bytes, format),
         ThumbFormat::Svg | ThumbFormat::SvgIcon => svg::natural_size(bytes).ok(),
         ThumbFormat::Ico => WrappedImageFormat::Ico.dimensions(bytes),
-        ThumbFormat::Desktop => None,
+        ThumbFormat::Desktop | ThumbFormat::Video => None,
     }
 }
 
@@ -341,32 +678,38 @@ pub fn fit_dimensions(width: u32, height: u32, edge: u32) -> (u32, u32) {
 /// Fits `source` into a `THUMB_SIZE` square of straight RGBA8, centred, with transparent margins.
 #[must_use]
 pub fn fit_canvas(source: &RgbaImage) -> Vec<u8> {
-    let (width, height) = fit_dimensions(source.width, source.height, THUMB_SIZE);
+    fit_canvas_at(source, THUMB_SIZE)
+}
+
+#[must_use]
+pub fn fit_canvas_at(source: &RgbaImage, edge: u32) -> Vec<u8> {
+    let (width, height) = fit_dimensions(source.width, source.height, edge);
     if (width, height) == (source.width, source.height) {
-        return centre_on_canvas(source);
+        return centre_on_canvas_at(source, edge);
     }
     let Some(scaled) = scale_rgba(source, width, height, ScaleFilter::Area) else {
         // A failed scale must never centre a source that does not fit: `centre_on_canvas` requires
         // that, so an oversized source would underflow its offsets. An empty canvas keeps the type
         // icon in the slot instead.
-        return vec![0; THUMB_SIZE as usize * THUMB_SIZE as usize * 4];
+        return vec![0; edge as usize * edge as usize * 4];
     };
     // A square source (the common photo) fits exactly: the scaled buffer already is the cached
     // canvas, so it is moved instead of allocating a second one and copying row by row.
-    if (scaled.width, scaled.height) == (THUMB_SIZE, THUMB_SIZE) {
+    if (scaled.width, scaled.height) == (edge, edge) {
         return scaled.pixels;
     }
-    centre_on_canvas(&scaled)
+    centre_on_canvas_at(&scaled, edge)
 }
 
 /// Centres `image` in a transparent `THUMB_SIZE` square; `image` must already fit.
 fn centre_on_canvas(image: &RgbaImage) -> Vec<u8> {
-    let edge = THUMB_SIZE as usize;
+    centre_on_canvas_at(image, THUMB_SIZE)
+}
+
+fn centre_on_canvas_at(image: &RgbaImage, side: u32) -> Vec<u8> {
+    let edge = side as usize;
     let mut canvas = vec![0u8; edge * edge * 4];
-    let (left, top) = (
-        (THUMB_SIZE - image.width) / 2,
-        (THUMB_SIZE - image.height) / 2,
-    );
+    let (left, top) = ((side - image.width) / 2, (side - image.height) / 2);
     let row_bytes = image.width as usize * 4;
     for y in 0..image.height as usize {
         let src = y * row_bytes;
@@ -391,7 +734,14 @@ pub fn visible_canvas(canvas: &[u8]) -> bool {
 /// Decodes image bytes of a known thumbnail format into a fitted canvas. `None` means "no thumbnail".
 #[must_use]
 pub fn thumbnail_from_bytes(bytes: &[u8], format: ThumbFormat) -> Option<Vec<u8>> {
-    match thumbnail_from_bytes_while(bytes, format, &mut || true) {
+    thumbnail_from_bytes_at(bytes, THUMB_SIZE, format)
+}
+
+pub fn thumbnail_from_bytes_at(bytes: &[u8], edge: u32, format: ThumbFormat) -> Option<Vec<u8>> {
+    let Some((width, height)) = probe_dimensions(bytes, format) else {
+        return None;
+    };
+    match decode_canvas(bytes, format, width, height, edge, &mut || true) {
         ThumbRender::Ready(canvas) => Some(canvas),
         _ => None,
     }
@@ -407,7 +757,7 @@ fn thumbnail_from_bytes_while(
     let Some((width, height)) = probe_dimensions(bytes, format) else {
         return ThumbRender::None;
     };
-    decode_canvas(bytes, format, width, height, wanted)
+    decode_canvas(bytes, format, width, height, THUMB_SIZE, wanted)
 }
 
 /// Decodes bytes whose canvas size the caller already probed. Keeping the probe separate lets a
@@ -417,10 +767,11 @@ fn decode_canvas(
     format: ThumbFormat,
     width: u32,
     height: u32,
+    edge: u32,
     wanted: &mut impl FnMut() -> bool,
 ) -> ThumbRender {
-    match decode_image_at(bytes, format, width, height, THUMB_SIZE, wanted) {
-        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas(&image)),
+    match decode_image_at(bytes, format, width, height, edge, wanted) {
+        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas_at(&image, edge)),
         ImageRender::None => ThumbRender::None,
         ImageRender::Cancelled => ThumbRender::Cancelled,
     }
@@ -482,7 +833,7 @@ fn decode_image_at(
             };
             decoded
         }
-        ThumbFormat::Desktop => return ImageRender::None,
+        ThumbFormat::Desktop | ThumbFormat::Video => return ImageRender::None,
     };
     if !wanted() {
         return ImageRender::Cancelled;
@@ -538,7 +889,7 @@ fn thumbnail_from_file(
     wanted: &mut impl FnMut() -> bool,
 ) -> ThumbRender {
     match image_from_file(file, format, THUMB_SIZE, wanted) {
-        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas(&image)),
+        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas_at(&image, THUMB_SIZE)),
         ImageRender::None => ThumbRender::None,
         ImageRender::Cancelled => ThumbRender::Cancelled,
     }
@@ -607,9 +958,33 @@ pub fn render_thumbnail(key: &ThumbKey) -> Option<Vec<u8>> {
 /// instead of a whole-file read plus a full-resolution decode.
 #[must_use]
 pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool) -> ThumbRender {
+    render_thumbnail_at(key, THUMB_SIZE, wanted)
+}
+
+/// Decodes a thumbnail at the requested square edge while preserving the worker cancellation checks.
+#[must_use]
+pub fn render_thumbnail_at(
+    key: &ThumbKey,
+    edge: u32,
+    wanted: &mut impl FnMut() -> bool,
+) -> ThumbRender {
+    if key.path.is_dir() {
+        return if wanted() {
+            folder::render_at(&key.path, edge).map_or(ThumbRender::None, ThumbRender::Ready)
+        } else {
+            ThumbRender::Cancelled
+        };
+    }
     let Some(format) = thumb_format(&key.path) else {
         return ThumbRender::None;
     };
+    if format == ThumbFormat::Video {
+        return if wanted() {
+            video::render_at(&key.path, edge).map_or(ThumbRender::None, ThumbRender::Ready)
+        } else {
+            ThumbRender::Cancelled
+        };
+    }
     if format == ThumbFormat::Desktop {
         // The .desktop file itself is data, not a picture: its Icon= names the artwork to decode.
         if !wanted() {
@@ -628,7 +1003,7 @@ pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool)
         let Some(file) = open_source(&icon) else {
             return ThumbRender::None;
         };
-        return thumbnail_from_file(file, icon_format, wanted);
+        return image_from_file(file, icon_format, edge, wanted).map_pixels();
     }
     // Checked before the open and header read too: a row scrolled away while queued costs nothing.
     if !wanted() {
@@ -637,7 +1012,11 @@ pub fn render_thumbnail_while(key: &ThumbKey, wanted: &mut impl FnMut() -> bool)
     let Some(file) = open_source(&key.path) else {
         return ThumbRender::None;
     };
-    thumbnail_from_file(file, format, wanted)
+    match image_from_file(file, format, edge, wanted) {
+        ImageRender::Ready(image) => ThumbRender::Ready(fit_canvas_at(&image, edge)),
+        ImageRender::None => ThumbRender::None,
+        ImageRender::Cancelled => ThumbRender::Cancelled,
+    }
 }
 
 /// Decodes one image source for the Quick Look preview into an image fitted inside an `edge`
@@ -680,6 +1059,25 @@ pub enum ImageRender {
     None,
     /// The preview was closed or the selection changed between two read/decode stages.
     Cancelled,
+}
+
+impl ImageRender {
+    fn map_pixels(self) -> ThumbRender {
+        match self {
+            Self::Ready(image) => ThumbRender::Ready(image.pixels),
+            Self::None => ThumbRender::None,
+            Self::Cancelled => ThumbRender::Cancelled,
+        }
+    }
+}
+
+impl ThumbRender {
+    pub(crate) fn ready_pixels(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Ready(pixels) => Some(pixels),
+            Self::None | Self::Cancelled => None,
+        }
+    }
 }
 
 /// Result of a cache lookup on the UI thread.

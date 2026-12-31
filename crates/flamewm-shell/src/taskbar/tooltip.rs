@@ -15,7 +15,7 @@ pub const CARD_GAP: i32 = 8;
 /// Card width in CSS px (scaled by the output's UI scale).
 pub const CARD_WIDTH: i32 = 300;
 /// Card height in CSS px (scaled by the output's UI scale).
-pub const CARD_HEIGHT: i32 = 30;
+pub const CARD_HEIGHT: i32 = 212;
 
 /// What the shell must do on this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,9 +302,17 @@ mod tests {
         let button = Rect::new(500, 1040, 120, 36);
         let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25);
         assert_eq!(card.width, 375);
-        assert_eq!(card.height, 38);
-        assert_eq!(card.y, STRIP.y - 10 - 38);
+        assert_eq!(card.height, 265);
+        assert_eq!(card.y, STRIP.y - 10 - 265);
         assert_eq!(card.x + card.width / 2, button.x + button.width / 2);
+    }
+
+    #[test]
+    fn card_keeps_fractional_125_percent_extent_inside_the_screen() {
+        let button = Rect::new(1880, 1040, 40, 36);
+        let card = card_rect(button, STRIP, PanelEdge::Bottom, SCREEN, 1.25);
+        assert_eq!((card.width, card.height), (375, 265));
+        assert_eq!(card.right(), SCREEN.right());
     }
 
     #[test]

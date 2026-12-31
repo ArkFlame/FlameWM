@@ -83,6 +83,7 @@ impl ExplorerApp {
     pub(crate) fn set_view_mode(&mut self, mode: prefs::ViewMode) {
         if self.view_mode != mode {
             self.view_mode = mode;
+            self.list_dirty = true;
             self.save_prefs();
         }
     }

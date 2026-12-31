@@ -5,6 +5,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd -P)"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 FIXTURE="${1:-${FLAMEWM_PERF_FIXTURES:-/run/media/linsaftw/SDD/perf-fixtures}/explorer-dir}"
 COUNT="${2:-20000}"
 ITERATIONS="${3:-7}"

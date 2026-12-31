@@ -159,6 +159,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
             ("taskbarShowStartButton", B(true)),
             ("taskbarShowPinnedApps", B(true)),
             ("taskbarShowWindowTitle", B(false)),
+            ("taskbarShowAppNames", B(false)),
             ("taskbarSingleRowWorkspaces", B(false)),
             ("taskbarShowDesktopButton", B(true)),
         ],

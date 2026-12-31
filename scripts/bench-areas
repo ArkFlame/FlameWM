@@ -2,6 +2,8 @@
 # Build once and run every `bench_*` test in the workspace; CSV rows go to the file named in $1.
 # Usage: scripts/bench-areas OUT.csv [cargo package args, default --workspace]
 set -uo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 [[ $# -ge 1 ]] || { sed -n '2,3p' "$0" >&2; exit 2; }
 out=$(realpath -m "$1"); shift
 (($#)) || set -- --workspace

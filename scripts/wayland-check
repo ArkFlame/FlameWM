@@ -2,6 +2,9 @@
 # clippy/test flamewm-wm-wayland without root: unpacks the libseat headers into the cargo cache.
 # Usage: scripts/wayland-check [clippy|test]
 set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 root=${XDG_CACHE_HOME:-$HOME/.cache}/flamewm-sysroot
 lib=$root/usr/lib/$(uname -m)-linux-gnu
 if [[ ! -f $lib/pkgconfig/libseat.pc ]]; then

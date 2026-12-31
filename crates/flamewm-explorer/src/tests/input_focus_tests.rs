@@ -75,6 +75,22 @@ fn press_outside_closes_a_rename_left_unchanged() {
     assert!(app.rename_target.is_none());
 }
 
+#[test]
+fn escape_clears_search_and_ends_search_editing() {
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    app.model.tab_mut().search = "report".into();
+    app.model.tab_mut().set_search_rows(Some(Vec::new()));
+    app.search_text = "report".into();
+    app.begin_edit(EditMode::Search, "reports".into(), None);
+
+    app.key_inner(&key_press("escape", None));
+
+    assert!(app.edit.is_none());
+    assert!(app.model.tab().search.is_empty());
+    assert!(app.model.tab().search_rows().is_none());
+    assert!(app.search_text.is_empty());
+}
+
 fn key_press(key: &str, text: Option<&str>) -> UiKeyEvent {
     UiKeyEvent {
         phase: UiKeyPhase::Press,

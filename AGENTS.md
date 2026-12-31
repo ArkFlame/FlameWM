@@ -87,6 +87,18 @@ Lessons:
 - A new executable in `scripts/` must be listed in `packaging/source-manifest.txt`, or `scripts/build-deb` stops.
 - Run `cargo clippy` by itself (seconds when warm); chaining the test suite after it is what takes minutes.
 
+## Build lock and clippy
+
+Never run builds, tests, or clippy in parallel. Workers never build; the orchestrator serializes
+all Cargo work. Cargo scripts acquire the machine-wide lock through `scripts/lib/cargo-lock.sh`
+(`/tmp/opencode/flamewm-cargo.lock`) and print `waiting for build lock` while queued. Full-workspace
+clippy is slow: the recorded cold workspace build took 16m04s including lock wait, and the timing
+report's slowest units included `syn` at 156.5s and `flamewm-wm-wayland` at 62.8s. Shared target
+directories plus concurrent workers caused lock contention; the timings were not clean enough to
+attribute the full duration to compilation alone. Only `ld.bfd` was installed, so a faster linker
+was unavailable. Keep clippy out of the default inner loop; run it once at the end via `scripts/lint`
+or explicitly with `scripts/check-changed --clippy`, under the shared lock.
+
 ## Display scaling and blur (user order, permanent, all agents and subagents)
 
 The user must never see an upscaled (blurry) screen. Full history: `docs/XWAYLAND-SCALING.md`.

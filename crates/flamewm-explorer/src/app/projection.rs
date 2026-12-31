@@ -118,8 +118,13 @@ struct SidebarIds {
 /// Node ids for one list row slot.
 struct SlotIds {
     row: String,
+    preview: String,
+    grid_icon: String,
+    cell: String,
     name: String,
     name_dim: String,
+    grid_name: String,
+    grid_name_dim: String,
     size: String,
     modified: String,
     kind: String,
@@ -194,8 +199,13 @@ impl IdTables {
             rows: (0..ROW_SLOTS)
                 .map(|slot| SlotIds {
                     row: format!("row-{slot}"),
+                    preview: format!("preview-{slot}"),
+                    grid_icon: format!("grid-icon-{slot}"),
+                    cell: format!("cell-{slot}"),
                     name: format!("name-{slot}"),
                     name_dim: format!("name-dim-{slot}"),
+                    grid_name: format!("grid-name-{slot}"),
+                    grid_name_dim: format!("grid-name-dim-{slot}"),
                     size: format!("size-{slot}"),
                     modified: format!("modified-{slot}"),
                     kind: format!("kind-{slot}"),
@@ -575,6 +585,7 @@ struct MenuKey {
     in_trash: bool,
     searching: bool,
     overflow: bool,
+    view_menu_open: bool,
     ark: bool,
     places_len: usize,
     /// Kind and state of the sidebar place the menu targets: mount and bookmark offers depend on them.
@@ -698,6 +709,7 @@ impl ExplorerApp {
                         || cached.in_trash != in_trash
                         || cached.searching != searching
                         || cached.overflow != self.menu_overflow
+                        || cached.view_menu_open != self.view_menu_open
                         || cached.ark != self.ark
                         || cached.places_len != self.places.len()
                         || cached.place_state != place_state
@@ -720,6 +732,7 @@ impl ExplorerApp {
                         in_trash,
                         searching,
                         overflow: self.menu_overflow,
+                        view_menu_open: self.view_menu_open,
                         ark: self.ark,
                         places_len: self.places.len(),
                         place_state,
@@ -827,7 +840,8 @@ impl ExplorerApp {
                     searching && self.context_on_entry && !many && selected.is_some()
                 }
                 "restore" => in_trash && self.context_on_entry && selected.is_some(),
-                "hidden" | "showtype" | "connect" => self.menu_overflow,
+                "hidden" | "showtype" | "connect" | "viewmode" => self.menu_overflow,
+                "view-thumbnails" | "view-details" => self.menu_overflow && self.view_menu_open,
                 _ => false,
             }
         }
@@ -926,7 +940,10 @@ impl ExplorerApp {
         )?;
         // Toolbar fields have fixed widths (the layout engine cannot shrink them): drop the path bar first, then search, so they never overlap.
         doc.visible("address", self.window.0 >= 480.0)?;
-        doc.visible("search-toggle", self.window.0 >= 400.0)?;
+        let searching = matches!(self.edit, Some(EditMode::Search))
+            || !self.model.tab().search.is_empty();
+        doc.visible("search-toggle", self.window.0 >= 400.0 && !searching)?;
+        doc.visible("search-field", self.window.0 >= 400.0 && searching)?;
         // The field shows only the query: a plain placeholder when empty, and the clear button while a search is active.
         match self.edit {
             Some(EditMode::Search) => {}
@@ -942,13 +959,11 @@ impl ExplorerApp {
             true,
         )?;
         doc.visible("search-clear", self.model.tab().search_rows().is_some())?;
-        let show_view_controls = self.window.0 >= 680.0;
         for (id, mode) in [
-            ("view-icons", prefs::ViewMode::Icons),
-            ("view-compact", prefs::ViewMode::Compact),
-            ("view-details", prefs::ViewMode::Details),
+            ("menu-view-thumbnails", prefs::ViewMode::Thumbnails),
+            ("menu-view-details", prefs::ViewMode::Details),
         ] {
-            doc.visible(id, show_view_controls)?;
+            doc.visible(id, self.menu_overflow && self.view_menu_open)?;
             doc.background(
                 id,
                 if self.view_mode == mode {
@@ -977,6 +992,14 @@ impl ExplorerApp {
                 "Show Type Column: On"
             } else {
                 "Show Type Column: Off"
+            },
+        )?;
+        doc.text_ref(
+            "menu-viewmode",
+            if self.view_mode == prefs::ViewMode::Details {
+                "View Mode: Details ›"
+            } else {
+                "View Mode: Thumbnails ›"
             },
         )?;
         doc.foreground(
@@ -1109,7 +1132,7 @@ impl ExplorerApp {
             }
             Ok(())
         })?;
-        // Only Details shows the metadata columns; Icons shows names alone.
+        // Only Details shows the metadata columns; Thumbnails shows names alone.
         // The header and every row share one geometry: flow cells with identical fixed widths.
         doc.position("columns", SIDEBAR_WIDTH, header_top(tab_strip))?;
         doc.size("columns", self.window.0 - SIDEBAR_WIDTH, HEADER_HEIGHT)?;
@@ -1505,10 +1528,11 @@ impl ExplorerApp {
         let origin = self.origin(rows);
         // One snapshot of the source for all slots, same sequence as `entry_at`; slot k maps to position
         // `k - OVERSCAN_ROWS + origin` (`row_slot_index`), so the window starts at the band's first row.
-        let lead = flamewm_explorer::scroll::OVERSCAN_ROWS;
+        let grid_view = self.view_mode == prefs::ViewMode::Thumbnails;
+        let lead = if grid_view { 0 } else { flamewm_explorer::scroll::OVERSCAN_ROWS };
         let lead_f = lead as f32;
-        let painted = flamewm_explorer::scroll::painted_slots(rows);
-        let first = origin.saturating_sub(lead);
+        let painted = if grid_view { rows.min(ROW_SLOTS) } else { flamewm_explorer::scroll::painted_slots(rows) };
+        let first = if grid_view { origin } else { origin.saturating_sub(lead) };
         let today = today_cached();
         // A scroll wheel repeats a full projection for the same window on every glide tick. This key
         // records everything the last full pass rendered; while the glide is running and nothing else
@@ -1541,7 +1565,7 @@ impl ExplorerApp {
         let mut window: [Option<&Entry>; ROW_SLOTS] = [None; ROW_SLOTS];
         match tab.search_rows() {
             Some(results) => {
-                for (slot, entry) in results.iter().skip(first).take(ROW_SLOTS).enumerate() {
+                for (slot, entry) in results.iter().skip(first).take(painted).enumerate() {
                     window[slot] = Some(entry);
                 }
             }
@@ -1553,14 +1577,14 @@ impl ExplorerApp {
                     .get(first..)
                     .unwrap_or_default()
                     .iter()
-                    .take(ROW_SLOTS)
+                    .take(painted)
                     .enumerate()
                 {
                     window[slot] = Some(entry);
                 }
             }
             None => {
-                let rows = tab.visible_slice(first, ROW_SLOTS);
+                let rows = tab.visible_slice(first, painted);
                 for (slot, entry) in rows.into_iter().enumerate() {
                     window[slot] = Some(entry);
                 }
@@ -1570,7 +1594,12 @@ impl ExplorerApp {
         let mut visible = [false; ROW_SLOTS];
         for (slot, shown) in visible.iter_mut().enumerate() {
             let y = top + (slot as f32 - lead_f + glide) * ROW_HEIGHT;
-            *shown = y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5;
+            *shown = if self.view_mode == prefs::ViewMode::Thumbnails {
+                top + slot as f32 / self.grid_columns() as f32 * GRID_CELL_HEIGHT + GRID_CELL_HEIGHT >= top
+                    && top + slot as f32 / self.grid_columns() as f32 * GRID_CELL_HEIGHT <= bottom
+            } else {
+                y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5
+            };
         }
         // A full pass replaces the thumbnail requests, but only when the painted band changed: it follows the
         // origin and the row count, not the glide, so a glide does not re-walk the queue. Pruning and re-requesting
@@ -1586,7 +1615,9 @@ impl ExplorerApp {
                     let slot = (first + pos) as isize - origin as isize + lead as isize;
                     usize::try_from(slot).is_ok_and(|slot| slot < painted)
                         && matches!(*entry, Some(entry)
-                        if entry.path == key.path && entry.size == key.size && entry.modified == key.modified)
+                        if entry.path == key.path
+                            && (entry.size == key.size || key.size == u64::from(GRID_THUMB_SIZE))
+                            && entry.modified == key.modified)
                 })
             });
         }
@@ -1606,8 +1637,14 @@ impl ExplorerApp {
             // touches only its own cache entries, so the order changes when a row is prepared, not what it shows.
             for slot in flamewm_explorer::scroll::slot_order(rows, self.glide.direction()) {
                 let row = &ids.rows[slot];
-                let index = flamewm_explorer::row_slot_index(origin, slot);
-                let y = top + (slot as f32 - lead_f + glide) * ROW_HEIGHT;
+                let grid = self.view_mode == prefs::ViewMode::Thumbnails;
+                let index = if grid { (origin + slot) as isize } else { flamewm_explorer::row_slot_index(origin, slot) };
+                let columns = self.grid_columns();
+                let (cell_x, cell_y) = if grid {
+                    cell_rect(index.max(0) as usize, columns, origin, top)
+                } else {
+                    (SIDEBAR_WIDTH, top + (slot as f32 - lead_f + glide) * ROW_HEIGHT)
+                };
                 let entry = if slot < painted {
                     usize::try_from(index)
                         .ok()
@@ -1616,17 +1653,23 @@ impl ExplorerApp {
                 } else {
                     None
                 };
-                let in_view = visible[slot];
+                let in_view = if grid {
+                    cell_y + GRID_CELL_HEIGHT >= top && cell_y <= bottom
+                } else {
+                    visible[slot]
+                };
                 occupancy[slot] = entry.is_some();
                 if let Some(entry) = entry {
                     // Contents are set even off-view, so a row that glides into view later already shows its entry.
                     doc.visible(&row.row, in_view)?;
-                    doc.position(&row.row, SIDEBAR_WIDTH, y)?;
+                    let grid = self.view_mode == prefs::ViewMode::Thumbnails;
+                    let columns = self.grid_columns();
+                    doc.position(&row.row, if grid { cell_x } else { SIDEBAR_WIDTH }, cell_y)?;
                     // An inline edit rebinds the name cell, so it always rewrites.
                     if reuse && written[slot] == Some(index) && self.edit.is_none() {
                         continue;
                     }
-                    doc.size(&row.row, self.window.0 - SIDEBAR_WIDTH, ROW_HEIGHT)?;
+                    doc.size(&row.row, if grid { GRID_CELL_WIDTH } else { self.window.0 - SIDEBAR_WIDTH }, if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT })?;
                     let text = row_labels(&mut labels, slot, entry, today);
 
                     doc.text_ref(&row.size, &text.size)?;
@@ -1636,6 +1679,19 @@ impl ExplorerApp {
                     doc.size(&row.size, self.widths.size, ROW_HEIGHT)?;
                     doc.size(&row.kind, self.widths.kind, ROW_HEIGHT)?;
                     let details = self.view_mode == prefs::ViewMode::Details;
+                    doc.visible(&row.preview, grid)?;
+                    doc.visible(&row.grid_icon, grid)?;
+                    doc.visible(&row.cell, details)?;
+                    if grid {
+                        doc.position(&row.preview, 8.0, 4.0)?;
+                        doc.size(&row.preview, 112.0, 96.0)?;
+                        doc.position(&row.grid_icon, 8.0, 4.0)?;
+                        doc.size(&row.grid_icon, 112.0, 96.0)?;
+                        doc.position(&row.grid_name, 4.0, 102.0)?;
+                        doc.position(&row.grid_name_dim, 4.0, 102.0)?;
+                        doc.size(&row.grid_name, 120.0, 36.0)?;
+                        doc.size(&row.grid_name_dim, 120.0, 36.0)?;
+                    }
                     doc.visible(&row.modified, details)?;
                     doc.visible(&row.size, details)?;
                     doc.visible(&row.kind, details && kind_shown)?;
@@ -1643,12 +1699,14 @@ impl ExplorerApp {
                     // text child, and the icon raster is shared, so the icon stays full strength.
                     // Only the visible twin is rebound: the hidden one is refreshed the next time it shows.
                     let dim = entry.name.starts_with('.');
-                    doc.visible(&row.name, !dim)?;
-                    doc.visible(&row.name_dim, dim)?;
+                    doc.visible(&row.name, details && !dim)?;
+                    doc.visible(&row.name_dim, details && dim)?;
+                    doc.visible(&row.grid_name, grid && !dim)?;
+                    doc.visible(&row.grid_name_dim, grid && dim)?;
                     if dim {
-                        doc.text_ref(&row.name_dim, &entry.name)?;
+                        doc.text_ref(if grid { &row.grid_name_dim } else { &row.name_dim }, &entry.name)?;
                     } else {
-                        doc.text_ref(&row.name, &entry.name)?;
+                        doc.text_ref(if grid { &row.grid_name } else { &row.name }, &entry.name)?;
                     }
                     // Inline rename: the name cell shows the field with its caret; a selected stem is highlighted.
                     // While the rename runs the field is pending: it shows an ellipsis and stays highlighted,
@@ -1656,16 +1714,18 @@ impl ExplorerApp {
                     if matches!(self.edit, Some(EditMode::Rename))
                         && self.rename_target.as_ref() == Some(&entry.path)
                     {
-                        doc.visible(&row.name, true)?;
+                        doc.visible(&row.name, details)?;
                         doc.visible(&row.name_dim, false)?;
+                        doc.visible(&row.grid_name, grid)?;
+                        doc.visible(&row.grid_name_dim, false)?;
                         let pending = self.busy;
                         let mut shown = self.field.display();
                         if pending {
                             shown.push('…');
                         }
-                        doc.text_ref(&row.name, &shown)?;
+                        doc.text_ref(if grid { &row.grid_name } else { &row.name }, &shown)?;
                         doc.background(
-                            &row.name,
+                            if grid { &row.grid_name } else { &row.name },
                             if pending || self.field.has_selection() {
                                 self.theme.selection_fill()
                             } else {
@@ -1673,9 +1733,13 @@ impl ExplorerApp {
                             },
                         )?;
                     } else {
-                        doc.background(&row.name, self.theme.clear())?;
+                        doc.background(if grid { &row.grid_name } else { &row.name }, self.theme.clear())?;
                     }
-                    self.project_row_icon(doc, slot, entry, text.icon, text.thumb.as_ref())?;
+                    if grid {
+                        self.project_grid_icon(doc, slot, entry, text.icon, text.thumb.as_ref())?;
+                    } else {
+                        self.project_row_icon(doc, slot, entry, text.icon, text.thumb.as_ref())?;
+                    }
                     doc.background(
                         &row.row,
                         if self.drop_folder.as_deref() == Some(entry.path.as_path())
@@ -1712,18 +1776,23 @@ impl ExplorerApp {
         let bottom = self.window.1 - STATUS_STRIP_HEIGHT;
         let glide = self.glide.offset(Instant::now());
         let ids = IdTables::get();
+        let grid = self.view_mode == prefs::ViewMode::Thumbnails;
+        let rows = self.visible_rows();
+        let origin = self.origin(rows);
         ROW_OCCUPANCY.with(|occupancy| -> Result<(), String> {
             for (slot, occupied) in occupancy.borrow().iter().enumerate() {
                 if !*occupied {
                     continue;
                 }
                 let row = &ids.rows[slot];
-                let y = top
-                    + (slot as f32 - flamewm_explorer::scroll::OVERSCAN_ROWS as f32 + glide)
-                        * ROW_HEIGHT;
-                let in_view = y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5;
+                let (x, y) = if grid {
+                    cell_rect(origin + slot, self.grid_columns(), origin, top)
+                } else {
+                    (SIDEBAR_WIDTH, top + (slot as f32 - flamewm_explorer::scroll::OVERSCAN_ROWS as f32 + glide) * ROW_HEIGHT)
+                };
+                let in_view = y >= top - 0.5 && y + if grid { GRID_CELL_HEIGHT } else { ROW_HEIGHT } <= bottom + 0.5;
                 doc.visible(&row.row, in_view)?;
-                doc.position(&row.row, SIDEBAR_WIDTH, y)?;
+                doc.position(&row.row, x, y)?;
             }
             Ok(())
         })
@@ -1742,8 +1811,7 @@ impl ExplorerApp {
         let ids = IdTables::get();
         let ids = &ids.rows[slot];
         let icon_size = match self.view_mode {
-            prefs::ViewMode::Icons => 28.0,
-            prefs::ViewMode::Compact => 14.0,
+            prefs::ViewMode::Thumbnails => 28.0,
             prefs::ViewMode::Details => ROW_ICON_BOX,
         };
         // Only the thumbnail branch asks `row_icon_choice`; the type branch reuses the icon family the
@@ -1795,6 +1863,60 @@ impl ExplorerApp {
         Ok(())
     }
 
+    fn project_grid_icon(
+        &self,
+        doc: &mut impl UiDocumentAccess,
+        slot: usize,
+        entry: &Entry,
+        icon: &'static str,
+        thumb: Option<&ThumbKey>,
+    ) -> Result<(), String> {
+        let ids = IdTables::get();
+        let ids = &ids.rows[slot];
+        doc.visible(&ids.ico_thumb, false)?;
+        let pixels = thumb.and_then(|key| self.grid_thumbnail(key));
+        if let Some((id, pixels)) = pixels {
+            let mut bound = self.grid_thumb_bound.borrow_mut();
+            if bound[slot] != Some(id) {
+                let ok = doc.image_rgba8_shared(&ids.preview, format!("explorer-grid-{id}"), GRID_THUMB_SIZE, GRID_THUMB_SIZE, pixels).is_ok();
+                bound[slot] = ok.then_some(id);
+                if !ok { return self.show_type_icon(doc, slot, icon); }
+            }
+            doc.visible(&ids.grid_icon, false)?;
+            doc.visible(&ids.preview, true)?;
+        } else {
+            let icon_id = ROW_ICONS.iter().zip(&ids.ico).find_map(|(kind, id)| (*kind == icon).then_some(id));
+            if let Some(icon_id) = icon_id {
+                doc.size(icon_id, 64.0, 64.0)?;
+                doc.position(icon_id, 32.0, 15.0)?;
+                doc.visible(icon_id, true)?;
+            }
+            doc.visible(&ids.preview, false)?;
+            doc.visible(&ids.grid_icon, true)?;
+        }
+        doc.visible(&ids.lock, entry.locked)?;
+        Ok(())
+    }
+
+    fn grid_thumbnail(&self, key: &ThumbKey) -> Option<(u64, Arc<Vec<u8>>)> {
+        let mut cache = self.thumbs.borrow_mut();
+        let request = ThumbKey { size: u64::from(GRID_THUMB_SIZE), ..key.clone() };
+        match cache.lookup(&request) {
+            Lookup::Ready(id, pixels) => Some((id, pixels)),
+            Lookup::Failed => None,
+            Lookup::Missing => {
+                if !self.hidden.is_hidden()
+                    && cache.begin(&request)
+                    && let Some(queue) = &self.thumb_queue
+                    && !queue.push(request.clone())
+                {
+                    cache.discard(&request);
+                }
+                None
+            }
+        }
+    }
+
     /// Shows one embedded `row-*.svg` family icon and hides the thumbnail. The family name always
     /// comes from `view::file_icon`, whose values are the compiled `ROW_ICONS`. The glyph is sized
     /// explicitly so it stays visible even if the stylesheet's `.row-ico` box changes.
@@ -1809,8 +1931,7 @@ impl ExplorerApp {
         let unchanged = self.thumb_bound.borrow()[slot].is_none()
             && TYPE_ICON_SHOWN.with(|shown| shown.borrow()[slot]) == Some(icon);
         let icon_size = match self.view_mode {
-            prefs::ViewMode::Icons => 28.0,
-            prefs::ViewMode::Compact => 14.0,
+            prefs::ViewMode::Thumbnails => 28.0,
             prefs::ViewMode::Details => ROW_ICON_BOX,
         };
         let ids = IdTables::get();

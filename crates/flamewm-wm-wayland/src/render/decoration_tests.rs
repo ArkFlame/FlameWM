@@ -55,6 +55,23 @@ fn titlebar_is_left_out_of_the_desktop_capture_it_samples() {
 }
 
 #[test]
+fn titlebar_capture_excludes_its_window_shadow_that_darkens_the_client_edge() {
+    // The measured last-row black contribution is 41%: #312930 composited with that shadow is
+    // approximately #1d181c, matching the captured #1b1619 edge. Excluding casts from captures
+    // removes this contribution; casts remain in the live scene for the top and side outline.
+    let material = [0x31_u8, 0x29, 0x30];
+    let shadow_alpha = 0.41_f32;
+    let darkened =
+        material.map(|channel| (f32::from(channel) * (1.0 - shadow_alpha)).round() as u8);
+    assert_eq!(darkened, [29, 24, 28]);
+    assert!(shadow_joins_scene(false), "live scene keeps window shadows");
+    assert!(
+        !shadow_joins_scene(true),
+        "capture cannot feed a shadow into its bar"
+    );
+}
+
+#[test]
 fn chrome_uses_skin_height_and_rounded_alpha() {
     let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(TITLEBAR_HEIGHT, 31);

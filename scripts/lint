@@ -9,6 +9,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 cd "$ROOT"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 
 # Shared target dir, mold (as CI sets it) and job defaults, so lint reuses what gate and dev/check.sh built.
 . "$ROOT/scripts/dev/env.sh"

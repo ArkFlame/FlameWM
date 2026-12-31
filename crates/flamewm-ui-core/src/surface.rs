@@ -27,21 +27,9 @@ const DEFAULT_SURFACE_RIM_PERCENT: u8 = crate::glass::DARK.rim_percent;
 /// `settings_projection::surface_background`; invalid colours fall back to the default.
 #[must_use]
 pub fn surface_fill(snapshot: &SettingsSnapshot) -> SurfaceFill {
-    // highContrast is the opaque palette surface whatever the glass keys say; check it before the
-    // full appearance build it would discard (the same order `dock_fill` uses).
-    let high_contrast = crate::glass::high_contrast_from_settings(snapshot);
-    if high_contrast {
-        return SurfaceFill {
-            rgb: crate::glass::palette_from_settings(snapshot).surface.0,
-            alpha: 255,
-            width: 1,
-        };
-    }
-    surface_fill_with(
-        snapshot,
-        crate::glass::appearance_from_settings(snapshot),
-        high_contrast,
-    )
+    // Menus, popups and Start use the same material as the Dock. A different fill alpha/tint
+    // makes identical live-scene backdrops composite to visibly different colours.
+    dock_fill(snapshot)
 }
 
 /// [`surface_fill`] for a caller that already resolved the appearance, so one projection resolves

@@ -369,6 +369,12 @@ pub(crate) const fn titlebar_joins_scene(capture: bool) -> bool {
     !capture
 }
 
+/// Window casts stay in the live scene but must not enter a desktop capture: a titlebar's own
+/// shadow is otherwise blurred back over the translucent bar from its client-edge side.
+pub(crate) const fn shadow_joins_scene(capture: bool) -> bool {
+    !capture
+}
+
 /// Material the bar paints right now.
 pub(crate) fn current_titlebar_material() -> u32 {
     titlebar_fill().0
@@ -2336,7 +2342,7 @@ fn scene_elements_with(
                     collect_occluders(&out[first..], scale, &mut occluders);
                     // The cast goes beneath the whole group: after its elements, so it sits under the frame
                     // and over the windows behind. It is pushed after the occluder scan, so it hides nothing.
-                    if !animating {
+                    if shadow_joins_scene(capture) && !animating {
                         decorations.shadow_elements_into(renderer, managed, scale, out);
                     }
                 }

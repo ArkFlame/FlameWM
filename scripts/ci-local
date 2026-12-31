@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 # Local run of .github/workflows/ci.yml: the same commands, in the same order, as its jobs.
 # This script is the single copy of those commands; keep it in step with ci.yml.
 #

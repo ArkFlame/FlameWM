@@ -1281,9 +1281,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if let Some(value) = text("wallpaperFit") {
                     document.text("wallpaper-fit-value", wallpaper_fit_label(&value))?;
                 }
-                if let Some(value) = integer("taskbarHeight") {
-                    document.text("taskbar-size-value", format!("{value} px (all outputs)"))?;
-                }
                 if let Some(value) = text("fontFamily") {
                     document.text("font-family-value", value)?;
                 }

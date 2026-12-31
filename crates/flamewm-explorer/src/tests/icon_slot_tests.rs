@@ -80,6 +80,13 @@ fn the_template_compiles_every_icon_slot_the_code_can_show() {
             html.contains(&thumb),
             "row slot {slot} has no thumbnail element ({thumb})"
         );
+        for name in ["grid-name", "grid-name-dim"] {
+            let id = format!("id=\"{name}-{slot}\"");
+            assert!(
+                html.contains(&id),
+                "row slot {slot} has no {name} span ({id})"
+            );
+        }
     }
     for slot in 0..SIDEBAR_SLOTS {
         for kind in PLACE_ICONS {

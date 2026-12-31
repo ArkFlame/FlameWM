@@ -44,6 +44,15 @@ pub(crate) fn rasterize_path_with_origin(
                 )
             },
             "svg" => decode_svg,
+            "ico" => |path, bytes, size, origin| {
+                decode_natural(
+                    path,
+                    "ICO",
+                    flamewm_image_core::ico::decode(bytes),
+                    size,
+                    origin,
+                )
+            },
             "png" => |path, bytes, size, origin| {
                 decode_natural(path, "PNG", decode_png_icon(bytes), size, origin)
             },

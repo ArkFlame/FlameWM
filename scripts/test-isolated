@@ -6,8 +6,10 @@
 # flamewm-render-x11 foreign_event_livelock and xdnd_* start their own Xvfb, which needs a
 # root-owned /tmp/.X11-unix; run those three outside this sandbox with DISPLAY unset.
 set -euo pipefail
-umask 022
 repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
+umask 022
 target=${CARGO_TARGET_DIR:-$repo/target}
 mkdir -p "$target"
 args=("$@")

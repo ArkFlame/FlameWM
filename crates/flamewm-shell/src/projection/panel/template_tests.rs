@@ -56,7 +56,7 @@ fn separate_mode_nodes_share_one_top_and_height() {
         let (bar_w, bar_h) = (1350.0_f32, taskbar_css_height(logical));
         doc.size("taskbar", bar_w, bar_h).expect("taskbar sizes");
         project_taskbar_metrics(&mut doc, false).expect("metrics project");
-        project_task_slots_extent(&mut doc, 3, false).expect("slots extent");
+        project_task_slots_extent(&mut doc, 3, false, false).expect("slots extent");
         project_pager(&mut doc, Some(&pager_snapshot(4, 0)), false).expect("pager projects");
         doc.visible("workspace-pager", true).expect("pager visible");
         project_element_backgrounds(&mut doc, TaskbarItems::default(), 3, true, true)
@@ -160,8 +160,12 @@ fn task_line_is_centered_under_its_icon_at_every_scale_and_height() {
             let height = taskbar_css_height(logical);
             doc.size("taskbar", width, height).expect("taskbar sizes");
             project_taskbar_metrics(&mut doc, false).expect("metrics project");
-            project_task_slots_extent(&mut doc, 1, false).expect("slots extent");
+            project_task_slots_extent(&mut doc, 1, false, false).expect("slots extent");
             doc.visible("task-slot-1", true).expect("slot visible");
+            doc.text("task-slot-1-label", String::new())
+                .expect("app label text clears when labels are off");
+            doc.visible("task-slot-1-label", false)
+                .expect("app labels default off");
             project_task_line(&mut doc, "task-slot-1-line", false, false).expect("line projects");
             let rect = |id: &str| {
                 doc.layout_box_by_id(id, (width, height))
@@ -1207,7 +1211,7 @@ fn vertical_taskbar_stacks_task_slots_on_the_vertical_axis() {
     let (width, height) = (44.0_f32, 900.0_f32);
     doc.size("taskbar", width, height).expect("taskbar sizes");
     project_taskbar_metrics(&mut doc, true).expect("metrics project");
-    project_task_slots_extent(&mut doc, 2, true).expect("slots extent");
+    project_task_slots_extent(&mut doc, 2, true, false).expect("slots extent");
     doc.visible("task-slot-1", true).expect("slot visible");
     doc.visible("task-slot-2", true).expect("slot visible");
     let (_, _, slots_w, slots_h) = doc

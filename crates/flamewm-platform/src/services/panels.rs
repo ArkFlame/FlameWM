@@ -178,10 +178,10 @@ impl PanelService {
             .manager
             .panel_mut(output)
             .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "panel output not found"))?;
-        if !(34..=72).contains(&logical_size) {
+        if !(30..=80).contains(&logical_size) {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
-                "panel size must be 34..72",
+                "panel size must be 30..80",
             ));
         }
         // `set_logical_size` reports success for any in-range value, so an unchanged size
@@ -951,8 +951,8 @@ mod tests {
         observe(&mut service, "size same", |s| {
             s.set_size(&out, 52, s.revision()).unwrap();
         });
-        observe(&mut service, "size out of range", |s| {
-            assert!(s.set_size(&out, 80, s.revision()).is_err());
+        observe(&mut service, "maximum size", |s| {
+            s.set_size(&out, 80, s.revision()).unwrap();
         });
         observe(&mut service, "edge missing output", |s| {
             assert!(

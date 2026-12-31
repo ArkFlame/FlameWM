@@ -141,14 +141,6 @@ fn value_text_mapping_is_authoritative() {
 }
 
 #[test]
-fn taskbar_size_cycle_wraps_in_both_directions() {
-    let sizes = [34_i64, 44, 52, 64, 72];
-    assert_eq!(cycle_value(&sizes, 72, 1), 34);
-    assert_eq!(cycle_value(&sizes, 34, -1), 72);
-    assert_eq!(cycle_value(&sizes, 44, 1), 52);
-}
-
-#[test]
 fn color_swatches_and_coarse_steps_parse_to_fixed_typed_targets() {
     assert_action!(
         "settings.color.surface.preset.0",
@@ -559,6 +551,10 @@ fn integer_slider_maps_text_to_snapped_in_range_values() {
     assert_eq!(integer_slider_from_text("0", scroll), Ok(10));
     assert_eq!(integer_slider_from_text("100", scroll), Ok(1000));
     assert_eq!(integer_slider_from_text("5000", scroll), Ok(1000));
+    let taskbar = integer_slider("slider.taskbar-size").expect("taskbar size slider");
+    assert_eq!(integer_slider_from_text("0", taskbar), Ok(30));
+    assert_eq!(integer_slider_from_text("100", taskbar), Ok(80));
+    assert_eq!(integer_slider_from_text("50", taskbar), Ok(55));
 }
 
 /// `pointerRawInput` is a plain toggle: the same key as the schema field, nothing else.

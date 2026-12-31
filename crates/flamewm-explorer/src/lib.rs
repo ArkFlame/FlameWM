@@ -57,7 +57,7 @@ mod marquee;
 mod bench_explorer;
 /// Row widgets in the template. The list viewport decides how many of them are shown: the window plus
 /// `scroll::OVERSCAN_ROWS` painted rows on each side (see `scroll::max_window_rows`).
-pub const ROW_SLOTS: usize = 30;
+pub const ROW_SLOTS: usize = 128;
 
 thread_local! {
     static LOCAL_NOW: RefCell<Option<(std::time::Instant, chrono::DateTime<chrono::Local>)>>

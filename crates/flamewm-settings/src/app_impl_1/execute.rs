@@ -427,8 +427,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let (output, _) = self.selected_panel()?;
                 self.submit_job(SettingsJob::SetPanelEdge { output, edge }, JobFollow::None)?;
             }
-            // Size is the global `taskbarHeight` service setting, shared by all outputs.
-            SettingsAction::TaskbarSizeCycle => self.set_taskbar_size(1)?,
             SettingsAction::FontFamilyStep(step) => self.step_font_family(step)?,
             SettingsAction::FontSearchFocus => {
                 self.font_search_focused = true;

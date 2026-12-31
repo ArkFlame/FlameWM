@@ -2,12 +2,13 @@
 # Fast local check for what this change touches. CI (scripts/lint, .github/workflows/ci.yml) still
 # runs the whole workspace; this never replaces it.
 #
-#   scripts/check-changed                rustfmt --check, clippy -D warnings and tests for the changed
-#                                        packages and their reverse dependencies; the layout golden test
+#   scripts/check-changed                rustfmt --check and tests for changed packages and reverse
+#                                        dependencies; the layout golden test
 #                                        (flamewm-render-core) when ui/ changes; the registry check for
 #                                        new executables
 #   scripts/check-changed --plan         print base, changed files, packages and the registry check; build nothing
 #   scripts/check-changed --fmt-only     rustfmt --check of the changed packages (pre-push hook)
+#   scripts/check-changed --clippy       add clippy -D warnings (slow; batch-end only)
 #   scripts/check-changed --touches-guard
 #                                        exit 0 when the change reaches tools/architecture_guard.py inputs
 #
@@ -21,12 +22,15 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 cd "$ROOT"
+. "$ROOT/scripts/lib/cargo-lock.sh"
+flamewm_cargo_lock_acquire
 
 mode=verify
 case "${1:-}" in
   "") ;;
   --plan) mode=plan ;;
   --fmt-only) mode=fmt ;;
+  --clippy) mode=clippy ;;
   --touches-guard) mode=guard ;;
   -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
   *) echo "check-changed: unknown option: $1" >&2; exit 2 ;;
@@ -160,6 +164,8 @@ if [ "$mode" = fmt ]; then
   echo "OK check-changed fmt (${#packages[@]} packages)"
   exit 0
 fi
-cargo clippy "${pargs[@]}" --all-targets --all-features -- -D warnings
+if [ "$mode" = clippy ]; then
+  cargo clippy "${pargs[@]}" --all-targets --all-features -- -D warnings
+fi
 cargo test "${pargs[@]}" --all-targets --all-features
 echo "OK check-changed (${#packages[@]} packages; full workspace is CI's job: scripts/lint)"

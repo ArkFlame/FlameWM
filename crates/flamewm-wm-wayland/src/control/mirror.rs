@@ -707,8 +707,7 @@ impl Service {
         // Cached bars bake both in, so an appearance change drops them.
         let appearance = flamewm_ui_core::glass::appearance_from_settings(&snapshot);
         let fill = flamewm_ui_core::surface::titlebar_fill(&snapshot);
-        let blur = flamewm_ui_core::surface::surface_blur_percent(&snapshot);
-        // The Dock's own material (taskbar role), which sets its backdrop; read as the shell does.
+        // One blur owner for the Dock and the desktop capture beneath every translucent surface.
         let (dock_opacity, dock_blur) = flamewm_ui_core::surface::dock_backdrop_percents(&snapshot);
         if crate::render::set_dock_material(crate::render::DockMaterial {
             opacity: dock_opacity,
@@ -725,7 +724,7 @@ impl Service {
         let fill_changed = crate::render::set_glass_fill(
             fill.rgb,
             fill.alpha,
-            blur,
+            dock_blur,
             appearance.reduce_transparency,
         );
         if crate::render::glass_flat() != flat_before {

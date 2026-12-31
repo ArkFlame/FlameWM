@@ -915,7 +915,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).expect("settings written");
         assert!(text.contains("revision=99"), "{text}");
-        assert!(text.contains("taskbarHeight=72"), "{text}");
+        assert!(text.contains("taskbarHeight=80"), "{text}");
         assert!(text.contains("future.feature=keep-me"), "{text}");
 
         // The clamped file reloads silently with the unknown key intact: one clean round trip.
@@ -944,7 +944,7 @@ mod tests {
             .parse_snapshot_clamped(text)
             .expect("clamped reparse");
         assert!(clamped);
-        assert_eq!(snapshot.taskbar_height, 72);
+        assert_eq!(snapshot.taskbar_height, 80);
     }
 
     /// For an already-normalized snapshot the fast path is byte-identical to the old

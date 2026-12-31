@@ -140,11 +140,11 @@ input { cursor:text; }
 .taskbar .task-button:hover, .taskbar .task-slot:hover, .taskbar .tray-button:hover, .taskbar .clock:hover, .taskbar .task-overflow:hover { background:var(--entry-hover); border-radius:var(--r-md); }
 .taskbar .task-button:active, .taskbar .task-slot:active, .taskbar .tray-button:active, .taskbar .clock:active, .taskbar .task-overflow:active { background:var(--entry-pressed); border-radius:var(--r-md); }
 .taskbar .disabled:hover, .taskbar .disabled:active, .workspace-button.disabled:hover { background:transparent; }
-.task-start-icon, .task-slot-icon { width:25px; height:25px; display:block; position:relative; }
+.task-start-icon, .task-slot-icon { width:25px; height:25px; flex-grow:0; display:block; position:relative; }
 .task-button img { width:25px; height:25px; }
 .task-slots { height:100%; display:flex; background:transparent; position:relative; }
 .task-slot-insert { position:absolute; left:0px; top:6px; width:0px; height:0px; background:var(--accent); }
-.task-slot { width:42px; height:100%; position:relative; display:flex; align-items:center; justify-content:center; background:transparent; color:var(--text); cursor:default; }.task-slot-label { position:absolute; left:0px; top:0px; width:0px; height:0px; overflow:hidden; }
+.task-slot { width:42px; height:100%; position:relative; display:flex; align-items:center; justify-content:center; background:transparent; color:var(--text); cursor:default; }.task-slot-label { padding-left:7px; display:block; flex-grow:1; min-width:0px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .task-slot .underline { background:transparent; }
 .task-overflow { width:42px; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text); font-size:12px; padding:0px; background:transparent; cursor:default; }
 .task-slot.running .underline { background:var(--c-87919b); }
@@ -333,7 +333,6 @@ input { cursor:text; }
 .tray-battery img { width:15px; height:15px; }
 .tray-battery-overlay { width:100%; height:11px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; }
 .tray-battery-percent { height:11px; padding:0px 3px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; white-space:nowrap; border-radius:var(--r-md); background:var(--weather-pill); font-size:9px; color:var(--text); }
-.menu-check-box { width:15px; height:15px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; border:1px solid var(--muted); border-radius:3px; font-size:11px; color:var(--text); }
 /* Tray dbusmenu popup: a divider row draws one hairline across the row's height; a submenu parent's
    arrow sits at the row end. The row keeps its full height so the popup size stays row-exact. */
 .tray-menu-rule { flex-grow:1; height:1px; background:var(--pressed-fill); }

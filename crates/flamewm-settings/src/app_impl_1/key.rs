@@ -187,6 +187,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 slider.step,
             )
         {
+            if slider.key == "taskbarHeight" {
+                let write = if target == current {
+                    Ok(())
+                } else {
+                    self.submit_job(
+                        SettingsJob::SetTaskbarHeight(
+                            u16::try_from(target).map_err(|_| "taskbar size out of range")?,
+                        ),
+                        JobFollow::None,
+                    )
+                };
+                return self.settle_slider_release(write, document);
+            }
             let write = if target == current {
                 Ok(())
             } else {

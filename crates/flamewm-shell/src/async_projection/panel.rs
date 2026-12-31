@@ -391,6 +391,7 @@ pub(super) fn project_panel_geometry(
         document,
         rendered + usize::from(overflow > 0),
         key.vertical,
+        view.items.app_names,
     )?;
     crate::projection::project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;

@@ -100,7 +100,7 @@ impl ProductSettings {
             self.dock_surface_outline_width.clamp(1, 4)
         );
         clamp!(dock_icon_size, self.dock_icon_size.clamp(24, 96));
-        clamp!(taskbar_height, self.taskbar_height.clamp(34, 72));
+        clamp!(taskbar_height, self.taskbar_height.clamp(30, 80));
         clamp!(
             edge_snap_threshold_px,
             self.edge_snap_threshold_px.clamp(4, 64)
@@ -364,8 +364,8 @@ impl ProductSettings {
         {
             return invalid("dock.pinned must hold at most 32 valid app ids");
         }
-        if !(34..=72).contains(&self.taskbar_height) {
-            return invalid("taskbarHeight must be 34..72");
+        if !(30..=80).contains(&self.taskbar_height) {
+            return invalid("taskbarHeight must be 30..80");
         }
         if !(4..=64).contains(&self.edge_snap_threshold_px) {
             return invalid("edgeSnap.thresholdPx must be 4..64");

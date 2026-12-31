@@ -1245,6 +1245,7 @@ struct CaptureMeta {
     /// Output the capture stands for; its name keys the slot the capture is installed into.
     name: String,
     output: smithay::output::Output,
+    workspace: usize,
     dims: (usize, usize),
     scale: f64,
     /// Layout-space physical origin the capture was rendered from (`capture_origin`).
@@ -1330,6 +1331,20 @@ fn capture_permitted(state: &State, output: &smithay::output::Output) -> bool {
 /// Whether a capture is in flight for the output `name`.
 fn pending_for(name: &str) -> bool {
     PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
+}
+
+/// A workspace switch makes an in-flight capture obsolete. Do not let its readback/blur delay
+/// the capture of the newly visible desktop.
+fn cancel_pending_workspace_capture(name: &str, workspace: usize) -> bool {
+    PENDING_CAPTURE.with_borrow_mut(|slots| {
+        let stale = slots
+            .iter()
+            .any(|slot| slot.meta().name == name && slot.meta().workspace != workspace);
+        if stale {
+            slots.retain(|slot| slot.meta().name != name);
+        }
+        stale
+    })
 }
 
 /// Whether a capture drew the scene `stamp` describes now: the same surfaces at the same rects and
@@ -2506,11 +2521,14 @@ fn refresh_capture(
         return Ok(());
     }
     // A capture is already in flight for this output. It is never restarted here: a burst of scene
-    // changes (workspace switches) would otherwise render the whole scene synchronously on every
+    // changes would otherwise render the whole scene synchronously on every
     // frame. The previous desktop stays on screen; the in-flight result installs when its fence
     // and blur finish, and that install requests a redraw. The next frame then captures the scene
     // as it stands, once, if it still differs.
-    if pending_for(name) {
+    if cancel_pending_workspace_capture(name, state.model.current_workspace()) {
+        // Workspace changes are discrete scene replacements, not a burst of ordinary damage. The
+        // old workspace's GPU readback or blur must not serialize the new workspace's backdrop.
+    } else if pending_for(name) {
         DESKTOP_STAMP.with(|slot| mark_superseded(name, &slot.borrow()));
         return Ok(());
     }
@@ -2621,6 +2639,7 @@ fn start_capture(
     let meta = CaptureMeta {
         name: name.to_owned(),
         output: target.output.clone(),
+        workspace: state.model.current_workspace(),
         dims,
         scale: target.scale,
         origin,

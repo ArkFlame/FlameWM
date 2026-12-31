@@ -229,6 +229,12 @@ impl ExplorerApp {
 
     /// Sets the window origin without a glide; the drag and track paths follow the pointer directly.
     pub(crate) fn set_origin(&mut self, origin: usize, rows: usize) {
+        let origin = if self.view_mode == prefs::ViewMode::Thumbnails {
+            let columns = self.grid_columns();
+            origin.saturating_add(columns - 1) / columns * columns
+        } else {
+            origin
+        };
         self.model.tab_mut().scroll = origin;
         self.glide = RowGlide::default();
         self.scroll_origin = self.origin(rows);

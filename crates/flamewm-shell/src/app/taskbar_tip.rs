@@ -109,7 +109,6 @@ impl ShellLoop {
             self.dismiss_taskbar_tip(runtime);
             return;
         };
-        let _ = runtime.hide(surface);
         // The card document is laid out in CSS px; the rect above is device px at this scale.
         if let Err(error) = runtime.apply_output_scale(surface, scale) {
             flamewm_api::diag_eprintln!(
@@ -131,7 +130,8 @@ impl ShellLoop {
             if let Some(settings) = settings {
                 apply_surface_glass(document, settings, "taskbar-tip")?;
             }
-            document.text("taskbar-tip-text", card)
+            document.text("taskbar-tip-text", card)?;
+            Ok(())
         });
         if let Err(error) = outcome {
             flamewm_api::diag_eprintln!(

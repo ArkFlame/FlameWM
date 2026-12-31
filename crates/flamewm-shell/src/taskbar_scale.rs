@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Bar height in logical px that the authored taskbar metrics assume.
 pub const REFERENCE_HEIGHT: f32 = 44.0;
-/// Lower clamp for the factor. The setting is bounded to 34..=72 (about 0.77..1.64).
-pub const MIN_SCALE: f32 = 0.75;
+/// Lower clamp for the factor. The setting is bounded to 30..=80 (about 0.68..1.82).
+pub const MIN_SCALE: f32 = 30.0 / REFERENCE_HEIGHT;
 /// Upper clamp for the factor.
-pub const MAX_SCALE: f32 = 1.65;
+pub const MAX_SCALE: f32 = 80.0 / REFERENCE_HEIGHT;
 
 static FACTOR_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
 
@@ -109,18 +109,18 @@ mod tests {
 
     #[test]
     fn smaller_and_larger_bars_scale_proportionally() {
-        let small = scale_for_height(34);
-        let large = scale_for_height(72);
-        assert!((small - 34.0 / 44.0).abs() < 1e-6);
-        assert!((large - 72.0 / 44.0).abs() < 1e-6);
+        let small = scale_for_height(30);
+        let large = scale_for_height(80);
+        assert!((small - 30.0 / 44.0).abs() < 1e-6);
+        assert!((large - 80.0 / 44.0).abs() < 1e-6);
         assert!(small < 1.0 && large > 1.0);
-        assert!((scale_px(25.0, large) - 25.0 * 72.0 / 44.0).abs() < 1e-4);
+        assert!((scale_px(25.0, large) - 25.0 * 80.0 / 44.0).abs() < 1e-4);
     }
 
     #[test]
     fn factor_is_monotonic_across_the_setting_range() {
         let mut previous = 0.0_f32;
-        for height in 34..=72_u16 {
+        for height in 30..=80_u16 {
             let factor = scale_for_height(height);
             assert!(factor >= previous, "height {height} shrank");
             previous = factor;
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn start_button_is_a_perfect_square_at_every_taskbar_height() {
-        for height in 34..=72_u16 {
+        for height in 30..=80_u16 {
             let factor = scale_for_height(height);
             let edge = start_edge(factor);
             // The capsule is node_height square; its 1 px border sits outside the button.
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn task_node_is_exactly_one_icon_plus_symmetric_padding() {
-        for height in 34..=72_u16 {
+        for height in 30..=80_u16 {
             let factor = scale_for_height(height);
             let node = scale_px(SLOT, factor);
             let icon = scale_px(ICON, factor);
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn every_node_shares_one_height_across_the_range() {
-        for height in 34..=72_u16 {
+        for height in 30..=80_u16 {
             let factor = scale_for_height(height);
             let shared = node_height(factor);
             assert!((shared - (f32::from(height) - 2.0 * NODE_BORDER)).abs() < 1e-3);

@@ -15,15 +15,16 @@ ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 # Same cargo defaults as dev/check.sh (shared target dir, mold, nice): one cache, no RUSTFLAGS flip-flop.
 . "$ROOT/scripts/dev/env.sh"
 LOG="${GATE_LOG:-/tmp/flamewm-gate-$$.log}"
-LOCK="${GATE_LOCK:-/tmp/opencode/flamewm-terra-cargo.lock}"
-mkdir -p "$(dirname "$LOCK")"
+. "$ROOT/scripts/lib/cargo-lock.sh"
 PKGS=(); for c in "$@"; do PKGS+=(-p "$c"); done
 export GATE_ROOT="$ROOT" GATE_LOG_FILE="$LOG"
 : >"$LOG"
 echo "gate: queued, log $LOG"
 # The exit status is the gate's: 0 only when every step passed (callers and scripts rely on it).
-"${FLAME_NICE[@]}" flock "$LOCK" bash -c '
+"${FLAME_NICE[@]}" bash -c '
   cd "$GATE_ROOT"; exec >>"$GATE_LOG_FILE" 2>&1
+  . "$GATE_ROOT/scripts/lib/cargo-lock.sh"
+  flamewm_cargo_lock_acquire
   [ -n "${FLAMEWM_TOOLCHAIN_BIN:-}" ] && export PATH="$FLAMEWM_TOOLCHAIN_BIN:$PATH"
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
   T="${GATE_TARGET:-$CARGO_TARGET_DIR}"; C="${GATE_CLIPPY_TARGET:-$PWD/.target/clippy189}"
