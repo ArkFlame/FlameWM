@@ -24,6 +24,7 @@ use flamewm_image_core::{
 use crate::{Entry, appicon};
 
 mod folder;
+pub use folder::{cached_art as cached_folder_art, set_style as set_folder_style};
 mod video;
 
 /// Edge length of a row thumbnail in pixels. Matches the `.row-ico` box in `ui/explorer/explorer.css`
@@ -1078,15 +1079,6 @@ impl ImageRender {
             Self::Ready(image) => ThumbRender::Ready(image.pixels),
             Self::None => ThumbRender::None,
             Self::Cancelled => ThumbRender::Cancelled,
-        }
-    }
-}
-
-impl ThumbRender {
-    pub(crate) fn ready_pixels(self) -> Option<Vec<u8>> {
-        match self {
-            Self::Ready(pixels) => Some(pixels),
-            Self::None | Self::Cancelled => None,
         }
     }
 }

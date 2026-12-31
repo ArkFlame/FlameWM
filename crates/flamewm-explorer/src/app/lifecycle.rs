@@ -18,6 +18,17 @@ impl ExplorerApp {
             flamewm_api::settings::text_value(snapshot, "iconTheme").unwrap_or_default(),
             flamewm_api::settings::text_value(snapshot, "appearance").unwrap_or_default(),
         ));
+        // Folder thumbnails follow the accent too, so this runs before the theme-only early return.
+        if thumbs::set_folder_style(
+            theme.as_deref(),
+            flamewm_ui_core::accent::accent(snapshot).0,
+        ) {
+            if let Some(queue) = &self.thumb_queue {
+                queue.clear();
+            }
+            self.thumbs.borrow_mut().clear();
+            super::projection::forget_written_rows();
+        }
         if theme == self.icon_theme {
             return false;
         }

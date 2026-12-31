@@ -1,7 +1,7 @@
-//! Baseline JPEG decode into the shared straight-alpha RGBA8 image contract.
+//! JPEG decode (baseline, progressive, CMYK/YCCK) into the shared straight-alpha RGBA8 image contract.
 //!
-//! Progressive, arithmetic, lossless and CMYK/YCCK JPEGs are rejected with an
-//! error. Output is always opaque.
+//! Arithmetic, lossless and hierarchical JPEGs are rejected with an error. Output is
+//! always opaque.
 
 use std::io::Cursor;
 
@@ -10,7 +10,7 @@ use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
 use crate::{RgbaImage, check_size_limits, expand_rgb_to_rgba_in_place};
 
-/// Decodes a baseline or extended-sequential JPEG at natural size.
+/// Decodes a Huffman-coded JPEG at natural size.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let (width, height, mut pixels) = decode_rgb(bytes)?;
     let count = width as usize * height as usize;
@@ -35,7 +35,7 @@ pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .ok_or_else(|| "JPEG headers missing".to_string())?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
     check_size_limits(width, height)?;
-    if !matches!(info.components, 1 | 3) {
+    if !matches!(info.components, 1 | 3 | 4) {
         return Err(format!(
             "unsupported JPEG component count {}",
             info.components
@@ -70,7 +70,7 @@ fn decoder_options() -> DecoderOptions {
 }
 
 /// Walks the segment list up to the first frame header and accepts only
-/// baseline (SOF0) or extended sequential Huffman (SOF1) frames.
+/// baseline (SOF0), extended sequential (SOF1) or progressive (SOF2) Huffman frames.
 fn reject_unsupported_frame(bytes: &[u8]) -> Result<(), String> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err("JPEG SOI marker missing".to_string());
@@ -87,11 +87,11 @@ fn reject_unsupported_frame(bytes: &[u8]) -> Result<(), String> {
             .get(pos + 1)
             .ok_or_else(|| "truncated JPEG marker".to_string())?;
         match marker {
-            0xc0 | 0xc1 => return Ok(()),
-            0xc2..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+            0xc0..=0xc2 => return Ok(()),
+            0xc3..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
                 return Err(format!("unsupported JPEG frame type 0xff{marker:02x}"));
             }
-            0xd9 | 0xda => return Err("JPEG has no baseline frame header".to_string()),
+            0xd9 | 0xda => return Err("JPEG has no frame header".to_string()),
             0x01 | 0xd0..=0xd8 => pos += 2,
             _ => {
                 let length = bytes
@@ -181,9 +181,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_progressive_and_cmyk_jpeg() {
-        assert!(decode(PROGRESSIVE).is_err());
-        assert!(decode(CMYK).is_err());
+    fn decodes_progressive_and_cmyk_jpeg() {
+        assert_eq!(decode(PROGRESSIVE).expect("progressive").width, 16);
+        assert_eq!(decode(CMYK).expect("CMYK").width, 16);
     }
 
     #[test]

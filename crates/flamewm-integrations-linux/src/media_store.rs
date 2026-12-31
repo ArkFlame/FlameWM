@@ -1056,13 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn progressive_jpeg_is_rejected_as_decode_error() {
+    fn progressive_jpeg_imports() {
         let dir = TempDir::new();
         let jpeg = include_bytes!("../../flamewm-image-core/tests/fixtures/progressive-16x16.jpg");
         let src = dir.0.join("progressive.jpg");
         write_file(&src, jpeg);
-        let error = import_desktop(&dir, &src).unwrap_err();
-        assert!(matches!(error, MediaError::Decode(_)));
+        import_desktop(&dir, &src).expect("progressive JPEG");
     }
 
     #[test]

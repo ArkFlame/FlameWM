@@ -147,8 +147,12 @@ pub(crate) fn thumb_worker(
         } else {
             thumbs::THUMB_SIZE
         };
-        let rendered = disk_cache
+        // The shared disk cache holds row-size canvases only: a grid request must neither load
+        // one (wrong size) nor store into it. Folder art is grid-only, so no stale tint persists.
+        let disk_cache = disk_cache
             .as_ref()
+            .filter(|_| edge == thumbs::THUMB_SIZE);
+        let rendered = disk_cache
             .and_then(|cache| queue.wants(&key).then(|| cache.load(&key)).flatten())
             .map_or_else(
                 || thumbs::render_thumbnail_at(&key, edge, &mut || queue.wants(&key)),
@@ -165,7 +169,7 @@ pub(crate) fn thumb_worker(
             thumbs::ThumbRender::Ready(canvas) => Some(canvas),
             thumbs::ThumbRender::None => None,
         };
-        if let Some(cache) = disk_cache.as_ref()
+        if let Some(cache) = disk_cache
             && queue.wants(&key)
         {
             cache.store(&key, pixels.as_deref());

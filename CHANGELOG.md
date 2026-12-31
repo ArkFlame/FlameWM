@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 0.2.113
+
+- Fixed: progressive and CMYK JPEGs, common for downloaded images, now open.
+- Changed: Explorer Thumbnails view uses the icon theme folder in the accent colour, with previews inside it.
+- Fixed: image and video previews are centred over their names.
+- Fixed: blurred window backdrops no longer swap red and blue.
+- Fixed: typing in the Start search no longer hands the keyboard to the last app.
+
 ## 0.2.112
 
 - Fixed: a fullscreen game no longer minimizes when another window is activated; it stays behind it.

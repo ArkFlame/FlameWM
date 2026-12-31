@@ -685,6 +685,15 @@ impl IconResolver {
         candidates
     }
 
+    /// Installed theme file for `name` nearest `size` pixels, for callers that recolour it themselves.
+    #[must_use]
+    pub fn theme_icon_path(&self, name: &str, size: u32) -> Option<PathBuf> {
+        self.theme_candidates(&IconRequest::name(name), IconSize::new(size, size))
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .find(|path| path.is_file())
+    }
+
     /// Semantic theme tail: reuses the same frozen shared-index order as
     /// normal application lookup (explicit-ext aware, pixmaps included).
     /// Packaged overrides are probed separately in `resolve_semantic_name`.

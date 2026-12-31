@@ -69,6 +69,18 @@ pub(crate) fn menu_takes_keyboard(title: &str) -> bool {
     SHELL_MENU_TITLES.contains(&title)
 }
 
+/// The popup that owns the keyboard among `popups` (oldest first): the newest one, or with a focused
+/// window the newest shell menu, so a tooltip or OSD above an open menu does not hide it.
+pub(crate) fn newest_keyboard_popup<T>(
+    popups: impl DoubleEndedIterator<Item = T>,
+    title: impl Fn(&T) -> String,
+    window_focused: bool,
+) -> Option<T> {
+    popups
+        .rev()
+        .find(|popup| !window_focused || menu_takes_keyboard(&title(popup)))
+}
+
 /// Whether any live popup other than `except` is still tracked under `root`.
 fn has_live_popups(root: &WlSurface, except: Option<&WlSurface>) -> bool {
     PopupManager::popups_for_surface(root)
@@ -291,8 +303,21 @@ impl State {
             let surface = self.window_wl_surface(id)?;
             Some((surface, self.x11_window(id).cloned()))
         });
+        // A shell menu that is still open keeps the keys: Start unmaps its flyout when a search
+        // starts, and handing them to the focused window here would activate it mid-typing.
+        let menu = newest_keyboard_popup(
+            self.unmanaged
+                .iter()
+                .filter(|entry| !entry.below && entry.strut.is_none() && entry.surface.is_mapped()),
+            |entry| entry.surface.title(),
+            true,
+        )
+        .and_then(|entry| {
+            let surface = entry.surface.wl_surface().filter(IsAlive::alive)?;
+            Some((surface, Some(entry.surface.clone())))
+        });
         // With no focused window the desktop takes it: XWayland only releases on entering a surface.
-        let target = managed.or_else(|| {
+        let target = menu.or(managed).or_else(|| {
             self.unmanaged
                 .iter()
                 .filter(|entry| entry.below && entry.surface.is_mapped())
@@ -325,8 +350,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{
-        focus_is_stranded, menu_takes_keyboard, press_dismisses_grab, press_dismisses_shell_start,
+        focus_is_stranded, menu_takes_keyboard, newest_keyboard_popup, press_dismisses_grab,
+        press_dismisses_shell_start,
     };
+
+    /// Start stays the keyboard owner after its flyout unmaps, also under a newer tooltip.
+    #[test]
+    fn open_menu_keeps_the_keyboard_over_the_focused_window() {
+        let popups = ["FlameWM start", "FlameWM taskbar tip"];
+        let owner = |focused| {
+            newest_keyboard_popup(popups.iter(), |title| (**title).to_owned(), focused).copied()
+        };
+        assert_eq!(owner(true), Some("FlameWM start"));
+        assert_eq!(owner(false), Some("FlameWM taskbar tip"));
+    }
 
     #[test]
     fn keyboard_focus_is_rehomed_from_a_dying_surface_only() {

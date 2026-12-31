@@ -527,7 +527,7 @@ fn zoomed_out_view_reduces_then_crops_exact_size() {
 #[test]
 fn cache_keeps_the_active_image_when_prefetching_past_capacity() {
     let mut worker = Worker::new(decode_file_until);
-    // CMYK and progressive JPEGs are unsupported, so use four generated 1x1 PPM files.
+    // Four generated 1x1 PPM files.
     let dir = std::env::temp_dir().join(format!("imgv-cache-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let paths: Vec<PathBuf> = (0..4)

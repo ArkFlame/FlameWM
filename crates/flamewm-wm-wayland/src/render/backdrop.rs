@@ -1012,6 +1012,11 @@ pub(super) struct ReducedBytes {
     right: Vec<u8>,
 }
 
+/// Readback format of the capture: GL `RGBA`, so the mapped bytes are R, G, B, A as every consumer
+/// (`dock_buffer`, the titlebar and popup crops) assumes. `Argb8888` is `BGRA_EXT` and maps blue
+/// first, which turned a yellow wallpaper blue behind window backdrops.
+const READBACK_FOURCC: Fourcc = Fourcc::Abgr8888;
+
 /// Queues the reduced copy of `texture` and returns without waiting for the GPU: two exact halvings,
 /// then one asynchronous pixel-buffer readback per region, then a fence after the last of them.
 /// GL executes commands in order, so the readbacks see the rendered scene and `texture` may be reused
@@ -1060,8 +1065,8 @@ pub(super) fn issue_reduced_gpu(
         let target = renderer.bind(&mut targets.quarter)?;
         let region =
             Rectangle::<i32, Buffer>::new(Point::from((0, 0)), Size::from((fw as i32, fh as i32)));
-        // Request straight RGBA bytes for the CPU blur and display path.
-        renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?
+        // Straight RGBA bytes for the CPU blur and display path.
+        renderer.copy_framebuffer(&target, region, READBACK_FOURCC)?
     };
     let rest_rows = dims.1 - 4 * fh;
     let rest_cols = dims.0 - 4 * fw;
@@ -1073,7 +1078,7 @@ pub(super) fn issue_reduced_gpu(
                 Point::from((0, (4 * fh) as i32)),
                 Size::from((dims.0 as i32, rest_rows as i32)),
             );
-            Some(renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?)
+            Some(renderer.copy_framebuffer(&target, region, READBACK_FOURCC)?)
         } else {
             None
         };
@@ -1083,7 +1088,7 @@ pub(super) fn issue_reduced_gpu(
                 Point::from((4 * fw as i32, 0)),
                 Size::from((rest_cols as i32, (4 * fh) as i32)),
             );
-            Some(renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?)
+            Some(renderer.copy_framebuffer(&target, region, READBACK_FOURCC)?)
         } else {
             None
         };
@@ -3519,6 +3524,46 @@ mod recapture_bench {
             }
         }
         totals.map(|time| time / SAMPLES as u32)
+    }
+
+    /// A yellow scene must come back yellow (R, G, B, A), in the quarter image and in the
+    /// remainder strips alike. Swapped channels would read cyan.
+    #[test]
+    #[ignore = "needs /dev/dri/renderD128; run with --ignored"]
+    fn reduced_readback_keeps_rgb_order() {
+        let Some((_egl, mut renderer)) = open_renderer() else {
+            flamewm_api::diag_eprintln!("readback order test skipped: no GLES render node");
+            return;
+        };
+        // Not divisible by 4, so both remainder strips are read back too.
+        let dims = (66usize, 66usize);
+        let size = Size::<i32, Physical>::from((dims.0 as i32, dims.1 as i32));
+        let mut texture: GlesTexture = renderer
+            .create_buffer(
+                Fourcc::Abgr8888,
+                Size::<i32, Buffer>::from((size.w, size.h)),
+            )
+            .expect("capture texture");
+        {
+            let mut bound = renderer.bind(&mut texture).expect("bind");
+            let mut frame = renderer
+                .render(&mut bound, size, Transform::Normal)
+                .expect("frame");
+            frame
+                .clear(
+                    Color32F::new(1.0, 1.0, 0.0, 1.0),
+                    &[Rectangle::from_size(size)],
+                )
+                .expect("clear");
+            let _ = frame.finish().expect("finish");
+        }
+        let readback = issue_reduced_gpu(&mut renderer, &mut texture, dims).expect("issues");
+        let _ = readback.sync.wait();
+        let parts = read_back_reduced(&mut renderer, &readback).expect("maps");
+        let stored = assemble_reduced(dims, &parts).expect("assembles");
+        for pixel in stored.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[255, 255, 0, 255]);
+        }
     }
 
     #[test]

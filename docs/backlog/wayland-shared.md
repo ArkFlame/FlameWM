@@ -89,6 +89,7 @@ Measured at the flat titlebar pixel (x=900, one row inside the bar) with the wal
 - X11 was correct: its bar equals `(1-a) * wallpaper` with straight channel order. X11 unchanged.
 - Window placement: the Wayland terminal sits 30 px lower than the X11 one in this harness (bar at y 60 vs 30). This is the placement difference already recorded above and is not part of this change.
 - Unit guard: `translucent_bar_composites_known_wallpaper_in_rgb_order` (titlebar.rs) asserts `(4,0,60)` for black glass at alpha 191 over `(240,0,15)`. It covers the blend path only. The readback order is not unit-testable without GL, and is verified by the harness numbers above.
+- Superseded: on real hardware `Argb8888` maps blue-first (GL `BGRA_EXT`), so window backdrops over a yellow wallpaper showed blue. The capture reads back `Abgr8888` (`READBACK_FOURCC`); the GPU test `reduced_readback_keeps_rgb_order` (ignored, needs a render node) guards the order.
 - Not verified: other GPUs or drivers. The same `Abgr8888` readback is used by the screencopy path in `render/mod.rs` (`render_rgba`) and was not measured here; it may show the same swap.
 
 ## Screencopy readback channel order (measured)

@@ -88,6 +88,10 @@ impl RowsKey {
         } == other
     }
 }
+/// Makes the next row pass rewrite every slot, for inputs `RowsKey` does not carry.
+pub(crate) fn forget_written_rows() {
+    ROWS_WRITTEN_KEY.with(|cell| cell.set(None));
+}
 // Item index last written to each DOM row slot, and the row-pass inputs that produced it. A slot
 // is skipped only while it still shows that item under the same inputs. The array is never
 // rotated: a rotated entry would claim content the slot's node does not hold.
@@ -1696,7 +1700,9 @@ impl ExplorerApp {
                     doc.visible(&row.cell, details)?;
                     if grid {
                         doc.position(&row.preview, 8.0, 4.0)?;
-                        doc.size(&row.preview, 112.0, 96.0)?;
+                        // The raster's own square: flex centres by this width, not by the CSS
+                        // max-width, so a wider one left every preview 8 px left of its name.
+                        doc.size(&row.preview, GRID_THUMB_SIZE as f32, GRID_THUMB_SIZE as f32)?;
                         doc.position(&row.grid_icon, 8.0, 4.0)?;
                         doc.size(&row.grid_icon, 112.0, 96.0)?;
                         doc.position(&row.grid_name, 4.0, 102.0)?;
@@ -1895,7 +1901,13 @@ impl ExplorerApp {
         let ids = IdTables::get();
         let ids = &ids.rows[slot];
         doc.visible(&ids.ico_thumb, false)?;
-        let pixels = thumb.and_then(|key| self.grid_thumbnail(key));
+        // A folder still decoding shows the plain theme folder, not the generic glyph.
+        let pixels = thumb.and_then(|key| self.grid_thumbnail(key)).or_else(|| {
+            entry
+                .directory
+                .then(flamewm_explorer::thumbs::cached_folder_art)
+                .flatten()
+        });
         if let Some((id, pixels)) = pixels {
             let mut bound = self.grid_thumb_bound.borrow_mut();
             if bound[slot] != Some(id) {

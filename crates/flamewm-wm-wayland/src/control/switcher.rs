@@ -1,7 +1,7 @@
 //! Alt+Tab switcher and new-popup focus handling.
 
 use super::*;
-use crate::popup_grab::menu_takes_keyboard;
+use crate::popup_grab::newest_keyboard_popup;
 use flamewm_api::switcher::SwitcherThumb;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -757,11 +757,14 @@ impl Service {
         if state.session_locked || state.keyboard_pinned_by_layer() {
             return;
         }
-        let candidate = state
-            .unmanaged
-            .iter()
-            .rev()
-            .find(|entry| !entry.below && entry.strut.is_none() && entry.surface.is_mapped());
+        let candidate = newest_keyboard_popup(
+            state
+                .unmanaged
+                .iter()
+                .filter(|entry| !entry.below && entry.strut.is_none() && entry.surface.is_mapped()),
+            |entry| entry.surface.title(),
+            state.focused.is_some(),
+        );
         let Some(entry) = candidate else {
             // No popup left: a menu that held the keyboard hands it back to the focused window.
             if self.popup_focus.borrow_mut().take().is_some() {
@@ -769,9 +772,6 @@ impl Service {
             }
             return;
         };
-        if state.focused.is_some() && !menu_takes_keyboard(&entry.surface.title()) {
-            return;
-        }
         let top = entry
             .surface
             .wl_surface()
