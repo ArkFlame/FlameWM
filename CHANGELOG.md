@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.2.116
+
+- Fixed: right-clicking a tray icon on X11 could loop between the taskbar and the tray helper.
+- Fixed: GTK3 icons of the older tray type now appear, and their menus open beside the icon.
+
 ## 0.2.115
 
 - Changed: the GPU is used by default (`renderBackend` unset or `auto`); without a usable GPU the CPU is used. A saved `cpu` choice is kept.
