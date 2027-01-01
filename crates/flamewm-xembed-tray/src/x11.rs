@@ -26,13 +26,14 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{self, ConnectionExt as _, ReportLevel};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    CLIENT_MESSAGE_EVENT, ClientMessageEvent, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
-    ConnectionExt as _, CreateWindowAux, DESTROY_NOTIFY_EVENT, EventMask, ImageFormat, MapState,
-    Rectangle, SELECTION_CLEAR_EVENT, Screen, SetMode, StackMode, UNMAP_NOTIFY_EVENT, VisualClass,
-    WindowClass,
+    AtomEnum, CLIENT_MESSAGE_EVENT, ClientMessageEvent, ClipOrdering, ColormapAlloc,
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, DESTROY_NOTIFY_EVENT, EventMask,
+    ImageFormat, MapState, PropMode, Rectangle, SELECTION_CLEAR_EVENT, Screen, SetMode, StackMode,
+    UNMAP_NOTIFY_EVENT, VisualClass, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::bus::Click;
 use crate::{
@@ -42,6 +43,10 @@ use crate::{
 
 const SELECTION_PREFIX: &str = "_NET_SYSTEM_TRAY_S";
 const OPCODE_ATOM: &str = "_NET_SYSTEM_TRAY_OPCODE";
+/// Tells clients which visual to create their icon with. Without it GTK uses the 24-bit root visual
+/// with a `ParentRelative` background, and the server refuses (`BadMatch`) to reparent that window
+/// into a 32-bit container, so the icon never docks.
+const VISUAL_ATOM: &str = "_NET_SYSTEM_TRAY_VISUAL";
 const MANAGER_ATOM: &str = "MANAGER";
 const XEMBED_ATOM: &str = "_XEMBED";
 /// `XEMBED_EMBEDDED_NOTIFY`, the message that tells a client it now has a container.
@@ -179,6 +184,7 @@ impl XEmbedTray {
             utf8_string,
             wm_name,
             string,
+            visual_atom,
         ] = intern_array(
             &conn,
             false,
@@ -191,6 +197,7 @@ impl XEmbedTray {
                 "UTF8_STRING",
                 "WM_NAME",
                 "STRING",
+                VISUAL_ATOM,
             ],
         )
         .map_err(x11_error)?;
@@ -209,6 +216,18 @@ impl XEmbedTray {
             WindowClass::INPUT_ONLY,
             x11rb::COPY_FROM_PARENT,
             &CreateWindowAux::new(),
+        )
+        .map_err(x11_error)?
+        .check()
+        .map_err(x11_error)?;
+
+        // Published before the selection is claimed, so no client reads the tray without it.
+        conn.change_property32(
+            PropMode::REPLACE,
+            owner,
+            visual_atom,
+            AtomEnum::VISUALID,
+            &[pick.id],
         )
         .map_err(x11_error)?
         .check()
@@ -402,6 +421,10 @@ impl XEmbedTray {
             &ConfigureWindowAux::new()
                 .x(origin.0)
                 .y(origin.1)
+                // The container was sized when the client docked, which can be before the client sized
+                // itself (GTK docks at 1x1). A smaller container lets the XTest click miss it.
+                .width(u32::from(geometry.width))
+                .height(u32::from(geometry.height))
                 .stack_mode(StackMode::ABOVE),
         )
         .map_err(x11_error)?;
@@ -452,6 +475,17 @@ impl XEmbedTray {
                 conn.send_event(false, click.window, EventMask::BUTTON_RELEASE, release)
                     .map_err(x11_error)?;
             }
+            // XTest hits whatever is under the pointer. If that is not this container (the pointer
+            // moved on), a click would land on another window, possibly the tray icon itself.
+            ClickMode::XTest
+                if !self.wayland
+                    && conn
+                        .query_pointer(self.root)
+                        .map_err(x11_error)?
+                        .reply()
+                        .map_err(x11_error)?
+                        .child
+                        != docked.container => {}
             ClickMode::XTest => {
                 conn.xtest_fake_input(
                     BUTTON_PRESS_EVENT,
@@ -497,7 +531,8 @@ impl XEmbedTray {
         Ok(())
     }
 
-    /// Empties a container's input region, sends it below its siblings and back off-screen.
+    /// Empties a container's input region and sends it below its siblings, as KDE does. It stays
+    /// where the click put it: the client opens its menu later, at the position of its icon.
     fn hide_container(&self, container: u32) -> FlameResult<()> {
         let conn = &self.conn;
         conn.shape_rectangles(
@@ -512,10 +547,7 @@ impl XEmbedTray {
         .map_err(x11_error)?;
         conn.configure_window(
             container,
-            &ConfigureWindowAux::new()
-                .x(i32::from(HIDDEN_POSITION))
-                .y(i32::from(HIDDEN_POSITION))
-                .stack_mode(StackMode::BELOW),
+            &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
         )
         .map_err(x11_error)?;
         Ok(())
@@ -836,5 +868,102 @@ mod tests {
         assert_eq!(word(&event, 4), Some(0x0040_0007));
         assert_eq!(words::<2>(&event, 4), Some([0x0040_0007, 0]));
         assert_eq!(words::<6>(&event, 28), None);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::TrayClick;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+
+    /// Needs a private X server: `DISPLAY=:N cargo test -p flamewm-xembed-tray -- --ignored`.
+    /// It claims the tray selection, so never point it at a live desktop.
+    /// GTK docks at 1x1 and grows afterwards. A right-click must still reach the client, not the
+    /// panel under the pointer, which forwards it back here and loops.
+    #[test]
+    #[ignore = "needs a private Xvfb"]
+    fn xtest_click_lands_in_the_docked_client_not_the_panel_under_it() {
+        let mut tray = XEmbedTray::claim().expect("claim the tray selection");
+        let conn = RustConnection::connect(None).expect("connect").0;
+        let root = conn.setup().roots[0].root;
+        let window = |x: i16, size: u16, events: EventMask| {
+            let id = conn.generate_id().expect("id");
+            let aux = CreateWindowAux::new()
+                .override_redirect(1u32)
+                .event_mask(events);
+            conn.create_window(
+                0,
+                id,
+                root,
+                x,
+                0,
+                size,
+                size,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &aux,
+            )
+            .expect("create")
+            .check()
+            .expect("created");
+            id
+        };
+        let panel = window(100, 16, EventMask::BUTTON_PRESS);
+        conn.map_window(panel).expect("map");
+        let client = window(0, 1, EventMask::NO_EVENT);
+        conn.xtest_fake_input(6, 0, 0, root, 108, 8, 0)
+            .expect("move pointer");
+        conn.sync().expect("sync");
+        tray.dock(client).expect("dock").expect("docked");
+        conn.configure_window(client, &ConfigureWindowAux::new().width(16).height(16))
+            .expect("grow");
+        // Selected after docking, so the click still goes by XTest.
+        conn.change_window_attributes(
+            client,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+        )
+        .expect("select");
+        conn.sync().expect("sync");
+        tray.forward_click(Click {
+            window: client,
+            kind: TrayClick::ContextMenu,
+            root: (108, 8),
+        })
+        .expect("forward");
+        tray.conn.sync().expect("sync");
+        conn.sync().expect("sync");
+        let mut pressed = Vec::new();
+        while let Some(event) = conn.poll_for_event().expect("poll") {
+            if let Event::ButtonPress(press) = event {
+                pressed.push(press.event);
+            }
+        }
+        assert_eq!(pressed, [client]);
+    }
+
+    #[test]
+    #[ignore = "needs a private Xvfb"]
+    fn selection_owner_publishes_the_container_visual() {
+        let tray = XEmbedTray::claim().expect("claim the tray selection");
+        let published = tray
+            .conn
+            .intern_atom(false, VISUAL_ATOM.as_bytes())
+            .expect("intern")
+            .reply()
+            .expect("atom")
+            .atom;
+        let value = tray
+            .conn
+            .get_property(false, tray.owner, published, AtomEnum::VISUALID, 0, 1)
+            .expect("get property")
+            .reply()
+            .expect("property");
+        assert_eq!(
+            value.value32().and_then(|mut v| v.next()),
+            Some(tray.visual.id)
+        );
     }
 }
