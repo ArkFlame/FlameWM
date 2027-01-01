@@ -12,12 +12,20 @@ use flamewm_render_core::{PixelBackend, PixelOp, RoundedRect};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_int, c_short, c_ulong};
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ENV_HELPER: &str = "FLAMEWM_GPU_HELPER";
 const HELPER_NAME: &str = "flamewm-gpu-helper";
+
+const ENV_EGL_VENDOR: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+const MESA_EGL_VENDOR: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+
+/// The EGL vendor file to force on the helper: Mesa's, when installed and the user chose none.
+fn mesa_vendor_override(user_set: bool, mesa_present: bool) -> Option<&'static str> {
+    (!user_set && mesa_present).then_some(MESA_EGL_VENDOR)
+}
 
 /// Deadline for one per-frame request and reply.
 const EXCHANGE_DEADLINE: Duration = Duration::from_millis(1000);
@@ -70,7 +78,36 @@ impl RemoteGpu {
     pub(super) fn spawn(mode: GpuMode) -> Result<Self, String> {
         let GpuMode::Hardware = mode;
         let program = helper_path()?;
-        let mut child = Command::new(&program)
+        let vendor = mesa_vendor_override(
+            std::env::var_os(ENV_EGL_VENDOR).is_some(),
+            Path::new(MESA_EGL_VENDOR).exists(),
+        );
+        if let Some(vendor) = vendor {
+            // Prefer the Mesa (integrated) GPU. Mesa without a usable device may offer a software
+            // rasteriser, which is never used; either failure retries with the system's EGL choice.
+            match Self::start(&program, mode, Some(vendor)) {
+                Ok(remote) if !super::classifier::is_software_renderer(&remote.device) => {
+                    return Ok(remote);
+                }
+                Ok(remote) => eprintln!(
+                    "flamewm-render-x11: Mesa EGL helper is software ({}), using system EGL",
+                    remote.device
+                ),
+                Err(error) => eprintln!(
+                    "flamewm-render-x11: Mesa EGL helper failed ({error}), using system EGL"
+                ),
+            }
+        }
+        Self::start(&program, mode, None)
+    }
+
+    /// Starts one helper and reads its handshake. `egl_vendor` is set on this child only.
+    fn start(program: &Path, mode: GpuMode, egl_vendor: Option<&str>) -> Result<Self, String> {
+        let mut command = Command::new(program);
+        if let Some(vendor) = egl_vendor {
+            command.env(ENV_EGL_VENDOR, vendor);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -741,6 +778,13 @@ fn decode_request(body: &[u8]) -> Result<Request<'_>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesa_is_forced_only_when_installed_and_the_user_chose_no_vendor() {
+        assert_eq!(mesa_vendor_override(false, true), Some(MESA_EGL_VENDOR));
+        assert_eq!(mesa_vendor_override(true, true), None);
+        assert_eq!(mesa_vendor_override(false, false), None);
+    }
 
     #[test]
     fn request_round_trips_every_op_variant() {

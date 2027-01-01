@@ -64,6 +64,7 @@ pub(super) fn drain_pumped_events(
     }
     // One client-list publish per batch: manage/unmanage only mark it dirty, so a mass
     // teardown pays a single root QueryTree instead of one per destroyed window.
+    wm.reconcile_windowed_bypass()?;
     wm.flush_client_list_publish()?;
     Ok(DrainOutcome {
         dispatched: batch,
@@ -212,6 +213,7 @@ where
         )?;
         // A deferred client-list publish requested after the last drain (edge-drag or workspace
         // ticks) must reach the root before this turn blocks, so nothing is stale across the wait.
+        wm.reconcile_windowed_bypass()?;
         wm.flush_client_list_publish()?;
         // A bounded drain that stopped at its cap leaves buffered X events that will not make the
         // registered fd readable again (x11rb already read them into userspace). Reschedule at

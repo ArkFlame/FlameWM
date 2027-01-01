@@ -181,12 +181,31 @@ pub(super) fn dmabuf_fourcc_opaque(code: Fourcc) -> Option<bool> {
     }
 }
 
+/// `opaque` (element-local) minus a `corner`-sided square at each corner of `size`, so rounded
+/// corners a client wrongly declares opaque are still blended.
+pub(super) fn without_corners(
+    opaque: &[Rectangle<i32, Physical>],
+    size: smithay::utils::Size<i32, Physical>,
+    corner: i32,
+) -> Vec<Rectangle<i32, Physical>> {
+    let (right, bottom) = ((size.w - corner).max(0), (size.h - corner).max(0));
+    let corners = [(0, 0), (right, 0), (0, bottom), (right, bottom)]
+        .map(|at| Rectangle::new(at.into(), (corner, corner).into()));
+    opaque
+        .iter()
+        .flat_map(|rect| rect.subtract_rects(corners))
+        .collect()
+}
+
 /// A popup's client surface with its declared opaque region ignored. A client may mark its whole
 /// rectangle opaque while its corners are transparent. The renderer then skips redrawing what lies
 /// beneath that rectangle, and the stale framebuffer shows the desktop through the corners. A popup
 /// is translucent by design, so it promises no opaque area and the windows beneath always composite.
 pub struct TranslucentPopupElement {
     inner: smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlowRenderer>,
+    /// Set for a client-decorated window: its declared opaque region counts, minus a square of this
+    /// side at each corner. `None` (popups) claims nothing.
+    corner: Option<i32>,
 }
 
 impl TranslucentPopupElement {
@@ -195,7 +214,23 @@ impl TranslucentPopupElement {
             GlowRenderer,
         >,
     ) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            corner: None,
+        }
+    }
+
+    /// A window that draws its own decorations, such as Firefox: opaque except its corners.
+    pub fn window(
+        inner: smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            GlowRenderer,
+        >,
+        corner: i32,
+    ) -> Self {
+        Self {
+            inner,
+            corner: Some(corner),
+        }
     }
 }
 
@@ -230,9 +265,18 @@ impl smithay::backend::renderer::element::Element for TranslucentPopupElement {
 
     fn opaque_regions(
         &self,
-        _scale: smithay::utils::Scale<f64>,
+        scale: smithay::utils::Scale<f64>,
     ) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
-        smithay::backend::renderer::utils::OpaqueRegions::default()
+        let Some(corner) = self.corner else {
+            return Default::default();
+        };
+        without_corners(
+            &self.inner.opaque_regions(scale),
+            self.inner.geometry(scale).size,
+            corner,
+        )
+        .into_iter()
+        .collect()
     }
 
     fn alpha(&self) -> f32 {
@@ -740,6 +784,8 @@ pub(super) struct DesktopBackdrop {
     /// that later covers any of it forces the recapture.
     pub(super) pending_damage: PendingDamage,
     pub(super) pixels: Vec<u8>,
+    /// The blurred capture on the GPU ([`gpu_blur`]); `pixels` is then empty.
+    pub(super) gpu: Option<gpu_blur::GpuTexture>,
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
 }
@@ -1828,7 +1874,7 @@ thread_local! {
 /// Blur radius in stored (1/[`DESKTOP_SCALE`]) texels for `blur_percent` on an output at `scale`.
 /// 100% is [`MAX_BLUR_RADIUS_PX`] logical px, so the blur covers the same logical extent on every
 /// output instead of half as much at 200%.
-fn desktop_blur_radius(blur_percent: u8, scale: f64) -> f32 {
+pub(super) fn desktop_blur_radius(blur_percent: u8, scale: f64) -> f32 {
     MAX_BLUR_RADIUS_PX * scale as f32 * f32::from(blur_percent) / 100.0 / DESKTOP_SCALE as f32
 }
 
@@ -2476,6 +2522,10 @@ fn refresh_capture(
                 let Some(desktop) = decorations.desktops.get_mut(name) else {
                     return false;
                 };
+                // A GPU capture does not survive a new GL context (resume).
+                if desktop.gpu.as_ref().is_some_and(|gpu| !gpu.live(renderer)) {
+                    return false;
+                }
                 if (desktop.width, desktop.height) != dims
                     || desktop.origin != origin
                     || !desktop
@@ -2609,6 +2659,48 @@ fn start_capture(
         clock.gpu_wait(&rendered.sync);
     }
     clock.split("render");
+    if gpu_blur::enabled() {
+        let spare = state
+            .decorations
+            .borrow()
+            .desktops
+            .get(name)
+            .and_then(|desktop| desktop.gpu.clone());
+        if let Some(gpu) =
+            gpu_blur::blur(renderer, &texture, dims, target.scale, blur_percent, spare)
+        {
+            // Blurred on the GPU: installed at once, with no readback, worker or tile cache.
+            let commits: Vec<StampEntry> = DESKTOP_STAMP.with(|slot| {
+                slot.borrow()
+                    .iter()
+                    .map(|entry| (entry.rect, entry.commit))
+                    .collect()
+            });
+            DESKTOP_TRACKER.with(|slots| {
+                slots.borrow_mut().insert(
+                    name.to_owned(),
+                    (tracker_key, target.output.clone(), tracker),
+                );
+            });
+            {
+                let mut decorations = state.decorations.borrow_mut();
+                decorations.scratch.insert(name.to_owned(), (dims, texture));
+                decorations.set_desktop_gpu(name, dims, origin, commits, gpu);
+                if let Some(desktop) = decorations.desktops.get_mut(name) {
+                    desktop
+                        .pending_damage
+                        .set_capture_key(target.scale, blur_percent);
+                }
+            }
+            CAPTURE_FAILURES.set(0);
+            // This frame's elements are not built yet, but another output may already be painted.
+            if state.layout_outputs.len() > 1 {
+                paint_output(state, &target.output);
+            }
+            clock.split("store");
+            return Ok(());
+        }
+    }
     // The stamp was collected by this frame's cache check, so it describes the scene drawn above. Each
     // tile is keyed by the surfaces that reach it: a tile another workspace or window already blurred
     // with the same neighbourhood is copied from the cache instead of being blurred again.
@@ -3846,5 +3938,20 @@ mod transient_consumer_tests {
         assert_eq!(regions.len(), 1);
         add_transient_samplers(&mut regions, &card, push);
         assert_eq!(regions.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_window_stays_opaque_except_its_corners() {
+        let all = Rectangle::new((0, 0).into(), (100, 80).into());
+        let kept = without_corners(&[all], (100, 80).into(), 10);
+        let area: i32 = kept.iter().map(|rect| rect.size.w * rect.size.h).sum();
+        assert_eq!(area, 100 * 80 - 4 * 100);
+        assert!(kept.iter().all(|rect| !rect.contains((0, 0))));
+        assert_eq!(without_corners(&[], (100, 80).into(), 10).len(), 0);
     }
 }

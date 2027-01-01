@@ -159,6 +159,8 @@ pub struct Props {
     gtk_frame_extents: Atom,
     net_wm_state: Atom,
     fullscreen: Atom,
+    max_vert: Atom,
+    max_horz: Atom,
     /// Window types a fullscreen decision must never override: menu, dropdown, popup menu,
     /// tooltip, combo, drag-and-drop and notification (`_NET_WM_WINDOW_TYPE_*`).
     menu_types: Vec<u32>,
@@ -300,6 +302,8 @@ impl Props {
             window_material,
             gtk_frame_extents,
             net_wm_state,
+            max_vert,
+            max_horz,
             fullscreen,
             net_wm_name,
             cm_selection,
@@ -329,6 +333,8 @@ impl Props {
                 "_GTK_FRAME_EXTENTS",
                 "_NET_WM_STATE",
                 "_NET_WM_STATE_FULLSCREEN",
+                "_NET_WM_STATE_MAXIMIZED_VERT",
+                "_NET_WM_STATE_MAXIMIZED_HORZ",
                 "_NET_WM_NAME",
                 "_NET_WM_CM_S0",
                 "_FLAMEWM_COMPOSITOR_BACKDROP",
@@ -375,6 +381,8 @@ impl Props {
             window_material,
             gtk_frame_extents,
             net_wm_state,
+            max_vert,
+            max_horz,
             fullscreen,
             menu_types,
             net_wm_name,
@@ -925,6 +933,8 @@ impl Props {
         // `state` and `gtk` are only tested, so they are scanned in the reply instead of being
         // collected into a `Vec` first.
         let fullscreen = reply_u32_iter(state.as_ref()).any(|value| value == self.fullscreen);
+        let has = |atom: Atom| reply_u32_iter(state.as_ref()).any(|value| value == atom);
+        let maximized = has(self.max_vert) && has(self.max_horz);
         let gtk_present = reply_u32_iter(gtk.as_ref()).take(4).count() == 4;
         let material = parse_window_material(&reply_u32s(material.as_ref()));
         let types = reply_u32s(types.as_ref());
@@ -935,6 +945,7 @@ impl Props {
         MapProperties {
             kind,
             fullscreen,
+            maximized,
             menu_like,
             gtk_frame_extents_present: gtk_present,
             material,
@@ -1029,6 +1040,8 @@ pub struct MapProperties {
     /// Dock, desktop or other, from `_NET_WM_WINDOW_TYPE`; decides the map route.
     pub kind: Kind,
     pub fullscreen: bool,
+    /// `_NET_WM_STATE` carried both maximize axes before the map.
+    pub maximized: bool,
     /// The window type is menu-like; never a fullscreen candidate.
     pub menu_like: bool,
     pub gtk_frame_extents_present: bool,
@@ -2728,6 +2741,10 @@ impl State {
             window.is_transient_for().is_some(),
             false,
         );
+        let wants_maximized = properties
+            .as_ref()
+            .is_some_and(|properties| properties.maximized);
+        let intent = intent.at_map(wants_maximized);
         if let Some(props) = self.props.as_ref() {
             props.note_fullscreen(xid, intent, (w, h));
         }
@@ -2769,6 +2786,11 @@ impl State {
         self.sync_client_min_for(id);
         if let Some(props) = self.props.as_ref() {
             props.managed_ids.borrow_mut().insert(wid, id);
+        }
+        // Firefox asks for maximize before mapping; Smithay does not read that property, so
+        // without this the first state write drops the request.
+        if wants_maximized {
+            self.set_maximized_id(id, true);
         }
         if wants_fullscreen {
             let output = self.output_rect_of(id);

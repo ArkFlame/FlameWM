@@ -44,8 +44,6 @@ impl AppearanceTab {
 /// Every control action the Settings markup may emit. Parsing is pure, so the
 /// markup coverage test can check each `data-action` without side effects.
 pub(crate) enum SettingsAction {
-    /// The disabled Vulkan segment: names why nothing changes, never stores a value.
-    RenderBackendUnavailable,
     /// Runs the GPU probe in a child process; the Settings process never loads GL.
     RenderBackendCheck,
     FileManagerCycle,
@@ -1066,8 +1064,6 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             key: "renderBackend",
             value: "cpu",
         }),
-        // Disabled in the markup until Vulkan is built (phase 4).
-        "settings.render-backend.vulkan" => Ok(SettingsAction::RenderBackendUnavailable),
         "settings.render-backend.check" => Ok(SettingsAction::RenderBackendCheck),
         "settings.render-backend.opengl" => Ok(SettingsAction::TextSelect {
             key: "renderBackend",

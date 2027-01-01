@@ -44,7 +44,6 @@ mod cursor_theme;
 mod damage_plan;
 mod events;
 mod geometry;
-mod gpu_frame;
 mod images;
 mod paranoid_damage;
 mod xdnd;
@@ -152,10 +151,6 @@ pub(crate) struct X11App {
     pub(crate) cached_paint: Option<CachedPaint>,
     /// Per-node paint memo behind `cached_paint`; re-emits only nodes whose inputs changed.
     pub(crate) paint_nodes: scroll::PaintNodeCache,
-    /// Retained whole-frame scratch of the GPU paint path: the RGBA8 scene and the ARGB32 words
-    /// packed from it. Reused between frames so a steady surface does not fault fresh pages.
-    pub(crate) gpu_frame_rgba: Vec<u8>,
-    pub(crate) gpu_frame_words: Vec<u32>,
     pub(crate) cached_layout_key: Option<LayoutKey>,
     /// Hover node whose `:hover` style the retained layout was built with. A hover move that
     /// changes a box or text measure relayouts; colour-only hover keeps the layout.
@@ -762,8 +757,6 @@ impl X11App {
             layout: None,
             cached_paint: None,
             paint_nodes: Default::default(),
-            gpu_frame_rgba: Vec::new(),
-            gpu_frame_words: Vec::new(),
             cached_layout_key: None,
             cached_layout_hover: None,
             cached_layout_focus: None,

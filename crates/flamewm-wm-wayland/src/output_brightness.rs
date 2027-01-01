@@ -197,7 +197,8 @@ impl OutputBrightness {
     /// revision, which the scene cache's stamp includes, so the cached veil is rebuilt.
     pub fn record_lut(&mut self, connector: &str, carried: bool) {
         let changed = if carried {
-            self.lut_carried.insert(connector.to_owned())
+            // Called on every paint: allocate the key only when it is actually new.
+            !self.lut_carried.contains(connector) && self.lut_carried.insert(connector.to_owned())
         } else {
             self.lut_carried.remove(connector)
         };

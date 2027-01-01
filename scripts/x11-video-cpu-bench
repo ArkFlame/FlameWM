@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# X server CPU during 60 fps video on a private Xvfb (software drawing, like Xorg without glamor),
+# as percent of one core. Usage: FLAMEWM_BIN=<release flamewm> scripts/x11-video-cpu-bench <windowed|fullscreen>
+set -u
+R=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-xbench.XXXXXX")
+export HOME=$R XDG_CONFIG_HOME=$R/config XDG_CACHE_HOME=$R/cache XDG_DATA_HOME=$R/data XDG_RUNTIME_DIR=$R/run FLAMEWM_CONFIG_DIR=$R/config/flamewm
+mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+w() { read -r -t "$1" <> <(:) || :; }
+Xvfb :734 -screen 0 1920x1080x24 >"$R/xvfb.log" 2>&1 & XV=$!
+export DISPLAY=:734
+w 1
+${FLAMEWM_BIN:?set FLAMEWM_BIN to the release flamewm} >"$R/wm.log" 2>&1 & WM=$!
+w 2
+fs=; [[ "${1:-windowed}" == fullscreen ]] && fs=-fs
+ffplay -loglevel quiet $fs -f lavfi -i testsrc2=size=1280x720:rate=60 & V=$!
+w 4
+ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+x0=$(ticks $XV); w 10; x1=$(ticks $XV)
+echo "${1:-windowed} xserver=$(( (x1 - x0) / 10 ))% redirected=$(xprop -root _FLAMEWM_REDIRECTED_FRAMES | grep -o '0x[0-9a-f]*' | wc -l)"
+kill "$V" "$WM" "$XV" 2>/dev/null; wait 2>/dev/null
+rm -rf "$R"

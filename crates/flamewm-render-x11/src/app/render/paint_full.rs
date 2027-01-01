@@ -16,17 +16,17 @@ pub(crate) fn window_clip_rect(width: u32, height: u32) -> XRectangle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FullPaintStep {
     ResetClip,
-    GpuOrClear,
+    Clear,
     PaintCommands,
     FinishBackdrops,
     Present,
 }
 
-/// The clip is restored before either the GPU attempt or the XRender clear/paint path.
+/// The clip is restored before the clear/paint path.
 pub(crate) fn full_paint_steps() -> [FullPaintStep; 5] {
     [
         FullPaintStep::ResetClip,
-        FullPaintStep::GpuOrClear,
+        FullPaintStep::Clear,
         FullPaintStep::PaintCommands,
         FullPaintStep::FinishBackdrops,
         FullPaintStep::Present,
@@ -141,19 +141,7 @@ impl X11App {
         for step in full_paint_steps() {
             match step {
                 FullPaintStep::ResetClip => self.reset_destination_clip()?,
-                FullPaintStep::GpuOrClear => {
-                    // Counts every whole-frame attempt; the `render.clear` count is the XRender frames.
-                    let gpu = {
-                        let _gpu_guard = flamewm_profiler::start("render.gpu_frame");
-                        unsafe { self.paint_full_gpu(document, scale) }
-                    };
-                    if let Some(gpu_count) = gpu {
-                        // The whole-frame painter never runs `FinishBackdrops` and never refreshes node
-                        // blurs, so any retained entry would describe an earlier scene. Drop them.
-                        self.clear_node_backdrops();
-                        unsafe { self.present_scene()? };
-                        return Ok(gpu_count);
-                    }
+                FullPaintStep::Clear => {
                     let commands: &[PaintCommand] = self
                         .cached_paint
                         .as_ref()
@@ -245,7 +233,7 @@ mod tests {
         assert_eq!((grown.width, grown.height), (1594, 820));
     }
 
-    /// The ordered plan, not source text, proves the clip is reset before the GPU/XRender fill and
+    /// The ordered plan, not source text, proves the clip is reset before the XRender fill and
     /// that region cleanup uses the same reset owner before any copy.
     #[test]
     fn full_paint_plan_resets_the_clip_before_any_fill() {
@@ -260,8 +248,8 @@ mod tests {
         );
         let fill = steps
             .iter()
-            .position(|step| *step == FullPaintStep::GpuOrClear)
-            .expect("GPU or XRender fill phase");
+            .position(|step| *step == FullPaintStep::Clear)
+            .expect("XRender fill phase");
         assert_eq!(fill, 1, "clip reset must precede the first fill");
         let cleanup = region_ops(&[], Some(RegionFailure::Clip(0)), false);
         assert!(cleanup.contains(&RegionOp::ResetDestinationClip));

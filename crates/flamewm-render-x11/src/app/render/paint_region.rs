@@ -266,7 +266,7 @@ impl X11App {
         let merged = merge_adjacent_regions(regions);
         let regions = merged.as_deref().unwrap_or(regions);
         // Defence in depth: the planner already refuses these, but a scaled region must never run on
-        // the GPU whole-frame path or the tile plan, whose bounds are not device-exact.
+        // the tile plan, whose bounds are not device-exact.
         if scale != 1.0 && super::damage_plan::scaled_paint_path_active() {
             return Err("region paint refused on the scaled whole-frame path".to_string());
         }

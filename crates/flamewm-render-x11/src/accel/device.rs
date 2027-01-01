@@ -305,6 +305,7 @@ pub(crate) fn gpu_blur_rgba(pixels: &mut [u8], width: u32, height: u32, radius: 
 
 /// Runs `ops` on the GPU only. `false` means the GPU did not run them and the frame is untouched,
 /// so the caller keeps its own painter; the CPU batch is not used because its edges differ.
+#[cfg(test)]
 pub(crate) fn try_gpu_batch(
     pixels: &mut [u8],
     width: u32,

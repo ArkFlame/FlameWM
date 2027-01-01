@@ -1,10 +1,10 @@
-//! The Rendering row on the Appearance page: CPU, OpenGL and a disabled Vulkan segment.
+//! The Rendering row on the Appearance page: CPU and OpenGL segments.
 //! It reads only the stored `renderBackend`. The Settings process never loads a GPU library.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Segment ids in `ui/settings.html`. Vulkan is shown disabled until it is built (phase 4).
+/// Segment ids in `ui/settings.html`.
 pub(crate) const RENDER_BACKEND_OPTIONS: &[(&str, &str)] = &[
     ("cpu", "render-backend-cpu"),
     ("opengl", "render-backend-opengl"),
@@ -14,9 +14,9 @@ pub(crate) const RENDER_BACKEND_OPTIONS: &[(&str, &str)] = &[
 /// running session, which this page does not probe.
 pub(crate) fn status_text(backend: &str) -> String {
     match backend {
-        "opengl" => "OpenGL runs blur and backdrops on the GPU and switches live on X11. A failure falls back to CPU and logs one line. Wayland applies after restart."
+        "cpu" => "CPU renders blur and backdrops. No GPU library is loaded.".to_owned(),
+        _ => "OpenGL runs blur and backdrops on the GPU and switches live on X11. A failure falls back to CPU and logs one line. Wayland applies after restart."
             .to_owned(),
-        _ => "CPU renders blur and backdrops. No GPU library is loaded.".to_owned(),
     }
 }
 
@@ -134,7 +134,7 @@ mod tests {
     fn status_text_names_the_backend_and_never_claims_vulkan_works() {
         assert!(status_text("opengl").starts_with("OpenGL"));
         assert!(status_text("cpu").contains("No GPU library"));
-        assert!(!status_text("vulkan").contains("GPU runs"));
+        assert!(status_text("auto").starts_with("OpenGL"));
         assert!(
             RENDER_BACKEND_OPTIONS
                 .iter()

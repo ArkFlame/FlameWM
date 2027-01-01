@@ -18,6 +18,7 @@ const COLOUR_FILTERS: &[&str] = &[
 ];
 const ZOOM_FOLLOW_MODES: &[&str] = &["proportional", "centred", "push"];
 const RENDER_ACCELERATIONS: &[&str] = &["cpu", "gpu"];
+// `vulkan` is not offered, but a saved one must still load; it behaves as `auto`.
 const RENDER_BACKENDS: &[&str] = &["auto", "cpu", "opengl", "vulkan"];
 const DECORATIONS: &[&str] = &["rounded", "squared"];
 const TITLEBAR_BUTTON_STYLES: &[&str] = &["circle", "square"];
@@ -469,7 +470,7 @@ impl ProductSettings {
             return invalid("renderAcceleration must be cpu or gpu");
         }
         if !RENDER_BACKENDS.contains(&self.render_backend.as_str()) {
-            return invalid("renderBackend must be auto, cpu, opengl or vulkan");
+            return invalid("renderBackend must be auto, cpu or opengl");
         }
         if !DECORATIONS.contains(&self.decoration.as_str()) {
             return invalid("decoration must be rounded or squared");

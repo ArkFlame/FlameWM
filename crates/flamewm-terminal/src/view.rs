@@ -539,8 +539,12 @@ impl RunCache {
                 &decoded
             };
             let n = runs_for_line(line, screen, palette, options, index, row, &mut runs);
-            // Cloned straight into the shared row: no intermediate `Vec` allocation and copy.
-            self.rows[row] = Row::from(&runs[..n]);
+            // A TUI redraw often erases and rewrites a line with what it already showed. Such a row keeps its
+            // allocation, so nothing is cloned and later stages skip it on a pointer compare.
+            if self.rows[row][..] != runs[..n] {
+                // Cloned straight into the shared row: no intermediate `Vec` allocation and copy.
+                self.rows[row] = Row::from(&runs[..n]);
+            }
         }
         self.rebuilt = rebuilt;
         self.decoded = decoded;
@@ -885,6 +889,20 @@ mod tests {
             );
             before = after;
         }
+    }
+
+    #[test]
+    fn rewriting_a_row_with_the_same_content_keeps_its_allocation() {
+        let p = palette();
+        let mut screen = Screen::new(20, 3, 100);
+        let mut cache = RunCache::default();
+        let options = opts(false);
+        feed(&mut screen, b"status\r\nfooter");
+        let before = cache.update(&mut screen, &p, &options).to_vec();
+        feed(&mut screen, b"\x1b[1;1H\x1b[2Kstatus");
+        let after = cache.update(&mut screen, &p, &options).to_vec();
+        assert_eq!(cache.rebuilt, 1, "the written row is still checked");
+        assert!(Arc::ptr_eq(&before[0], &after[0]));
     }
 
     /// Toggling the cursor on and off (blink) damages only the cursor's row, not the grid.

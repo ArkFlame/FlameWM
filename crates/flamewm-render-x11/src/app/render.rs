@@ -1,5 +1,4 @@
 mod frame;
-mod gpu;
 mod paint;
 mod paint_full;
 mod paint_region;
@@ -32,7 +31,7 @@ use super::damage_plan::{
     tile_damage_enabled, tile_damage_env_override, tile_damage_strips_into,
 };
 
-use flamewm_render_core::{ImageTreatment, LayoutChange, PaintCommand};
+use flamewm_render_core::{LayoutChange, PaintCommand};
 
 fn desktop_tile_damage_enabled(role: X11WindowRole, override_value: Option<&str>) -> bool {
     role == X11WindowRole::Desktop && tile_damage_enabled(true, override_value)
@@ -67,8 +66,6 @@ fn paint_commands_for_surface(
         .filter(|command| !matches!(command, PaintCommand::NodeBackdrop { .. }))
         .collect()
 }
-
-use super::gpu_frame::{self, FrameSource};
 
 use super::primitives::{scale_rect, snap_device_rect};
 

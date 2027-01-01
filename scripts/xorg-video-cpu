@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Why does Xorg use CPU during video? Start the video, then run: bash xorg-video-cpu
+# Reads only; prints the report and saves it next to the home directory.
+out="$HOME/xorg-video-cpu.txt"
+{
+  echo "== session: ${XDG_SESSION_TYPE:-unknown} / ${XDG_CURRENT_DESKTOP:-unknown}"
+  dpkg-query -W -f='flamewm ${Version}\n' flamewm 2>/dev/null
+  echo "== gpu"; lspci -k 2>/dev/null | grep -A3 -E 'VGA|3D|Display' | grep -E 'VGA|3D|Display|driver in use'
+  echo "== kernel line"; grep -oE 'nomodeset|[a-z0-9_.]*modeset=[0-9]+' /proc/cmdline || echo "no modeset overrides"
+  echo "== OpenGL renderer (llvmpipe means no GPU)"; glxinfo -B 2>/dev/null | grep -E 'renderer string|Accelerated' || echo "install mesa-utils for this line"
+  echo "== Xorg acceleration"
+  log=$(ls -t "$HOME"/.local/share/xorg/Xorg.*.log /var/log/Xorg.*.log 2>/dev/null | head -1)
+  if [ -n "$log" ]; then grep -iE 'glamor|DRI3|fbdev|vesa|llvmpipe|swrast|AccelMethod|\(EE\)' "$log" | head -25; else echo "no Xorg log found"; fi
+  echo "== CPU over 5 seconds of playback"; top -b -d 5 -n 2 | awk '/^top -/{n++} n==2' | sed -n '7,16p'
+  echo "== windows held off screen (a fullscreen video should not count)"
+  xprop -root _FLAMEWM_REDIRECTED_FRAMES _NET_CLIENT_LIST 2>/dev/null
+} 2>&1 | tee "$out"
+echo "saved to $out"

@@ -105,6 +105,11 @@ pub(super) struct InheritedSession {
     stacking: Vec<Window>,
 }
 
+/// A client asks for maximize only when both axes are set.
+fn asks_maximized(states: &[Atom], vert: Atom, horz: Atom) -> bool {
+    states.contains(&vert) && states.contains(&horz)
+}
+
 /// Workspace index a `_NET_WM_DESKTOP` or `_NET_CURRENT_DESKTOP` value names in this session.
 /// `None` for every desktop (sticky, whose state comes from `_NET_WM_STATE`) and for a value beyond
 /// the product maximum. An index past this session's count clamps to its last desktop, as an
@@ -381,25 +386,13 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Puts an adopted client back where the previous instance left it: maximized from
-    /// `_NET_WM_STATE`, and minimized when its `WM_STATE` is iconic. Desktop, sticky and fullscreen
-    /// already applied in `manage`, from the `_NET_WM_DESKTOP` read before it was overwritten.
+    /// Puts an adopted client back where the previous instance left it: minimized when its
+    /// `WM_STATE` is iconic. Desktop, sticky, fullscreen and maximize already applied in `manage`.
     fn restore_adopted_state(
         &mut self,
         window: Window,
         iconic: bool,
     ) -> Result<(), ReplyOrIdError> {
-        let states = self.cached_net_wm_state(window)?;
-        let wants_maximized = states.contains(&self.atoms.net_wm_state_maximized_vert)
-            && states.contains(&self.atoms.net_wm_state_maximized_horz);
-        if wants_maximized
-            && self
-                .clients
-                .get(&window)
-                .is_some_and(|state| state.is_floating() && !state.is_fullscreen())
-        {
-            self.commit_maximize(window)?;
-        }
         // The same taskbar rule as `minimize`: without the running-window area a minimized client
         // would have no entry to restore it from.
         if iconic && crate::live_settings::taskbar_activities() {
@@ -815,6 +808,12 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(state) = reads.net_wm_state {
             self.store_net_wm_state(window, state?);
         }
+        // Read now: a later `_NET_WM_STATE` publish rewrites the property from our placement.
+        let wants_maximized = asks_maximized(
+            &self.cached_net_wm_state(window)?,
+            self.atoms.net_wm_state_maximized_vert,
+            self.atoms.net_wm_state_maximized_horz,
+        );
         let sticky = self.initial_state_sticky(window)?;
         // Left on every desktop by the previous instance: sticky, even if `_NET_WM_STATE` lost it.
         let sticky = sticky || saved_desktop == Some(super::workspace::NET_WM_DESKTOP_ALL);
@@ -1299,8 +1298,21 @@ impl<C: Connection> Wm<'_, C> {
         } else {
             self.update_demands_attention(window, |_| true)?;
         }
+        // Read before the maximize below republishes the property.
+        let wants_fullscreen = self.initial_state_fullscreen(window)?;
+        // EWMH: a client may ask for maximize before mapping (Firefox). Ignoring it leaves the
+        // property claiming maximized while the window floats, so later remove/toggle requests
+        // from its button and titlebar double-click change nothing.
+        if wants_maximized
+            && self
+                .clients
+                .get(&window)
+                .is_some_and(|state| state.is_floating() && !state.is_fullscreen())
+        {
+            self.commit_maximize(window)?;
+        }
         // EWMH: a client may request fullscreen before mapping; honor it at manage time.
-        if self.initial_state_fullscreen(window)? {
+        if wants_fullscreen {
             self.set_fullscreen(window, true)?;
         }
         self.raise_docks_above_normal(window, frame)?;
@@ -1581,9 +1593,16 @@ fn saturate_u16(value: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FocusCandidate, WindowKind, abandoned_frame_targets, pick_focus_candidate, resolve_strut,
-        saturate_i16, saturate_u16,
+        FocusCandidate, WindowKind, abandoned_frame_targets, asks_maximized, pick_focus_candidate,
+        resolve_strut, saturate_i16, saturate_u16,
     };
+
+    #[test]
+    fn initial_maximize_needs_both_axes() {
+        assert!(asks_maximized(&[7, 1, 2], 1, 2));
+        assert!(!asks_maximized(&[1], 1, 2));
+        assert!(!asks_maximized(&[], 1, 2));
+    }
 
     #[test]
     fn saturating_x11_geometry_clamps_instead_of_wrapping() {

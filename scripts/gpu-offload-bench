@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Scoped CPU composition for ONE app on the running session.
+# usage: gpu-offload-bench <label> <seconds> -- <command...>
+# Prints % of one core used by the app's session tree, Xwayland and flamewm-wayland.
+# Opens a real window for the duration; warmup is FLAMEWM_BENCH_WARMUP seconds (default 5).
+set -euo pipefail
+label=$1 secs=$2; shift 3
+hz=$(getconf CLK_TCK)
+ticks() { # pids -> utime+stime sum
+    local p s=0 v
+    for p in "$@"; do
+        v=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12+$13}') || true
+        s=$((s + ${v:-0}))
+    done
+    echo "$s"
+}
+setsid "$@" >/dev/null 2>&1 &
+sid=$!
+trap 'pkill -TERM -s "$sid" 2>/dev/null || true' EXIT
+timeout "${FLAMEWM_BENCH_WARMUP:-5}" tail -f /dev/null || true
+app=$(pgrep -s "$sid" | tr '\n' ' ') || true
+[ -n "$app" ] || { echo "$label: app exited" >&2; exit 1; }
+x=$(pgrep -x Xwayland | tr '\n' ' '); w=$(pgrep -x flamewm-wayland | tr '\n' ' ')
+a0=$(ticks $app); x0=$(ticks $x); w0=$(ticks $w)
+timeout "$secs" tail -f /dev/null || true
+a1=$(ticks $app); x1=$(ticks $x); w1=$(ticks $w)
+awk -v l="$label" -v a=$((a1 - a0)) -v x=$((x1 - x0)) -v w=$((w1 - w0)) -v d=$((hz * secs)) \
+    'BEGIN{printf "%-34s app=%5.1f xwayland=%5.1f compositor=%5.1f total=%5.1f\n", l, 100*a/d, 100*x/d, 100*w/d, 100*(a+x+w)/d}'

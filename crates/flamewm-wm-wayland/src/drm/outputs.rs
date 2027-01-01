@@ -1317,6 +1317,10 @@ pub(super) fn build_output(
             .iter()
             .any(|format| format.code == Fourcc::Argb8888),
     );
+    // Client buffers reach the primary plane only through a named import node; off without the opt-in.
+    let import_node = super::scanout_opt_in()
+        .ok()
+        .and_then(|()| crate::dmabuf::scanout_node_for(d.device.device_id()));
     let mut first_surface = Some(surface);
     let picked = first_working(
         &order,
@@ -1336,7 +1340,7 @@ pub(super) fn build_output(
                 d.gbm.clone(),
                 GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
             );
-            let exporter = GbmFramebufferExporter::new(d.gbm.clone(), None);
+            let exporter = GbmFramebufferExporter::new(d.gbm.clone(), import_node);
             // The render formats of this rung: every modifier for the first two, linear only for the
             // last one, so a driver that scans out linear buffers alone can still start.
             let render_formats: Vec<Format> = d

@@ -164,6 +164,7 @@ fn element_kind(element: &Elem) -> &'static str {
         Elem::Memory(_) => "Memory",
         Elem::BlueLight(_) => "BlueLight",
         Elem::Backing(_) => "Backing",
+        Elem::GpuBackdrop(_) => "GpuBackdrop",
         Elem::Translucent(_) => "Translucent",
         Elem::Animated(_) => "Animated",
         Elem::_GenericCatcher(_) => "GenericCatcher",
@@ -254,14 +255,26 @@ pub(super) struct BackdropKey {
     pub(super) scene: Vec<(RectKey, CommitCounter)>,
 }
 
+/// Where a site's blurred capture lives.
+pub(super) enum DockPixels {
+    /// Blurred on the CPU and uploaded.
+    Cpu(MemoryRenderBuffer),
+    /// Blurred on the GPU; `id` and `generation` give the drawn element its damage.
+    Gpu {
+        texture: gpu_blur::GpuTexture,
+        id: Id,
+        generation: u64,
+    },
+}
+
 /// A cached site backdrop: the key it was captured under and the rendered buffer.
 pub(super) struct DockBacking {
     pub(super) key: BackdropKey,
     /// Cheap stamp the cached pixels were built under, read from surface state without building
     /// elements. `None` when the scene beneath had no cheap source, so only [`BackdropKey`] decides.
     pub(super) cheap: Option<Vec<CheapEntry>>,
-    pub(super) buffer: MemoryRenderBuffer,
-    /// Pixel size of `buffer`, the reduced capture the GPU upscales.
+    pub(super) pixels: DockPixels,
+    /// Pixel size of `pixels`, the reduced capture the GPU upscales.
     pub(super) reduced: (usize, usize),
     /// Set while the window transforms (moves or resizes) and until its recapture lands: the pixels
     /// belong to an older rect, so nothing is drawn for the site. Holds the rect of the last
@@ -444,7 +457,31 @@ fn scene_beneath(
         &mut elements,
     );
     elements.retain(|element| region.overlaps(element.geometry(Scale::from(scale))));
+    // Nothing behind an opaque element that fills the region reaches the capture: dropping it keeps a
+    // hidden window's commits out of the stamp, so they cost no render or blur.
+    let mut opaque = Vec::new();
+    let seen = len_through_cover(&elements, |element| {
+        let geometry = element.geometry(Scale::from(scale));
+        if !super::physical_rect(geometry).covers(super::physical_rect(region)) {
+            return false;
+        }
+        opaque.clear();
+        collect_occluders(std::slice::from_ref(element), scale, &mut opaque);
+        opaque
+            .iter()
+            .any(|rect| super::physical_rect(*rect).covers(super::physical_rect(region)))
+    });
+    elements.truncate(seen);
     elements
+}
+
+/// How many of `front_to_back` can be seen: everything up to and including the first one that
+/// `covers` the whole region, or all of them when none does.
+fn len_through_cover<T>(front_to_back: &[T], covers: impl FnMut(&T) -> bool) -> usize {
+    front_to_back
+        .iter()
+        .position(covers)
+        .map_or(front_to_back.len(), |index| index + 1)
 }
 
 /// The stamp of `elements`: the physical rect and commit counter of each one overlapping `region`,
@@ -890,17 +927,16 @@ fn dock_capture_permitted(state: &State) -> bool {
         && !crate::scene::backdrop_hidden_by_cover(state)
 }
 
-/// Renders the scene beneath a Dock into a Dock-sized target and queues its reduced readback. The render
-/// thread does not wait: the readback's fence covers the render, and [`advance_dock_readback`] maps the
-/// result once that fence has signalled.
-fn issue_dock_capture(
+/// Renders the scene beneath a Dock into a Dock-sized target, which the caller blurs and returns to
+/// `dock_scratch`.
+fn render_dock_scene(
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
     mut elements: Vec<Elem>,
     region: Rectangle<i32, Physical>,
     dims: (usize, usize),
     scale: f64,
-) -> Result<ReducedReadback, Box<dyn Error>> {
+) -> Result<GlesTexture, Box<dyn Error>> {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     let target_size = Size::<i32, Physical>::from((dims.0 as i32, dims.1 as i32));
     let texture = match take_scratch(&mut decorations.dock_scratch, dims) {
@@ -954,10 +990,8 @@ fn issue_dock_capture(
             }
         });
     }
-    let readback = rendered.and_then(|()| issue_reduced_gpu(renderer, &mut texture, dims));
-    // The queued copies read the texture's pixels at issue, so it is free for the next capture now.
-    decorations.dock_scratch = Some((dims, texture));
-    readback
+    rendered?;
+    Ok(texture)
 }
 
 /// Builds a Dock's render buffer from its blurred reduced image, recoloured in place. Reuses the site's
@@ -1012,18 +1046,68 @@ fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
     let spare = decorations
         .docks
         .remove(&site)
-        .map(|old| (old.buffer, old.reduced));
+        .and_then(|old| match old.pixels {
+            DockPixels::Cpu(buffer) => Some((buffer, old.reduced)),
+            DockPixels::Gpu { .. } => None,
+        });
     let buffer = dock_buffer(blurred, reduced, spare);
     decorations.docks.insert(
         site,
         DockBacking {
             key,
             cheap,
-            buffer,
+            pixels: DockPixels::Cpu(buffer),
             reduced,
             transform_rect: std::cell::Cell::new(None),
         },
     );
+}
+
+/// Blurs the rendered Dock scene on the GPU and stores it for its site at once. Gives the capture
+/// back when the GPU path fails, so the caller continues on the CPU.
+fn install_dock_gpu(
+    renderer: &mut GlowRenderer,
+    decorations: &mut Decorations,
+    scene: &GlesTexture,
+    capture: DockCapture,
+) -> Result<(), Box<DockCapture>> {
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let (spare, id) = match decorations.docks.get(&capture.site).map(|old| &old.pixels) {
+        Some(DockPixels::Gpu { texture, id, .. }) => (Some(texture.clone()), id.clone()),
+        _ => (None, Id::new()),
+    };
+    let scale = f64::from(capture.key.scale_milli) / 1000.0;
+    let Some(texture) = gpu_blur::blur(
+        renderer,
+        scene,
+        capture.dims,
+        scale,
+        capture.key.material.blur,
+        spare,
+    ) else {
+        return Err(Box::new(capture));
+    };
+    let DockCapture {
+        site,
+        key,
+        dims,
+        cheap,
+    } = capture;
+    decorations.docks.insert(
+        site,
+        DockBacking {
+            key,
+            cheap,
+            pixels: DockPixels::Gpu {
+                texture,
+                id,
+                generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            },
+            reduced: stored_size(dims),
+            transform_rect: std::cell::Cell::new(None),
+        },
+    );
+    Ok(())
 }
 
 /// Maps a dock readback whose fence has signalled and hands its bytes to the blur. Runs on the render
@@ -1235,7 +1319,8 @@ pub(crate) fn refresh_dock_backdrops(
             MANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         let mut positions_built = false;
         // Reused by every window: only one window's occluders are examined at a time.
-        let mut occluders = Vec::with_capacity(MAX_OCCLUDERS);
+        // It allocates only once an occluder is found, so a paint with none costs nothing.
+        let mut occluders = Vec::new();
         for id in state.model.visible_top_first_iter() {
             let Some(managed) = state.model.get(id) else {
                 continue;
@@ -1365,6 +1450,12 @@ pub(crate) fn refresh_dock_backdrops(
             material: site_material,
             scene: Vec::new(),
         };
+        // A GPU capture does not survive a new GL context (resume).
+        if decorations.docks.get(&site.site).is_some_and(
+            |backing| matches!(&backing.pixels, DockPixels::Gpu { texture, .. } if !texture.live(renderer)),
+        ) {
+            decorations.docks.remove(&site.site);
+        }
         // Element-free decision first: a moving or resizing window draws no blur and builds no scene.
         let cached = decorations.docks.get(&site.site);
         if reuse_decision(cached, &wanted, resizing) == Reuse::Transforming {
@@ -1463,7 +1554,7 @@ pub(crate) fn refresh_dock_backdrops(
             // The render is queued now and blurred once its fence signals; the site's previous backing
             // stays on screen until that result is installed.
             let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
-            let readback = match issue_dock_capture(
+            let mut texture = match render_dock_scene(
                 renderer,
                 &mut decorations,
                 elements,
@@ -1471,25 +1562,51 @@ pub(crate) fn refresh_dock_backdrops(
                 dims,
                 state.output.current_scale().fractional_scale(),
             ) {
-                Ok(readback) => readback,
+                Ok(texture) => texture,
                 Err(error) => {
                     give_scene_order(scene_order);
                     return Err(error);
                 }
             };
-            let capture = DockCapture {
+            let mut capture = Some(DockCapture {
                 site: site.site,
                 key,
                 dims,
                 cheap: cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect()),
-            };
-            DOCK_PENDING.with_borrow_mut(|slot| {
-                *slot = Some(DockPending {
-                    capture,
-                    stage: DockStage::Readback(readback),
-                });
             });
-            schedule_fence_poll(state);
+            if gpu_blur::enabled()
+                && let Some(pending) = capture.take()
+            {
+                match install_dock_gpu(renderer, &mut decorations, &texture, pending) {
+                    // Built before this frame's elements, but another output may already be painted.
+                    Ok(()) => {
+                        if state.layout_outputs.len() > 1 {
+                            paint_dock_site(state, site.rect);
+                        }
+                    }
+                    Err(failed) => capture = Some(*failed),
+                }
+            }
+            if let Some(capture) = capture {
+                // The queued copies read the texture's pixels at issue, so it is free again at once.
+                let readback = issue_reduced_gpu(renderer, &mut texture, dims);
+                let readback = match readback {
+                    Ok(readback) => readback,
+                    Err(error) => {
+                        decorations.dock_scratch = Some((dims, texture));
+                        give_scene_order(scene_order);
+                        return Err(error);
+                    }
+                };
+                DOCK_PENDING.with_borrow_mut(|slot| {
+                    *slot = Some(DockPending {
+                        capture,
+                        stage: DockStage::Readback(readback),
+                    });
+                });
+                schedule_fence_poll(state);
+            }
+            decorations.dock_scratch = Some((dims, texture));
         } else {
             give_scene_buffer(elements);
         }
@@ -1558,19 +1675,34 @@ impl Decorations {
         // The texels were captured at the primary's scale, whichever output draws them. Sampling
         // them at the drawing output's scale shrank or stretched the blur on a secondary.
         let capture_scale = f64::from(backing.key.scale_milli) / 1000.0;
+        let src = super::backing_element::source_rect((0, 0), w, h, capture_scale, DESKTOP_SCALE);
+        let size = Size::from((w as i32, h as i32));
+        let buffer = match &backing.pixels {
+            DockPixels::Cpu(buffer) => buffer,
+            DockPixels::Gpu {
+                texture,
+                id,
+                generation,
+            } => {
+                return Some(Elem::GpuBackdrop(gpu_blur::GpuBackdropElement::new(
+                    id.clone(),
+                    *generation,
+                    texture,
+                    program,
+                    src,
+                    origin,
+                    size,
+                    radii,
+                )));
+            }
+        };
         let inner = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             Point::from((f64::from(origin.x), f64::from(origin.y))),
-            &backing.buffer,
+            buffer,
             None,
-            Some(super::backing_element::source_rect(
-                (0, 0),
-                w,
-                h,
-                capture_scale,
-                DESKTOP_SCALE,
-            )),
-            Some(Size::from((w as i32, h as i32))),
+            Some(src),
+            Some(size),
             Kind::Unspecified,
         )
         .ok()?;
@@ -1607,6 +1739,15 @@ mod reuse_key_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_behind_the_first_cover_is_kept() {
+        let covers = |covering: &bool| *covering;
+        assert_eq!(len_through_cover::<bool>(&[], covers), 0);
+        assert_eq!(len_through_cover(&[false, false], covers), 2);
+        assert_eq!(len_through_cover(&[false, true, false, true], covers), 2);
+        assert_eq!(len_through_cover(&[true, false], covers), 1);
+    }
 
     #[test]
     fn damage_overlap_uses_output_coordinates() {
@@ -1663,14 +1804,14 @@ mod tests {
             key,
             cheap: None,
             reduced: (1, 1),
-            buffer: MemoryRenderBuffer::from_slice(
+            pixels: DockPixels::Cpu(MemoryRenderBuffer::from_slice(
                 &[0, 0, 0, 0],
                 Fourcc::Argb8888,
                 (1, 1),
                 1,
                 Transform::Normal,
                 None,
-            ),
+            )),
             transform_rect: std::cell::Cell::new(None),
         }
     }

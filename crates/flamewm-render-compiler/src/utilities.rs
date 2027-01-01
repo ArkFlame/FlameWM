@@ -778,12 +778,13 @@ mod tests {
     /// Re-pinned `1_001_453` / `0xbb70_632c_8fc3_794b` -> `1_001_453` / `0x804c_6558_0a7f_f79b` for the
     /// window shadows row shown directly in the Desktop Windows card.
     /// Re-pinned for the 0.2.106 Settings changes (taskbar entry titles row).
+    /// Re-pinned for 0.2.115 (Vulkan renderer choice removed).
     #[test]
     fn settings_document_digest_is_pinned() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_032_311, 11_017_764_465_646_119_302)
+            (1_031_530, 6_281_500_193_015_267_288)
         );
     }
 

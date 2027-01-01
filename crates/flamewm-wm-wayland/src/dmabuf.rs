@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
+#[cfg(feature = "drm")]
+use smithay::backend::drm::{DrmNode, NodeType};
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::glow::GlowRenderer;
@@ -1141,11 +1143,73 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
     }
 }
 
+/// The KMS render node and its DRM modifier vendor (`modifier >> 56`). Set only when direct scanout
+/// is opted in: unset, every client dmabuf stays node-less.
+#[cfg(feature = "drm")]
+static SCANOUT_DEVICE: OnceLock<(DrmNode, u64)> = OnceLock::new();
+
+/// DRM modifier vendor of a PCI vendor id as sysfs prints it (`drm_fourcc.h` `DRM_FORMAT_MOD_VENDOR_*`).
+#[cfg(feature = "drm")]
+fn modifier_vendor(pci_vendor: &str) -> Option<u64> {
+    match pci_vendor.trim() {
+        "0x8086" => Some(1),
+        "0x1002" => Some(2),
+        "0x10de" => Some(3),
+        _ => None,
+    }
+}
+
+/// The node the framebuffer exporter accepts client buffers from, for the KMS device `device_id`.
+///
+/// Smithay's exporter only scans out a dmabuf whose node equals its import node, and smithay never
+/// sets a node on a `linux-dmabuf` buffer, so without this no dmabuf client is ever scanned out.
+/// The protocol does not name the allocating device, so a buffer is attributed to the KMS device by
+/// its tiling vendor alone. `None` (composite) when that is ambiguous: an unknown vendor, or a second
+/// GPU of the same vendor.
+#[cfg(feature = "drm")]
+pub fn scanout_node_for(device_id: DevT) -> Option<DrmNode> {
+    let node = DrmNode::from_dev_id(device_id).ok()?;
+    let render = node.node_with_type(NodeType::Render)?.ok()?;
+    let read = |path: String| std::fs::read_to_string(path).ok();
+    let vendor = modifier_vendor(&read(format!(
+        "/sys/dev/char/{}:{}/device/vendor",
+        render.major(),
+        render.minor()
+    ))?)?;
+    let same_vendor = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("renderD"))
+        .filter_map(|name| read(format!("/sys/class/drm/{name}/device/vendor")))
+        .filter(|id| modifier_vendor(id) == Some(vendor))
+        .count();
+    if same_vendor != 1 {
+        return None;
+    }
+    SCANOUT_DEVICE.get_or_init(|| (render, vendor));
+    Some(render)
+}
+
+/// Names the KMS device on a buffer tiled by its vendor, so the exporter accepts it. Linear and
+/// implicit-modifier buffers name no vendor and stay composited, as do other GPUs' buffers. Call only
+/// after the import: the import's cross-device test reads the node.
+#[cfg(feature = "drm")]
+fn tag_scanout_node(dmabuf: &Dmabuf) {
+    if let Some(&(node, vendor)) = SCANOUT_DEVICE.get()
+        && u64::from(dmabuf.format().modifier) >> 56 == vendor
+    {
+        dmabuf.set_node(node);
+    }
+}
+
 /// Settles the imports queued while no renderer was reachable from `State` (native backend).
 #[allow(dead_code)] // Retained for the native-backend settle path; no caller in this build.
 pub fn settle_pending(state: &mut State, renderer: &mut GlowRenderer) {
     for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {
         settle_import(renderer, &dmabuf, notifier);
+        #[cfg(feature = "drm")]
+        tag_scanout_node(&dmabuf);
     }
 }
 
@@ -1243,6 +1307,7 @@ pub fn settle_pending_with_pool(
             _ => notifier,
         };
         settle_import(renderer, &dmabuf, notifier);
+        tag_scanout_node(&dmabuf);
     }
     cross_failures
 }

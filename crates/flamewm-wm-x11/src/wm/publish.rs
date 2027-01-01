@@ -268,7 +268,12 @@ impl<C: Connection> Wm<'_, C> {
                 .children
                 .iter()
                 .copied()
-                .filter(|frame| self.frame_to_client.contains_key(frame))
+                .filter(|frame| {
+                    self.frame_to_client
+                        .get(frame)
+                        .and_then(|client| self.clients.get(client))
+                        .is_some_and(|state| !state.unredirected)
+                })
                 .collect();
             self.set_property32(
                 root,

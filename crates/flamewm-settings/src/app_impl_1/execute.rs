@@ -74,9 +74,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.font_search_focused = false;
         }
         match action {
-            SettingsAction::RenderBackendUnavailable => {
-                return Err("Vulkan is not built into this version".to_owned());
-            }
             SettingsAction::RenderBackendCheck => {
                 // The child may take up to 10 s; the UI thread only queues it.
                 self.render_probe = Some(if self.render_probe_worker.request() {

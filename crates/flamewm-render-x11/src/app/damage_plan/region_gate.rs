@@ -121,7 +121,7 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
             return RedrawPlan::Full;
         }
     }
-    // A scaled frame that would run on the GPU whole-frame painter or the tile plan is never a region.
+    // A scaled frame that would run on the tile plan is never a region.
     if input.scale != 1.0 && scaled_paint_path_active() {
         return full("scaled_paint_path");
     }

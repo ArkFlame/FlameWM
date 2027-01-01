@@ -92,12 +92,9 @@ fn unset_empty_and_blank_api_env_mean_auto() {
 fn api_env_accepts_aliases_case_insensitively() {
     assert_eq!(
         parse_api_preference(Some("VULKAN")),
-        Ok(ApiPreference::Force(RenderApi::Vulkan))
+        Ok(ApiPreference::Auto)
     );
-    assert_eq!(
-        parse_api_preference(Some(" vk ")),
-        Ok(ApiPreference::Force(RenderApi::Vulkan))
-    );
+    assert_eq!(parse_api_preference(Some(" vk ")), Ok(ApiPreference::Auto));
     assert_eq!(
         parse_api_preference(Some("gles")),
         Ok(ApiPreference::Force(RenderApi::Gles))

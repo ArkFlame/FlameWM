@@ -1,5 +1,18 @@
 ## Unreleased
 
+## 0.2.115
+
+- Changed: the GPU is used by default (`renderBackend` unset or `auto`); without a usable GPU the CPU is used. A saved `cpu` choice is kept.
+- Changed: blur behind the dock, popups and titlebars runs on the GPU (`FLAMEWM_CPU_BLUR=1` restores the CPU blur).
+- Changed: apps launched from FlameWM use native Wayland where they can, which lowers browser CPU use (`FLAMEWM_X11_APPS=1` restores X11).
+- Changed: panels and the desktop no longer composite on a second GPU and copy the frame back.
+- Changed: on X11, fullscreen video and games, and the topmost window while nothing overlaps it, are shown without an extra copy by Xorg (`FLAMEWM_UNREDIRECT_FULLSCREEN=0` turns this off).
+- Fixed: the maximize button and titlebar double-click of Firefox, which starts maximized, now toggle it.
+- Changed: windows with their own titlebar, such as browsers, are treated as opaque except their corners, so nothing hidden behind them is redrawn.
+- Fixed: the opt-in direct scanout (`FLAMEWM_DIRECT_SCANOUT=1`) could never use ordinary game buffers, and now falls back to compositing when the display refuses one.
+- Removed: the Vulkan backend option.
+- Fixed: a terminal row redrawn with the same content is no longer repainted.
+
 ## 0.2.114
 
 - Fix the whole session ending (and open apps closing) after opening the lid or unplugging a

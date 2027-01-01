@@ -956,8 +956,11 @@ fn render_acceleration_defaults_to_cpu_and_accepts_only_cpu_or_gpu() {
 }
 
 #[test]
-fn render_backend_defaults_to_cpu_and_accepts_only_its_four_values() {
-    assert_eq!(load("revision=2\n").expect("unset").render_backend, "cpu");
+fn render_backend_defaults_to_opengl_and_accepts_only_its_four_values() {
+    assert_eq!(
+        load("revision=2\n").expect("unset").render_backend,
+        "opengl"
+    );
     for value in ["auto", "cpu", "opengl", "vulkan"] {
         assert_eq!(
             load(&format!("revision=2\nrenderBackend={value}\n"))
@@ -1790,7 +1793,7 @@ fn legacy_gpu_then_cpu_choice_stays_cpu() {
     settings.render_backend = "cpu".to_owned();
     let text = ConfigStore::serialize(&settings);
     assert!(!text.contains("renderAcceleration"), "{text}");
-    assert!(!text.contains("renderBackend"), "{text}");
+    assert!(text.contains("renderBackend=cpu"), "{text}");
     let reloaded = load(&text).expect("reload");
     assert_eq!(reloaded.render_backend, "cpu");
     assert_eq!(reloaded.render_acceleration, "cpu");
@@ -1806,7 +1809,7 @@ fn explicit_backend_wins_over_legacy() {
 /// Non-default backends serialize as `renderBackend=<v>` and reload equal (2.1).
 #[test]
 fn non_default_backend_round_trips() {
-    for value in ["opengl", "vulkan", "auto"] {
+    for value in ["cpu", "vulkan", "auto"] {
         let settings = load(&format!("revision=2\nrenderBackend={value}\n")).expect(value);
         let text = ConfigStore::serialize(&settings);
         assert!(text.contains(&format!("renderBackend={value}")), "{text}");
@@ -1814,11 +1817,11 @@ fn non_default_backend_round_trips() {
     }
 }
 
-/// The default backend is `cpu` and is never serialized, so a stock settings file keeps no key.
+/// The default backend is `opengl` and is never serialized, so a stock settings file keeps no key.
 #[test]
-fn default_render_backend_is_cpu_and_not_serialized() {
+fn default_render_backend_is_opengl_and_not_serialized() {
     let defaults = ProductSettings::default();
-    assert_eq!(defaults.render_backend, "cpu");
+    assert_eq!(defaults.render_backend, "opengl");
     let text = ConfigStore::serialize(&defaults);
     assert!(!text.contains("renderBackend"), "{text}");
     assert!(!text.contains("renderAcceleration"), "{text}");

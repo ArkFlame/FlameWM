@@ -606,7 +606,7 @@ impl Default for ProductSettings {
             widget_opacity_percent: 100,
             decoration: "rounded".to_owned(),
             render_acceleration: "cpu".to_owned(),
-            render_backend: "cpu".to_owned(),
+            render_backend: "opengl".to_owned(),
             titlebar_button_style: "circle".to_owned(),
             cursor_theme: String::new(),
             cursor_size: 24,

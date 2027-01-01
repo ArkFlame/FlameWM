@@ -38,12 +38,13 @@ impl<C: Connection> Wm<'_, C> {
     /// the server rejected) is logged, rate limited, and survived: the fault is this event's, and
     /// the session goes on. Only a lost connection or exhausted ids propagate and end the WM.
     pub(super) fn handle_event(&mut self, event: Event) -> Result<(), ReplyOrIdError> {
+        self.note_stacking_event(&event);
         let result = survive_or_propagate(
             "event dispatch",
             self.handle_event_inner(event),
             event_error_fate,
         );
-        // Opt-in fullscreen unredirect (`FLAMEWM_UNREDIRECT_FULLSCREEN`); a no-op when the gate is off.
+        // Fullscreen unredirect; a no-op when `FLAMEWM_UNREDIRECT_FULLSCREEN=0`.
         self.reconcile_frame_redirects();
         result
     }

@@ -40,15 +40,12 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                         .args(&request.args)
                         .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
                     match request.display {
-                        Some(display) => {
-                            command
-                                .env("DISPLAY", format!(":{display}"))
-                                .env_remove("WAYLAND_DISPLAY")
-                                .env("GDK_BACKEND", "x11")
-                                .env("QT_QPA_PLATFORM", "xcb")
-                                .env("SDL_VIDEODRIVER", "x11")
-                                .env("MOZ_ENABLE_WAYLAND", "0");
-                        }
+                        Some(display) => crate::state::app_display::apply(
+                            &mut command,
+                            display,
+                            request.socket.as_ref(),
+                            crate::state::app_display::x11_apps_requested(),
+                        ),
                         None => {
                             // No XWayland: a stale inherited DISPLAY must not point children at a dead X server.
                             command
@@ -261,7 +258,7 @@ impl State {
     /// scales its own buffers, so it keeps the nominal size and is not scaled twice.
     pub(crate) fn child_cursor_size(&self) -> u32 {
         let nominal = self.nominal_cursor_size();
-        if self.display_number.is_some() {
+        if self.display_number.is_some() && crate::state::app_display::x11_apps_requested() {
             crate::cursor::device_cursor_size(nominal, self.xwayland_scale().get())
         } else {
             nominal
@@ -304,15 +301,12 @@ impl State {
             command.env("XCURSOR_SIZE", self.child_cursor_size().to_string());
         }
         match self.display_number {
-            Some(display) => {
-                command
-                    .env("DISPLAY", format!(":{display}"))
-                    .env_remove("WAYLAND_DISPLAY")
-                    .env("GDK_BACKEND", "x11")
-                    .env("QT_QPA_PLATFORM", "xcb")
-                    .env("SDL_VIDEODRIVER", "x11")
-                    .env("MOZ_ENABLE_WAYLAND", "0");
-            }
+            Some(display) => crate::state::app_display::apply(
+                command,
+                display,
+                self.socket_name.as_ref(),
+                crate::state::app_display::x11_apps_requested(),
+            ),
             None => {
                 // No XWayland: a stale inherited DISPLAY must not point children at a dead X server.
                 command

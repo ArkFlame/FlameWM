@@ -419,8 +419,8 @@ impl<C: Connection> Wm<'_, C> {
         interactive: bool,
     ) -> Option<Rc<crate::frame::chrome::ClientEdges>> {
         let state = self.clients.get(&client)?;
-        // An unredirected frame is drawn straight to the screen; its pixels are not readable here.
-        if state.unredirected {
+        // A fullscreen unredirected frame has no ring to sample; a windowed one is uncovered.
+        if state.unredirected && state.is_fullscreen() {
             return None;
         }
         let band = u16::try_from(self.extents_for(client).inset).unwrap_or(0);

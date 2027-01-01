@@ -1,5 +1,6 @@
 //! Window chrome: decoration cache, titlebar and outline rasterisation, corner geometry.
 
+use smithay::backend::renderer::element::Id;
 use smithay::backend::renderer::{ErasedContextId, Renderer};
 
 use super::*;
@@ -18,6 +19,8 @@ pub struct Decorations {
     /// same rect). The generation names the capture the tile was cropped from, so tiles from another
     /// output's capture never alias one another.
     pub(super) surfaces: HashMap<(u64, i32, i32, i32, i32, u32), MemoryRenderBuffer>,
+    /// Stable element identity of every GPU-drawn bar and popup backdrop, so damage is tracked.
+    pub(super) gpu_ids: HashMap<GpuElementKey, Id>,
     /// Scene beneath translucent Docks and managed windows, keyed by site identity.
     pub(super) docks: HashMap<BackdropSite, DockBacking>,
     /// Dock-sized GL texture the dock scene is rendered into; reused while the size matches.
@@ -33,6 +36,24 @@ pub struct Decorations {
     pub(super) rings: HashMap<WindowId, OutlineRing>,
     /// `windowShadows` pieces per managed window, rebuilt only when the corner radius changes.
     pub(super) shadows: shadow::ShadowCache,
+}
+
+/// Which GPU backdrop an element id belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum GpuElementKey {
+    Bar(WindowId),
+    /// Device rect of an override-redirect surface.
+    Popup(i32, i32, i32, i32),
+}
+
+/// Ids kept before they start over; a fresh id only repaints its element once.
+const MAX_GPU_IDS: usize = 256;
+
+fn element_id(ids: &mut HashMap<GpuElementKey, Id>, key: GpuElementKey) -> Id {
+    if ids.len() >= MAX_GPU_IDS && !ids.contains_key(&key) {
+        ids.clear();
+    }
+    ids.entry(key).or_insert_with(Id::new).clone()
 }
 
 /// Resolved window outline colour, opacity and band width.
@@ -525,6 +546,30 @@ impl Decorations {
             sw * sh * 4,
             "capture must be stored at the reduced size"
         );
+        self.store_desktop(name, size, origin, commits, pixels, None);
+    }
+
+    /// [`Self::set_desktop`] for a capture blurred on the GPU: no pixels are kept.
+    pub(super) fn set_desktop_gpu(
+        &mut self,
+        name: &str,
+        size: (usize, usize),
+        origin: Point<i32, Physical>,
+        commits: Vec<StampEntry>,
+        gpu: gpu_blur::GpuTexture,
+    ) {
+        self.store_desktop(name, size, origin, commits, Vec::new(), Some(gpu));
+    }
+
+    fn store_desktop(
+        &mut self,
+        name: &str,
+        size: (usize, usize),
+        origin: Point<i32, Physical>,
+        commits: Vec<StampEntry>,
+        pixels: Vec<u8>,
+        gpu: Option<gpu_blur::GpuTexture>,
+    ) {
         // Popup tiles cropped from the replaced capture are stale: drop them by its generation.
         if let Some(old) = self.desktops.get(name).map(|d| d.generation) {
             self.surfaces.retain(|key, _| key.0 != old);
@@ -540,6 +585,7 @@ impl Decorations {
                 pending_damage: PendingDamage::default(),
                 generation,
                 pixels,
+                gpu,
             },
         );
     }
@@ -725,6 +771,30 @@ impl Decorations {
         let generation = desktop.generation;
         let stored = stored_size((desktop.width, desktop.height));
         let region = desktop_crop_region(stored, rect, scale, desktop.origin)?;
+        if let Some(gpu) = desktop.gpu.as_ref() {
+            // The whole blurred capture is already a texture: the bar only samples its own rect.
+            let part = self.parts.get(&window)?;
+            let radius =
+                titlebar_corner_radius(part.rounded, rect.w, TITLEBAR_HEIGHT).clamp(0, 255) as u8;
+            let radius = super::physical_radius(radius, scale);
+            let mut src = region.src;
+            src.loc.x += region.origin.0 as f64;
+            src.loc.y += region.origin.1 as f64;
+            let location = Point::<f64, smithay::utils::Physical>::from((
+                f64::from(rect.x) * scale,
+                f64::from(rect.y) * scale,
+            ));
+            return Some(Elem::GpuBackdrop(gpu_blur::GpuBackdropElement::new(
+                element_id(&mut self.gpu_ids, GpuElementKey::Bar(window)),
+                generation,
+                gpu,
+                program,
+                src,
+                location.to_i32_round(),
+                Size::from((rect.w.max(1), TITLEBAR_HEIGHT)),
+                [radius, radius, 0, 0],
+            )));
+        }
         let part = self.parts.get_mut(&window)?;
         // The upload holds the same pixels while it came from this capture and still holds every
         // texel this crop samples, wherever the bar now sits. Then the bar only takes a new sampling
@@ -834,6 +904,31 @@ impl Decorations {
             device.loc.x - capture_origin.x,
             device.loc.y - capture_origin.y,
         );
+        if self.desktops.get(name)?.gpu.is_some() {
+            let program = self.clip_program(renderer)?;
+            let gpu = self.desktops.get(name)?.gpu.as_ref()?;
+            // The capture is physical, so the device rect is sampled 1:1 (scale 1).
+            let src = super::backing_element::source_rect(
+                texel,
+                device.size.w as usize,
+                device.size.h as usize,
+                1.0,
+                DESKTOP_SCALE,
+            );
+            let radius = u8::try_from(radius).unwrap_or(u8::MAX);
+            let key =
+                GpuElementKey::Popup(device.loc.x, device.loc.y, device.size.w, device.size.h);
+            return Some(Elem::GpuBackdrop(gpu_blur::GpuBackdropElement::new(
+                element_id(&mut self.gpu_ids, key),
+                generation,
+                gpu,
+                program,
+                src,
+                device.loc,
+                Size::from((rect.w, rect.h)),
+                [radius; 4],
+            )));
+        }
         let key = (
             generation,
             texel.0,

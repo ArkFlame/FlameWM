@@ -1,5 +1,5 @@
 //! Applies the stored `renderBackend` request to the GPU/CPU switch. Only `OpenGl` reaches the
-//! GPU path. Every other value, including the phase-1 fallbacks, runs the CPU path.
+//! GPU path. `choose` resolves `auto` and unset to `OpenGl`, so the GPU is the default.
 
 use flamewm_api::render_backend::{RenderBackend, choose_from_snapshot};
 use flamewm_api::settings::SettingsSnapshot;

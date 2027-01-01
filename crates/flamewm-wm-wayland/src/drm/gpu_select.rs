@@ -158,8 +158,8 @@ pub(crate) fn parse_api_preference(raw: Option<&str>) -> Result<ApiPreference, S
         return Ok(ApiPreference::Auto);
     };
     match raw.to_ascii_lowercase().as_str() {
-        "auto" => Ok(ApiPreference::Auto),
-        "vulkan" | "vk" => Ok(ApiPreference::Force(RenderApi::Vulkan)),
+        // Vulkan is not offered for now; an old override behaves as `auto`.
+        "auto" | "vulkan" | "vk" => Ok(ApiPreference::Auto),
         "gles" | "gl" | "egl" | "glow" => Ok(ApiPreference::Force(RenderApi::Gles)),
         "cpu" | "software" => Ok(ApiPreference::Force(RenderApi::Cpu)),
         _ => Err(raw.to_owned()),

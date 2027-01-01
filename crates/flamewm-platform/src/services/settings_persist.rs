@@ -991,7 +991,7 @@ mod tests {
         let writer = SettingsWriter::spawn(path.clone());
         let snapshot = ProductSettings {
             render_acceleration: "gpu".to_owned(),
-            render_backend: "cpu".to_owned(),
+            render_backend: "opengl".to_owned(),
             ..ProductSettings::default()
         };
         writer.write_now_snapshot(snapshot).expect("snapshot write");

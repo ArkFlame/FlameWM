@@ -19,7 +19,7 @@ pub enum RenderBackend {
     Auto,
     /// EGL/GLES acceleration for blur and batched paints.
     OpenGl,
-    /// Accepted for forward compatibility. This build has no Vulkan backend.
+    /// Not offered for now: the stored or typed `vulkan` parses as `Auto`.
     Vulkan,
 }
 
@@ -27,10 +27,9 @@ impl RenderBackend {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
+            "auto" | "vulkan" => Some(Self::Auto),
             "cpu" => Some(Self::Cpu),
             "opengl" => Some(Self::OpenGl),
-            "vulkan" => Some(Self::Vulkan),
             _ => None,
         }
     }
@@ -100,7 +99,7 @@ pub fn choose(
     render_acceleration: Option<&str>,
 ) -> RenderBackendChoice {
     let legacy = legacy_backend(render_acceleration);
-    let (requested, mut reason) = match render_backend {
+    let (requested, reason) = match render_backend {
         None => (legacy, None),
         Some(value) => match RenderBackend::parse(value) {
             Some(backend) => (backend, None),
@@ -113,14 +112,8 @@ pub fn choose(
         },
     };
     let backend = match requested {
-        RenderBackend::Vulkan => {
-            reason = Some("vulkan is not built into this binary, using opengl".to_owned());
-            RenderBackend::OpenGl
-        }
-        RenderBackend::Auto => {
-            reason = Some("auto needs the GPU probe, which is not built yet, using cpu".to_owned());
-            RenderBackend::Cpu
-        }
+        // The GPU is the default. The renderer falls back to CPU when no GPU helper starts.
+        RenderBackend::Auto | RenderBackend::Vulkan => RenderBackend::OpenGl,
         other => other,
     };
     RenderBackendChoice { backend, reason }
@@ -141,8 +134,8 @@ pub fn choose_from_snapshot(snapshot: &SettingsSnapshot) -> RenderBackendChoice 
 
 fn legacy_backend(render_acceleration: Option<&str>) -> RenderBackend {
     match render_acceleration.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("gpu") => RenderBackend::OpenGl,
-        _ => RenderBackend::Cpu,
+        Some(value) if value.eq_ignore_ascii_case("cpu") => RenderBackend::Cpu,
+        _ => RenderBackend::OpenGl,
     }
 }
 
@@ -155,7 +148,7 @@ mod tests {
         assert_eq!(RenderBackend::parse(" Auto "), Some(RenderBackend::Auto));
         assert_eq!(RenderBackend::parse("CPU"), Some(RenderBackend::Cpu));
         assert_eq!(RenderBackend::parse("opengl"), Some(RenderBackend::OpenGl));
-        assert_eq!(RenderBackend::parse("Vulkan"), Some(RenderBackend::Vulkan));
+        assert_eq!(RenderBackend::parse("Vulkan"), Some(RenderBackend::Auto));
         assert_eq!(RenderBackend::parse("gpu"), None);
         assert_eq!(RenderBackend::parse(""), None);
     }
@@ -166,7 +159,6 @@ mod tests {
             RenderBackend::Auto,
             RenderBackend::Cpu,
             RenderBackend::OpenGl,
-            RenderBackend::Vulkan,
         ] {
             assert_eq!(RenderBackend::parse(backend.as_setting()), Some(backend));
         }
@@ -189,11 +181,11 @@ mod tests {
     }
 
     #[test]
-    fn unset_settings_resolve_to_cpu_without_a_reason() {
+    fn unset_settings_resolve_to_the_gpu_without_a_reason() {
         assert_eq!(
             choose(None, None),
             RenderBackendChoice {
-                backend: RenderBackend::Cpu,
+                backend: RenderBackend::OpenGl,
                 reason: None,
             }
         );
@@ -204,7 +196,7 @@ mod tests {
         assert_eq!(choose(None, Some("gpu")).backend, RenderBackend::OpenGl);
         assert_eq!(choose(None, Some(" GPU ")).backend, RenderBackend::OpenGl);
         assert_eq!(choose(None, Some("cpu")).backend, RenderBackend::Cpu);
-        assert_eq!(choose(None, Some("bogus")).backend, RenderBackend::Cpu);
+        assert_eq!(choose(None, Some("bogus")).backend, RenderBackend::OpenGl);
         assert_eq!(choose(None, Some("gpu")).reason, None);
     }
 
@@ -218,22 +210,18 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_request_falls_back_to_opengl_with_a_reason() {
-        let choice = choose(Some("vulkan"), None);
-        assert_eq!(choice.backend, RenderBackend::OpenGl);
-        assert!(
-            choice
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("vulkan"))
+    fn stored_vulkan_behaves_as_auto() {
+        assert_eq!(
+            choose(Some("vulkan"), Some("gpu")),
+            choose(Some("auto"), Some("gpu"))
         );
     }
 
     #[test]
-    fn auto_resolves_to_cpu_with_a_reason_until_probing_exists() {
-        let choice = choose(Some("auto"), Some("gpu"));
-        assert_eq!(choice.backend, RenderBackend::Cpu);
-        assert!(choice.reason.as_deref().is_some_and(|r| r.contains("auto")));
+    fn auto_resolves_to_the_gpu() {
+        let choice = choose(Some("auto"), Some("cpu"));
+        assert_eq!(choice.backend, RenderBackend::OpenGl);
+        assert_eq!(choice.reason, None);
     }
 
     #[test]
@@ -251,7 +239,10 @@ mod tests {
     #[test]
     fn snapshot_treats_missing_and_non_text_values_as_unset() {
         let mut snapshot = SettingsSnapshot::new(1);
-        assert_eq!(choose_from_snapshot(&snapshot).backend, RenderBackend::Cpu);
+        assert_eq!(
+            choose_from_snapshot(&snapshot).backend,
+            RenderBackend::OpenGl
+        );
 
         snapshot.values.insert(
             RENDER_ACCELERATION_SETTING.to_owned(),

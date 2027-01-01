@@ -1291,13 +1291,14 @@ fn scanout_candidate(
         unoccluded: top.as_ref().is_some_and(|top| !top.occluded),
         not_locked: !state.session_locked,
         // Per output: a pending copy vetoes only the output it targets (its exact output name).
-        no_screencopy: !screencopy_vetoes_output(
-            state
-                .screencopy_pending
-                .iter()
-                .map(|c| Some(c.output.as_str())),
-            &output.name(),
-        ),
+        no_screencopy: state.screencopy_pending.is_empty()
+            || !screencopy_vetoes_output(
+                state
+                    .screencopy_pending
+                    .iter()
+                    .map(|c| Some(c.output.as_str())),
+                &output.name(),
+            ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
         // Hardware gamma also applies to direct scanout; a software veil does not.
@@ -3901,6 +3902,9 @@ impl Drm {
         }
         // One output-mode lookup serves both the backdrop capture and the screencopy readback.
         let output_size = state.physical_output_size();
+        // A full build produces about as many elements as the last one: sizing the list once
+        // avoids moving the (large) elements on every capacity doubling.
+        let previous_len = cached.as_ref().map_or(0, |scene| scene.elements.len());
         #[allow(clippy::single_match_else)] // two large arms read better as a match
         let scene = match (
             scene_build(cached.is_some(), scene_dirty && !fast_used),
@@ -3984,6 +3988,7 @@ impl Drm {
                 }
                 let cursor_len = cursor.len();
                 let mut elements = cursor;
+                elements.reserve(previous_len.saturating_sub(cursor_len));
                 let built = slow_frame::phase("scene_build", || {
                     render::build_elements_recorded(
                         state,
@@ -4859,6 +4864,12 @@ impl Drm {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
                                         let carried_in_fence = sync::in_fence_carried(&result);
+                                        let direct = matches!(
+                                            result.primary_element,
+                                            PrimaryPlaneElement::Element(_)
+                                        );
+                                        let on_plane =
+                                            scanout && (direct || !result.overlay_elements.is_empty());
                                         let submitted = {
                                             let submit_started = Instant::now();
                                             out.compositor.set_async_flip(out.async_flip);
@@ -4922,6 +4933,25 @@ impl Drm {
                                                 }
                                                 other => other,
                                             };
+                                            // A commit the kernel refused with a client buffer on a plane
+                                            // (`render_frame` only tested it) must not be offered again: the
+                                            // retry composites. VT loss and a busy CRTC say nothing about the
+                                            // buffer.
+                                            if on_plane
+                                                && !matches!(
+                                                    action,
+                                                    commit_errno::CommitAction::WaitForVblank
+                                                        | commit_errno::CommitAction::NotMaster
+                                                )
+                                            {
+                                                note_rejection("atomic_test_failed");
+                                                let before = out.scanout_hold;
+                                                out.scanout_hold.refuse("atomic_test_failed");
+                                                record_scanout_transition(&before, &out.scanout_hold);
+                                                if let Some(key) = candidate_key {
+                                                    out.failed_scanout.record(key, now);
+                                                }
+                                            }
                                             commit_errno::note_action(action);
                                             match action {
                                                 // Device gone: a counted failure, so the bounded retry escalates.

@@ -40,6 +40,17 @@ impl Intent {
     pub const fn is_inferred(self) -> bool {
         matches!(self, Self::CoversOutput)
     }
+
+    /// A client that asks for maximize at map time is not covering its output to go fullscreen,
+    /// even when its remembered size is exactly the output (Firefox on a small screen).
+    #[must_use]
+    pub const fn at_map(self, wants_maximized: bool) -> Self {
+        if wants_maximized && self.is_inferred() {
+            Self::Left
+        } else {
+            self
+        }
+    }
 }
 
 /// Everything the classifier reads about one window. Built by the caller from X properties.
@@ -223,6 +234,13 @@ mod tests {
             size,
             at_output_origin: true,
         }
+    }
+
+    #[test]
+    fn map_time_maximize_beats_an_implied_cover_only() {
+        assert_eq!(Intent::CoversOutput.at_map(true), Intent::Left);
+        assert_eq!(Intent::CoversOutput.at_map(false), Intent::CoversOutput);
+        assert_eq!(Intent::Explicit.at_map(true), Intent::Explicit);
     }
 
     #[test]

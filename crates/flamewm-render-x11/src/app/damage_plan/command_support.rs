@@ -246,8 +246,8 @@ pub(super) fn region_supported(command: &PaintCommand, translucent: bool) -> boo
 /// region step keeps the sampled pixels equal to that Full frame's, by the same argument per step:
 /// pixels outside `affected` are equal between `old` and `new` after every command before the glass.
 /// A list without glass returns early, but then the next frame cannot contain the glass at the same
-/// index, so it is refused. The GPU whole-frame painter and the tile plan refuse every glass here
-/// through `scaled_paint_path_active`, so their skipped `finish_node_backdrops` never feeds a replay.
+/// index, so it is refused. The tile plan refuses every glass here
+/// through `scaled_paint_path_active`, so its skipped `finish_node_backdrops` never feeds a replay.
 pub(super) fn node_backdrops_replayable(
     old: &[PaintCommand],
     new: &[PaintCommand],
@@ -331,7 +331,7 @@ pub(crate) fn region_supported_all(commands: &[PaintCommand], translucent: bool)
 ///
 /// A scale other than 1.0 is admitted only by [`region_scale_allowed`], which is opt-in via
 /// `FLAMEWM_RENDER_REGION_SCALED=1`. The command bounds are device-space at every scale (see
-/// [`command_bounds_at`]), and the planner refuses scaled regions on the GPU and tile paths
+/// [`command_bounds_at`]), and the planner refuses scaled regions on the tile path
 /// ([`scaled_paint_path_active`]).
 pub(crate) fn region_eligible(commands: &[PaintCommand], scale: f32, translucent: bool) -> bool {
     region_scale_allowed(scale)
@@ -392,9 +392,7 @@ pub(crate) fn region_scaled_enabled() -> bool {
 }
 
 /// True when a frame at a non-unit scale would be painted by a path the region planner does not bound
-/// at that scale: the GPU whole-frame painter (`paint_full_gpu`, reached whenever the acceleration
-/// mode is GPU) or the desktop tile plan (its strips are bounded at scale 1).
+/// at that scale: the desktop tile plan (its strips are bounded at scale 1).
 pub(crate) fn scaled_paint_path_active() -> bool {
-    crate::accel::render_acceleration() == crate::accel::RenderAcceleration::Gpu
-        || tile_damage_env_override().is_some()
+    tile_damage_env_override().is_some()
 }

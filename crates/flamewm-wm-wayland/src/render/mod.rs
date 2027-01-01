@@ -40,6 +40,7 @@ mod bench_elements;
 mod blue_light_element;
 mod blur;
 mod dock_backdrop;
+mod gpu_blur;
 pub(crate) use dock_backdrop::backdrop_captures;
 pub(crate) mod stage_timers;
 
@@ -98,6 +99,7 @@ render_elements! {
     Rounded=RoundedSurfaceElement,
     Memory=MemoryRenderBufferRenderElement<GlowRenderer>,
     Backing=backing_element::RoundedMemoryElement,
+    GpuBackdrop=gpu_blur::GpuBackdropElement,
     Translucent=backdrop::TranslucentPopupElement,
     Animated=transition_overlay::AnimatedSurface,
 }
@@ -1124,6 +1126,9 @@ fn shift_offset(value: usize, delta: isize) -> usize {
     usize::try_from(value as isize + delta).unwrap_or(0)
 }
 
+/// Logical side of the corner squares a client-decorated window keeps blended.
+const CLIENT_CORNER: f64 = 16.0;
+
 /// Whether a window's root surface element may skip its `TranslucentPopupElement` wrapper. The
 /// precomputed facts come from the element and its surface; the rule itself is
 /// [`backdrop::skip_translucent_wrapper`]. Only the root is ever eligible: subsurfaces keep the wrapper.
@@ -1217,7 +1222,10 @@ fn managed_client_run_into(
                             &inner, surface, scale, visible, fullscreen, unclipped, root_free,
                         )) =>
             {
-                Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+                Elem::Translucent(backdrop::TranslucentPopupElement::window(
+                    inner,
+                    (CLIENT_CORNER * scale).ceil() as i32,
+                ))
             }
             (element, _) => element,
         }
@@ -1663,6 +1671,7 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
             Elem::Memory(_)
             | Elem::BlueLight(_)
             | Elem::Backing(_)
+            | Elem::GpuBackdrop(_)
             | Elem::Translucent(_)
             | Elem::Animated(_)
             | Elem::_GenericCatcher(_) => continue,

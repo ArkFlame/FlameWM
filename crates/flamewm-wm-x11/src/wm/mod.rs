@@ -552,11 +552,17 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// Frames are redirected automatically through Composite (no compositing manager runs), so
     /// their contents stay valid off screen for translucent windows above them.
     redirect_frames: bool,
-    /// `FLAMEWM_UNREDIRECT_FULLSCREEN=1`: opt-in unredirect of fullscreen opaque frames (see
+    /// Unredirect fullscreen opaque frames unless `FLAMEWM_UNREDIRECT_FULLSCREEN=0` (see
     /// `unredirect.rs`). Read once at startup; off means no X request from that module.
     unredirect_fullscreen: bool,
+    /// Root stacking may have changed since the last windowed bypass probe.
+    stacking_dirty: bool,
+    /// Topmost uncovered client chosen by that probe.
+    windowed_bypass: Option<Window>,
     /// Interned `_NET_WM_WINDOW_OPACITY` when `unredirect_fullscreen` is on; zero otherwise.
     unredirect_opacity_atom: u32,
+    /// Interned `_NET_WM_OPAQUE_REGION`, same gate.
+    unredirect_opaque_region_atom: u32,
     registry: FrameRegistry,
     sessions: HashMap<Window, ControllerState>,
     // Declared before `renderer`: overlays must drop while the renderer's display is open.

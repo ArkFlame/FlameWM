@@ -22,9 +22,9 @@ desktop/menu-popup.html 320x240 nodes=123 fnv=12ba223b137ca201
 display-confirmation.html 1280x800 nodes=11 fnv=f53ab612555acc01
 display-confirmation.html 701x438 nodes=11 fnv=b2b8e592bcaa426d
 display-confirmation.html 320x240 nodes=11 fnv=a50fbf33e24709c5
-explorer/explorer.html 1280x800 nodes=4496 fnv=8184d06b25fb425b
-explorer/explorer.html 701x438 nodes=4496 fnv=c9238f9c590ae131
-explorer/explorer.html 320x240 nodes=4496 fnv=7700173eef6e58f0
+explorer/explorer.html 1280x800 nodes=4496 fnv=bf0d7d3f842d819b
+explorer/explorer.html 701x438 nodes=4496 fnv=c93b613224d2da21
+explorer/explorer.html 320x240 nodes=4496 fnv=8c7dcbe4af72b4e8
 finder/finder.html 1280x800 nodes=668 fnv=d2b7ec110d692c7d
 finder/finder.html 701x438 nodes=668 fnv=b1fabcdffd109b70
 finder/finder.html 320x240 nodes=668 fnv=c42e5e3855e14915
@@ -37,9 +37,9 @@ index.html 320x240 nodes=1051 fnv=e76055fec8c36282
 lock/lock.html 1280x800 nodes=140 fnv=ce7f23bea9454ce5
 lock/lock.html 701x438 nodes=140 fnv=029ddfa6081df3bd
 lock/lock.html 320x240 nodes=140 fnv=517039dac929fb3d
-settings.html 1280x800 nodes=3998 fnv=3c0a14e98e382e10
-settings.html 701x438 nodes=3998 fnv=718ee15647d0c799
-settings.html 320x240 nodes=3998 fnv=feb2d93d1a8e1c9b
+settings.html 1280x800 nodes=3996 fnv=80bca7baa99d3c12
+settings.html 701x438 nodes=3996 fnv=d5154c8af021a5df
+settings.html 320x240 nodes=3996 fnv=b6bcdcccf8682349
 shell/audio.html 1280x800 nodes=227 fnv=c5ac18575b655cc3
 shell/audio.html 701x438 nodes=227 fnv=b079c0daa2cd6327
 shell/audio.html 320x240 nodes=227 fnv=434e2b3130bcc2d3

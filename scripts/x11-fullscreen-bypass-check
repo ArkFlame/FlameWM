@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Private Xvfb + HOME: windowed uncovered and fullscreen video leave the redirected-frame list; an
+# override-redirect overlap re-redirects. Read the PNGs it names.
+# Usage: FLAMEWM_BIN=<release flamewm> scripts/x11-fullscreen-bypass-check
+set -u
+R=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-bypass.XXXXXX")
+export HOME=$R XDG_CONFIG_HOME=$R/config XDG_CACHE_HOME=$R/cache XDG_DATA_HOME=$R/data XDG_RUNTIME_DIR=$R/run FLAMEWM_CONFIG_DIR=$R/config/flamewm
+mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+w() { read -r -t "$1" <> <(:) || :; }
+Xvfb :733 -screen 0 1280x720x24 >"$R/xvfb.log" 2>&1 & XV=$!
+export DISPLAY=:733
+w 1
+${FLAMEWM_BIN:?set FLAMEWM_BIN to the release flamewm} >"$R/wm.log" 2>&1 & WM=$!
+w 2
+frames() { xprop -root _FLAMEWM_REDIRECTED_FRAMES | grep -o '0x[0-9a-f]*' | wc -l; }
+ffplay -loglevel quiet -f lavfi -i testsrc=size=640x360:rate=30 & V=$!
+w 3; echo "windowed uncovered redirected=$(frames) (expect 0)"
+shot() { xwd -root -silent >"$R/$1.xwd" && convert "$R/$1.xwd" "$R/$1.png"; echo "shot=$R/$1.png"; }
+W=$(xwininfo -root -tree | grep -m1 "testsrc" | grep -o "0x[0-9a-f]*" | head -1)
+xev -id "$W" -event focus >"$R/focus.log" 2>&1 & FE=$!; w 0.5; shot uncovered
+xmessage -geometry 300x120+500+300 -xrm "*overrideRedirect: true" overlap >/dev/null 2>&1 & M=$!
+w 1.5; echo "overlapped redirected=$(frames) (expect 1)"; shot overlapped
+kill "$M"; w 1.5; echo "overlap gone redirected=$(frames) (expect 0)"
+kill "$FE"; echo "client focus events during toggles:"; grep -E "^Focus|mode " "$R/focus.log" | paste -sd" " | head -c 600; echo
+kill "$V"; w 1
+ffplay -loglevel quiet -fs -f lavfi -i testsrc=size=640x360:rate=30 & V=$!
+w 3; echo "fullscreen redirected=$(frames)"
+xwininfo -root -tree | grep -i -B3 ffplay | head -8
+xwd -root -silent >"$R/a.xwd"; w 1.2; xwd -root -silent >"$R/b.xwd"
+cmp -s "$R/a.xwd" "$R/b.xwd" && echo "picture=FROZEN" || echo "picture=updating"
+convert "$R/b.xwd" "$R/b.png"
+kill -0 "$WM" && echo wm=alive || echo wm=DEAD
+grep -ciE 'panic|x error|badmatch' "$R/wm.log"
+kill "$V" "$WM" "$XV" 2>/dev/null
+echo "shot=$R/b.png"
