@@ -870,6 +870,12 @@ enum Import {
 }
 
 impl ImportNotifier {
+    /// True for a `create_immed` request: the client already holds the `wl_buffer`, so
+    /// [`failed`](Self::failed) is a fatal protocol error that disconnects it. (FlameWM)
+    pub fn is_immediate(&self) -> bool {
+        matches!(self.import, Import::Infallible(_))
+    }
+
     /// Returns the client trying to import this dmabuf, if not dead.
     pub fn client(&self) -> Option<Client> {
         self.inner.client()

@@ -348,11 +348,11 @@ impl State {
             });
     }
 
-    /// Fails and clears every dmabuf waiting for the renderer. Called when the native session is
-    /// quiesced: those imports can never be settled after the devices are stopped.
-    pub(crate) fn fail_pending_dmabufs(&mut self) {
+    /// Accepts every dmabuf waiting for the renderer. Called when the native session is
+    /// quiesced: the renderer cannot test them, and refusing would kill `create_immed` clients.
+    pub(crate) fn release_pending_dmabufs(&mut self) {
         for (_, notifier) in std::mem::take(&mut self.pending_dmabufs) {
-            notifier.failed();
+            crate::dmabuf::accept_untested::<Self>(notifier);
         }
     }
 

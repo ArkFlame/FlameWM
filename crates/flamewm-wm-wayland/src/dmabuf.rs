@@ -19,11 +19,16 @@ use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
+use smithay::reexports::wayland_server::Dispatch;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
+use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::dmabuf::{
-    DmabufFeedback, DmabufFeedbackBuilder, ImportNotifier, SurfaceDmabufFeedbackState,
+    DmabufFeedback, DmabufFeedbackBuilder, DmabufHandler, DmabufParamsData, ImportNotifier,
+    SurfaceDmabufFeedbackState,
 };
 
 #[cfg(feature = "multi-gpu")]
@@ -1042,6 +1047,37 @@ pub fn refresh_feedback_with_render_node(
     }
 }
 
+/// Answers an import that could not be tested now (render gate closed, queue full). The buffer
+/// is accepted and imported when first drawn. Refusing it would be fatal for a `create_immed`
+/// client: `XWayland` died that way on a lid open and took the whole session with it.
+pub fn accept_untested<D>(notifier: ImportNotifier)
+where
+    D: Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData>
+        + Dispatch<WlBuffer, Dmabuf>
+        + BufferHandler
+        + DmabufHandler
+        + 'static,
+{
+    let _ = notifier.successful::<D>();
+}
+
+/// Answers an import the renderer refused. Only `create` may be told so; a `create_immed`
+/// buffer stays accepted and its surface is skipped at draw time.
+pub fn reject_import<D>(notifier: ImportNotifier)
+where
+    D: Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData>
+        + Dispatch<WlBuffer, Dmabuf>
+        + BufferHandler
+        + DmabufHandler
+        + 'static,
+{
+    if notifier.is_immediate() {
+        accept_untested::<D>(notifier);
+    } else {
+        notifier.failed();
+    }
+}
+
 /// Answers one client import: a successful import tells the client the buffer is usable, and a
 /// failed one rejects it. Imports are shared by file identity, layout, format, modifier, device and
 /// generation; the cached entry holds only a weak `Dmabuf`, so the client's release ordering and
@@ -1100,7 +1136,7 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
             if fresh {
                 flamewm_api::diag_eprintln!("flamewm-wayland: dmabuf import rejected: {text}");
             }
-            notifier.failed();
+            reject_import::<State>(notifier);
         }
     }
 }
@@ -1216,3 +1252,6 @@ mod tests;
 
 #[cfg(test)]
 mod surface_feedback_seen_tests;
+
+#[cfg(test)]
+mod reject_tests;

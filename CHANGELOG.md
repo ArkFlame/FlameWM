@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.114
+
+- Fix the whole session ending (and open apps closing) after opening the lid or unplugging a
+  monitor: a graphics buffer the compositor could not check at that moment was refused with a
+  fatal error, which killed XWayland.
+
 ## 0.2.113
 
 - Fixed: progressive and CMYK JPEGs, common for downloaded images, now open.

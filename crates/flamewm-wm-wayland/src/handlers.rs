@@ -1119,13 +1119,13 @@ impl DmabufHandler for State {
         }
         // Native: the renderer lives in `drm::Drm`. The queue is settled on the next paint, and
         // this wake-up guarantees that paint happens even when no other client is drawing.
-        // A client can import faster than we paint; refuse excess imports rather than let the
+        // A client can import faster than we paint; accept the excess untested rather than let the
         // queue grow without bound.
         if crate::state::has_paint_queue_room(self.pending_dmabufs.len()) {
             self.pending_dmabufs.push((dmabuf, notifier));
             self.request_redraw();
         } else {
-            notifier.failed();
+            crate::dmabuf::accept_untested::<Self>(notifier);
         }
     }
 }

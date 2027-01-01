@@ -2338,12 +2338,12 @@ fn reset_retry_idle_fallback() {
     RETRY_IDLE_FALLBACK_PASSES.set(0);
 }
 
-/// A closed render gate never reaches `settle_pending`, so queued native imports must be failed at
+/// A closed render gate never reaches `settle_pending`, so queued native imports must be released at
 /// the gate itself; a long suspend or lock otherwise grows fd/notifier state without bound. The
 /// closure is the seam that keeps this decision pure and testable.
-fn fail_pending_when_gated(gate: Option<&'static str>, fail: impl FnOnce()) -> bool {
+fn release_pending_when_gated(gate: Option<&'static str>, release: impl FnOnce()) -> bool {
     if gate.is_some() {
-        fail();
+        release();
         true
     } else {
         false
@@ -3156,7 +3156,7 @@ impl Drm {
         if gate.is_none() {
             render::collect_screencopy(state, &mut self.renderer);
         }
-        if fail_pending_when_gated(gate, || state.fail_pending_dmabufs())
+        if release_pending_when_gated(gate, || state.release_pending_dmabufs())
             || self.surfaces.is_empty()
         {
             // Rebuild the scene after resuming, when hardware tables may have been reset.
@@ -6292,16 +6292,16 @@ mod tests {
         assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
     }
 
-    /// A paused or inactive gate must fail queued imports once; an open gate must leave them to
+    /// A paused or inactive gate must release queued imports once; an open gate must leave them to
     /// `settle_pending` on the next real paint.
     #[test]
-    fn closed_gate_fails_pending_imports_but_open_gate_does_not() {
+    fn closed_gate_releases_pending_imports_but_open_gate_does_not() {
         let mut failed = 0;
-        assert!(super::fail_pending_when_gated(
+        assert!(super::release_pending_when_gated(
             Some("session-paused"),
             || failed += 1
         ));
-        assert!(!super::fail_pending_when_gated(None, || failed += 1));
+        assert!(!super::release_pending_when_gated(None, || failed += 1));
         assert_eq!(failed, 1);
     }
 
