@@ -129,6 +129,10 @@ ui/
 @exec scripts/flamewm-startx
 @exec scripts/x11-resize-cpu
 @exec scripts/x11-resize-check
+@exec scripts/gpu-offload-bench
+@exec scripts/x11-fullscreen-bypass-check
+@exec scripts/x11-video-cpu-bench
+@exec scripts/xorg-video-cpu
 @exec scripts/x11-session-check
 @exec scripts/wayland-session-check
 @exec scripts/vm-qmp
